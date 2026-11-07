@@ -669,8 +669,13 @@ Since their source must not change, the harness does the following:
    names from a **throwaway test CA** that only the test container
    trusts:
    - Node: `NODE_EXTRA_CA_CERTS`
-   - Python: `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
-   - Java: a truststore via `-Djavax.net.ssl.trustStore`
+   - Python: append the test CA to the container's certifi bundle
+     (`REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE` are ignored by the SDK)
+     (revised after Plan 1.0)
+   - Java: a truststore via `-Djavax.net.ssl.trustStore`; the example
+     tests run with the JUnit Platform Console Launcher over the
+     unmodified compiled tests, because the pinned pom's surefire runs
+     none (revised after Plan 1.0)
    - .NET: the container's system store
 
    This is fallback 3 from roadmap §9.1. It is recorded as decision
