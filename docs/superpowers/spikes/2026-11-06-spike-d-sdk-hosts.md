@@ -14,7 +14,7 @@
 - Logs (git-ignored): `spikes/.cache/logs/{node,python,python-certifi,java,csharp}.log`
   and the matching `stub-*.log`
 
-## Verdict: PASS, with two deviations from the brief's steps
+## Verdict: PASS (Python and Java with trust/runner deviations; see rulings)
 
 Under the brief's criterion, all four suites' embedded-signing tests
 reached `POST …/views/recipient` on the stub, and every one of those tests
@@ -165,6 +165,121 @@ in each log shows that only these were added:
 The values used: integration key `22222222-2222-2222-2222-222222222222`,
 user GUID `33333333-3333-3333-3333-333333333333`, signer
 `signer@example.test` (name "Spike Signer").
+
+## Proof per language (verbatim log lines)
+
+Each language's final run, quoted verbatim. No secrets appear: the only
+bearer token is the stub's literal `stub`, and the JWT assertions aren't
+quoted. In every run, the TLS pre-check printed the same userinfo JSON.
+
+### Node
+
+From `spikes/.cache/logs/node.log` (TLS pre-check, then the runtime-native check):
+
+```
+=== TLS pre-check: curl --cacert /ca/ca.pem ===
+{"accounts":[{"account_id":"00000000-0000-0000-0000-000000000001","account_name":"Spike","base_uri":"https://demo.docusign.net","is_default":true}],"email":"signer@example.test","family_name":"User","given_name":"Spike","name":"Spike User","sub":"33333333-3333-3333-3333-333333333333"}
+demo.docusign.net handshake ok, HTTP 404
+node https ok, HTTP 200
+```
+
+From `spikes/.cache/logs/stub-node.log`:
+
+```
+REQ POST host=demo.docusign.net /restapi/v2.1/accounts/00000000-0000-0000-0000-000000000001/envelopes/11111111-1111-1111-1111-111111111111/views/recipient content-type=application/json user-agent=Swagger-Codegen/v2.1/8.5.0/node/v22.23.3 authorization=Bearer stub
+RES 201
+```
+
+Test-runner pass line(s), from `spikes/.cache/logs/node.log`:
+
+```
+  1 passing (137ms)
+MOCHA EXIT 0
+```
+
+### Python (certifi run)
+
+From `spikes/.cache/logs/python-certifi.log` (TLS pre-check, then the runtime-native check):
+
+```
+=== TLS pre-check: curl --cacert /ca/ca.pem ===
+{"accounts":[{"account_id":"00000000-0000-0000-0000-000000000001","account_name":"Spike","base_uri":"https://demo.docusign.net","is_default":true}],"email":"signer@example.test","family_name":"User","given_name":"Spike","name":"Spike User","sub":"33333333-3333-3333-3333-333333333333"}
+demo.docusign.net handshake ok, HTTP 404
+requests ok, HTTP 200
+urllib3+certifi ok, HTTP 200
+```
+
+From `spikes/.cache/logs/stub-python-certifi.log`:
+
+```
+REQ POST host=demo.docusign.net /restapi/v2.1/accounts/00000000-0000-0000-0000-000000000001/envelopes/11111111-1111-1111-1111-111111111111/views/recipient content-type=application/json user-agent=Swagger-Codegen/v2.1/5.4.0/python3/3.12.16 authorization=Bearer stub
+RES 201
+```
+
+Test-runner pass line(s), from `spikes/.cache/logs/python-certifi.log`:
+
+```
+2 passed, 20 deselected, 3 warnings in 0.62s
+PYTEST EXIT 0
+```
+
+### Java (console launcher run)
+
+From `spikes/.cache/logs/java.log` (TLS pre-check, then the runtime-native check):
+
+```
+=== TLS pre-check: curl --cacert /ca/ca.pem ===
+{"accounts":[{"account_id":"00000000-0000-0000-0000-000000000001","account_name":"Spike","base_uri":"https://demo.docusign.net","is_default":true}],"email":"signer@example.test","family_name":"User","given_name":"Spike","name":"Spike User","sub":"33333333-3333-3333-3333-333333333333"}
+demo.docusign.net handshake ok, HTTP 404
+java HttpsURLConnection ok, HTTP 200
+```
+
+From `spikes/.cache/logs/stub-java.log`:
+
+```
+REQ POST host=demo.docusign.net /restapi/v2.1/accounts/00000000-0000-0000-0000-000000000001/envelopes/11111111-1111-1111-1111-111111111111/views/recipient content-type=application/json user-agent=Swagger-Codegen/v2.1/6.4.0/Java/17.0.21 authorization=Bearer stub
+RES 201
+```
+
+Test-runner pass line(s), from `spikes/.cache/logs/java.log`:
+
+```
+[         4 tests found           ]
+[         4 tests successful      ]
+[         0 tests failed          ]
+JUNIT CONSOLE EXIT 0
+```
+
+### C#
+
+From `spikes/.cache/logs/csharp.log` (TLS pre-check, then the runtime-native check):
+
+```
+=== TLS pre-check: curl --cacert /ca/ca.pem ===
+{"accounts":[{"account_id":"00000000-0000-0000-0000-000000000001","account_name":"Spike","base_uri":"https://demo.docusign.net","is_default":true}],"email":"signer@example.test","family_name":"User","given_name":"Spike","name":"Spike User","sub":"33333333-3333-3333-3333-333333333333"}
+demo.docusign.net handshake ok, HTTP 404
+system-store ok, HTTP 200
+```
+
+From `spikes/.cache/logs/stub-csharp.log`:
+
+```
+REQ POST host=demo.docusign.net /restapi/v2.1/accounts/00000000-0000-0000-0000-000000000001/envelopes/11111111-1111-1111-1111-111111111111/views/recipient content-type=application/json; charset=utf-8 user-agent=Swagger-Codegen/v2.1/8.5.0/C#/.NET 8.0.3 authorization=Bearer stub
+RES 201
+```
+
+Test-runner pass line(s), from `spikes/.cache/logs/csharp.log`:
+
+```
+Test Run Successful.
+Total tests: 3
+     Passed: 3
+DOTNET TEST EXIT 0
+```
+
+With `--logger "console;verbosity=normal"`, dotnet prints
+`Test Run Successful.` / `Total tests: 3` / `Passed: 3` rather than the
+minimal-verbosity `Passed! … 3` line.
 
 ## Key log excerpts
 
