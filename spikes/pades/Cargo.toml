@@ -1,0 +1,18 @@
+[package]
+name = "pades"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+incremental = { path = "../incremental" }
+lopdf = { version = "0.47", default-features = false }
+cms = { version = "=0.3.0-rc.1", features = ["builder"] }
+x509-cert = "0.3"
+der = { version = "0.8", features = ["derive", "oid", "alloc"] }
+spki = "0.8"
+const-oid = { version = "0.10", features = ["db"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.11"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
