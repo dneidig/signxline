@@ -54,6 +54,9 @@ D-0005 ignored request fields, D-0006 error codes where the docs list none.
 
 ## D-0002: Coordinate units and rotated pages
 
+- **Status:** Proposed: confirm against developers.docusign.com before Plan 1.4
+  builds on it. Design §8 asks for a doc-confirmed D-0002, and no DocuSign
+  doc page is cited yet.
 - **Context:** Tab and anchor positions are DocuSign 72-DPI pixels, measured
   from the top-left. PDF user space is in points with y up, and pages may
   carry `/Rotate` and a crop box offset. The pinned example PDFs have no
@@ -63,25 +66,38 @@ D-0005 ignored request fields, D-0006 error codes where the docs list none.
 - **Decision:** Anchor and tab coordinates are in the displayed (rotated)
   page frame, which is what a sender sees: origin at the top-left, y down,
   crop box offset removed, `/Rotate` applied, 1 unit = 1 point = 1 DocuSign
-  pixel. Mapping from PDF user space is a y-flip:
-  `y_top = page_height - pdf_y`, and for `/Rotate 90` on a 612 x 792 media
-  box (displayed 792 x 612), `displayed_x = pdf_y` and
-  `displayed_y_down = pdf_x`. Raw user-space values are kept for diagnostics
+  pixel. Let the CropBox be (llx, lly, urx, ury) with height
+  `crop_h = ury - lly`. For `/Rotate 0`, mapping from PDF user space is a
+  y-flip relative to the CropBox: `x = pdf_x - llx` and
+  `y_top = crop_h - (pdf_y - lly)`. For `/Rotate 90` on a CropBox of width
+  `crop_w` and height `crop_h` (displayed `crop_h` wide, `crop_w` tall),
+  `displayed_x = pdf_y - lly` and `displayed_y_down = pdf_x - llx`; for the
+  612 x 792 test page (llx = lly = 0) this is `displayed_x = pdf_y` and
+  `displayed_y_down = pdf_x`. The vertical reference point of a text run is
+  the top of its glyph box: the font descriptor `/Ascent` scaled by the font
+  size above the baseline, falling back to the glyph outline top when the
+  descriptor has no `/Ascent`. Raw user-space values are kept for diagnostics
   only.
-- **Rationale:** Spike A confirmed the mapping with a rotated-page test and
-  agreement between the raw and top-left values. If DocuSign uses the
-  unrotated frame, only rotated pages are affected and the fix is local to
-  Plan 1.4.
+- **Rationale:** Consistent with a synthetic /Rotate 90 test in Spike A; a
+  non-zero CropBox origin and /Rotate 180/270 are untested and are Plan 1.4
+  test cases. If DocuSign uses the unrotated frame, only rotated pages are
+  affected and the fix is local to Plan 1.4.
 
 ## D-0007: JWT header alg alias for RS256
 
+- **Status:** Proposed. Built for interop with a permitted test client
+  (CLEAN_ROOM: Open-source DocuSign code); confirm against
+  developers.docusign.com JWT grant docs in Plan 1.2.
 - **Context:** The C# SDK labels its RS256 JWT with the header
   `alg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (the
   System.IdentityModel URI). The signature verified as RSASSA-PKCS1-v1_5 with
   SHA-256 against the generated key.
 - **Sources:** `docs/superpowers/spikes/2026-11-06-spike-d-sdk-hosts.md`
   (Results, Findings); C# example `code-examples-csharp` commit `523695c8`
-  with `DocuSign.eSign.dll` 8.5.0.
+  with `DocuSign.eSign.dll` 8.5.0. The alg URI is set inside the compiled
+  package (no readable source, and the example repo has no occurrence of it),
+  so: observed in stub log, Spike D (`spikes/.cache/logs/stub-csharp.log`,
+  `TOKEN jwt header (raw)` lines).
 - **Decision:** The JWT grant accepts that URI as an alias for RS256. It
   never accepts `none`, and accepts no other algorithm.
 - **Rationale:** A verifier that accepts only `RS256` rejects every C#
@@ -90,12 +106,34 @@ D-0005 ignored request fields, D-0006 error codes where the docs list none.
 
 ## D-0008: JWT grant does not require the impersonation scope
 
-- **Context:** The Java SDK sends `scope` `"signature"` only; Node, Python
-  and C# send `"signature impersonation"`.
+- **Status:** Proposed. Built for interop with a permitted test client
+  (CLEAN_ROOM: Open-source DocuSign code); confirm against
+  developers.docusign.com JWT grant docs in Plan 1.2.
+- **Context:** The Java example's eSignature API type requests the scope
+  `"signature"` only (`src/main/java/com/docusign/core/model/ApiType.java:8`,
+  used by `src/test/java/tests/common/JWTLoginMethodTest.java:31` in
+  `code-examples-java` @ `e9aa39ed`). The same test builds its consent URL
+  with `impersonation` (`JWTLoginMethodTest.java:54`). Node, Python and C#
+  send `"signature impersonation"`.
 - **Sources:** `docs/superpowers/spikes/2026-11-06-spike-d-sdk-hosts.md`
   (Results, Findings); Java example `code-examples-java` commit `e9aa39ed`
   with `docusign-esign-java` 6.4.0.
 - **Decision:** The JWT grant does not require `impersonation` in the
   requested scope.
-- **Rationale:** Requiring it would reject the Java SDK. Accepting its absence
-  is slightly broader than DocuSign's behaviour.
+- **Rationale:** Requiring it would reject the Java example's JWT request.
+
+## D-0009: Sub-project 1 key algorithms and RUSTSEC-2023-0071
+
+- **Status:** Decided (controller ruling, Plan 1.0 final review).
+- **Context:** The `rsa` crate carries RUSTSEC-2023-0071 (Marvin timing
+  side channel), which affects RSA decryption and signing with private keys.
+- **Sources:** `docs/superpowers/spikes/2026-11-06-spike-c-pades.md`; design
+  §5.3 and §10 step 3 (revised after Plan 1.0 review).
+- **Decision:** In sub-project 1, seal keys and access-token signing keys are
+  ECDSA only (P-256 default, P-384 allowed). Operator-supplied RSA seal keys
+  are deferred to a later plan that adopts a constant-time RSA backend. RSA
+  is used only to verify RS256 JWT-grant assertions (public-key operations).
+- **Rationale:** With no RSA private-key operations, `deny.toml` may ignore
+  RUSTSEC-2023-0071 with that justification (Plan 1.1), and must avoid the
+  `cms` "builder" RSA signing paths. Cost if wrong: operators holding
+  RSA-only seal certificates wait for a later plan.

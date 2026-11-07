@@ -244,14 +244,14 @@ listener.
   It also returns `sub`, `name`, `email`, `given_name` and `family_name`.
 - The SDKs build OAuth URLs as `https://` + host, and the JWT `aud` is
   the bare host name. This was confirmed in `docusign-esign-node-client`
-  `src/ApiClient.js` (MIT) and must be re-confirmed per SDK in spike 1.0.
+  `src/ApiClient.js` (MIT) and confirmed for all four SDKs in Spike D (D-0001).
   So TLS is mandatory on the OAuth host, and the accepted `aud` values
   are exactly the configured OAuth host names.
 
 ### 5.2 JWT bearer grant
 
-- The assertion is RS256-signed by a key registered on the integration
-  key. Required claims: `iss` = integration key ID; `sub` = user GUID;
+- The assertion is RS256-signed (see D-0007, D-0008) by a key registered
+  on the integration key. Required claims: `iss` = integration key ID; `sub` = user GUID;
   `aud` = an OAuth host; `iat` and `exp`, with at most 1 hour between
   them and 60 s of leeway; `scope` space-separated.
 - If the user hasn't consented to the integration key for the requested
@@ -271,8 +271,8 @@ listener.
 - Codes are single-use and last 2 minutes.
 - Refresh tokens are opaque, stored hashed, and rotate on every use. A
   reused refresh token revokes the whole family.
-- Access tokens are signed JWTs (ES256 by default, instance key with
-  `kid`) carrying `sub`, the account memberships, scopes, `iss` and
+- Access tokens are signed JWTs (ES256 only in sub-project 1, instance key
+  with `kid`; revised after Plan 1.0 review, see D-0009) carrying `sub`, the account memberships, scopes, `iss` and
   `exp`. Lifetime is 8 hours, matching the documented default. They are
   validated locally on each request. The exact access-token format is
   not part of the contract: SDKs treat it as opaque.
@@ -531,7 +531,7 @@ When the last required recipient completes, a `complete_envelope` job:
      timestamp on the signature).
    - The seal certificate is generated per instance by default (ECDSA
      P-256, a self-signed "signxline instance CA" issuing a per-account
-     seal certificate). Operators can configure their own PKCS#12 or PEM.
+     seal certificate). Operators can configure their own PKCS#12 or PEM with an ECDSA P-256 or P-384 key; RSA seal keys are deferred, see D-0009 (revised after Plan 1.0 review).
 4. **Stores** the sealed outputs. `combined` is the documents in order
    followed by the certificate, sealed as one file. `archive` is a ZIP of
    the sealed documents, the certificate and a JSON summary.
@@ -707,7 +707,7 @@ Since their source must not change, the harness does the following:
    example repository commit, the SDK version, and pass or fail per
    scenario and language.
 
-Spike 1.0 confirms per language that steps 2–4 work. If an example can't
+Spike D confirmed step 2 for the embedded-signing suites in all four languages; steps 3–4 (seed and consent, drivers) are proven in Plan 1.8. If an example can't
 run this way, the roadmap's §9.1 fallback order applies. Dropping a
 scenario or a language needs a decision entry and the maintainer's
 sign-off.

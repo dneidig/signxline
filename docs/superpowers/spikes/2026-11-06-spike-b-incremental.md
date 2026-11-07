@@ -261,7 +261,7 @@ is nothing to draw. Real flattening for signxline must synthesise text-field
 appearances from `/V` + `/DA` (font, size, quadding, comb and multiline).
 Spike B does not do this.
 
-## Gaps for Task 4 (sealing) and Plan 1.1
+## Gaps for Task 4 (sealing) and Plans 1.4 and 1.6
 
 1. **Encrypted originals.** Either re-encrypt appended objects, as
    `IncrementalDocument` does, or decide that signxline rejects encrypted

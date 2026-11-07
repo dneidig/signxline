@@ -95,8 +95,8 @@ gives `x=699.772` (700 minus the 0.228pt descender of `/`), `y_top=100.0`,
 Review Focus 1 says the position must "come out in unrotated page space".
 The brief's test says "reported in the rotated (displayed) page frame". The
 spike reports both: the displayed frame in `x/y_top` and unrotated user space in
-`raw_x/raw_y`. Plan 1.1 needs to decide which frame DocuSign anchor positions
-use for rotated pages. That cannot be settled from the pinned examples, which
+`raw_x/raw_y`. Plan 1.4 needs to confirm which frame DocuSign anchor positions
+use for rotated pages (decided in D-0002 (Proposed)). That cannot be settled from the pinned examples, which
 have no rotated pages.
 
 ## Test results
@@ -177,7 +177,7 @@ Release build, `World_Wide_Corp_lorem.pdf` (1 page, 1487 glyphs): **about
 (parse + interpret, 1.937 ms), and the single CLI run gave 2.13 ms. The
 3-page `Term_Of_Service.pdf` takes 5–7 ms, about 2 ms per page.
 
-## Caveats found (for Plan 1.1)
+## Caveats found (for Plan 1.4)
 
 1. **Fill+stroke text is reported twice.** hayro calls `draw_glyph_run` once
    for fill and once for stroke (render modes 2 and 6). The spike drops a run

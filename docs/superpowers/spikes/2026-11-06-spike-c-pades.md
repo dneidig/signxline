@@ -209,7 +209,7 @@ happens before sealing, as a full rewrite, so it is covered by the signature.
 
 - **No ESS types.** Neither `cms` nor `x509-cert` has RFC 5035
   `SigningCertificateV2`/`ESSCertIDv2`. They are ~25 lines with
-  `der::Sequence` derives. Plan 1.1 should own and test these.
+  `der::Sequence` derives. Plan 1.6 should own and test these.
 - **`cms` 0.3 is still a release candidate** (`0.3.0-rc.1`). All its siblings
   (`x509-cert` 0.3.0, `der` 0.8, `p256` 0.14, `sha2` 0.11) are stable
   releases.
@@ -220,7 +220,7 @@ happens before sealing, as a full rewrite, so it is covered by the signature.
     `ansi-x963-kdf`, even for ECDSA-only signing.
   - The `rsa` crate carries the timing side-channel advisory RUSTSEC-2023-0071
     (Marvin). It is unused on this path. A `cargo deny`/audit policy should be
-    decided for Plan 1.1.
+    decided for Plan 1.1 (`deny.toml`).
 - **No PDF-signing glue.** The `/ByteRange` and `/Contents` placeholder
   handling, the field, widget and AcroForm wiring, and the PDF date for `/M`
   were all written in the spike, about 150 lines.
@@ -230,11 +230,11 @@ happens before sealing, as a full rewrite, so it is covered by the signature.
 - **Not a gap:** the cms builder never inserts `signingTime`, so PAdES B-B
   needs no workaround there.
 
-## Limits and notes for Plan 1.1
+## Limits and notes for Plan 1.6
 
 - Placeholder sizing: 1,371 bytes for a 2-certificate chain. Real chains
   (3–4 RSA certificates) plus a B-T time-stamp token can exceed 8 KB. Plan
-  1.1 should size from the actual chain plus a TSA margin, or sign twice.
+  1.6 should size from the actual chain plus a TSA margin, or sign twice.
 - `/ByteRange` numbers are 10 digits wide, which caps files at under 10 GB.
 - Encrypted inputs are refused (inherited from Spike B).
 - `/M` comes from the local system clock.

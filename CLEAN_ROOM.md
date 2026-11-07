@@ -96,6 +96,11 @@ software, web app and signing pages remain off limits (see "Prohibited").
 - Known differences from DocuSign are listed in `docs/compat/matrix.md`.
 - Dependencies must be licensed Apache-2.0, MIT, BSD-2/3, ISC, Zlib,
   Unicode-3.0, or file-level MPL-2.0.
+- Copyleft code only ever runs as a separate sidecar process; it is never
+  linked into signxline binaries.
+- Every contract operation in `api/` carries an `x-source` extension listing
+  the public URL(s), and the repository, file and version of any open-source
+  DocuSign code, it was derived from.
 
 ## Contributor attestation
 

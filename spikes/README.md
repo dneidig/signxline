@@ -11,8 +11,8 @@ criteria in its task. "Mostly works" is FAIL with notes. Nothing here ships.
 | PAdES | `pades` | Sign a PDF with a CMS blob that fits the `/Contents` placeholder |
 | SDK stub | `sdkstub` | Official DocuSign SDKs can talk to a stub server (JWT `aud`, TLS) |
 
-Each crate is added to `spikes/Cargo.toml` by its own task. Until then the
-workspace has no members.
+Each crate was added to `spikes/Cargo.toml` by its own task; the workspace
+now has four members (anchors, incremental, pades, sdkstub).
 
 ## Fixtures
 
