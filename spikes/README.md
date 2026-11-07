@@ -32,5 +32,8 @@ From `spikes/`, once its crate exists:
 cargo test -p anchors
 cargo test -p incremental
 cargo test -p pades
-cargo run  -p sdkstub
 ```
+
+The SDK stub spike runs in containers instead; see
+`docs/superpowers/spikes/2026-11-06-spike-d-sdk-hosts.md` ("How to
+reproduce").

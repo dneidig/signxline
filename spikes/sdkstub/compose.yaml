@@ -1,0 +1,81 @@
+# Spike D: DocuSign example suites against a stub on isolated DNS.
+#
+# `spikenet` is internal (no route off the network). On it, the stub answers
+# for account-d.docusign.com and demo.docusign.net through network aliases.
+# The test CA in spikes/.cache/ca/ is mounted into the runners only; nothing
+# here touches the host's /etc/hosts or trust store.
+#
+# Build (needs the internet, default network): `docker compose build`.
+# Run one language: `bash spikes/sdkstub/run-spike.sh <lang>`.
+name: spiked
+
+networks:
+  spikenet:
+    internal: true
+
+x-runner: &runner
+  depends_on: [stub]
+  networks: [spikenet]
+  working_dir: /work
+
+services:
+  stub:
+    build:
+      context: ..
+      dockerfile: sdkstub/Dockerfile.stub
+    image: localhost/spiked-stub
+    volumes:
+      - ../.cache/ca:/ca:ro
+    networks:
+      spikenet:
+        aliases:
+          - account-d.docusign.com
+          - demo.docusign.net
+
+  node:
+    <<: *runner
+    build:
+      context: ../.cache/code-examples-node
+      dockerfile: ../../sdkstub/Dockerfile.node
+    image: localhost/spiked-node
+    volumes:
+      - ../.cache/code-examples-node:/repo:ro
+      - ../.cache/ca:/ca:ro
+      - .:/spike:ro
+      - ../.cache/logs:/logs
+
+  python:
+    <<: *runner
+    build:
+      context: ../.cache/code-examples-python
+      dockerfile: ../../sdkstub/Dockerfile.python
+    image: localhost/spiked-python
+    volumes:
+      - ../.cache/code-examples-python:/repo:ro
+      - ../.cache/ca:/ca:ro
+      - .:/spike:ro
+      - ../.cache/logs:/logs
+
+  java:
+    <<: *runner
+    build:
+      context: ../.cache/code-examples-java
+      dockerfile: ../../sdkstub/Dockerfile.java
+    image: localhost/spiked-java
+    volumes:
+      - ../.cache/code-examples-java:/repo:ro
+      - ../.cache/ca:/ca:ro
+      - .:/spike:ro
+      - ../.cache/logs:/logs
+
+  csharp:
+    <<: *runner
+    build:
+      context: ../.cache/code-examples-csharp
+      dockerfile: ../../sdkstub/Dockerfile.csharp
+    image: localhost/spiked-csharp
+    volumes:
+      - ../.cache/code-examples-csharp:/repo:ro
+      - ../.cache/ca:/ca:ro
+      - .:/spike:ro
+      - ../.cache/logs:/logs

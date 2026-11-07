@@ -1,0 +1,10 @@
+# Spike D stub image. Build context: spikes/ (see spikes/.dockerignore).
+FROM docker.io/library/rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p sdkstub
+
+FROM docker.io/library/debian:bookworm-slim
+COPY --from=build /src/target/release/sdkstub /usr/local/bin/sdkstub
+EXPOSE 443
+CMD ["sdkstub", "/ca/stub-chain.pem", "/ca/stub.key", "0.0.0.0:443"]

@@ -1,0 +1,8 @@
+# Spike D C# runner. Build context: spikes/.cache/code-examples-csharp.
+# Restores NuGet packages into /root/.nuget/packages, then drops the copy.
+FROM mcr.microsoft.com/dotnet/sdk:8.0
+RUN command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl >/dev/null)
+COPY . /build
+RUN cd /build && dotnet restore launcher-csharp.Tests \
+ && mkdir -p /deps && ls /root/.nuget/packages/docusign.esign.dll/ | sed 's/^/DocuSign.eSign.dll /' > /deps/SDK_VERSION \
+ && rm -rf /build

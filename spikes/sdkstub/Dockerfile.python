@@ -1,0 +1,5 @@
+# Spike D python runner. Build context: spikes/.cache/code-examples-python.
+FROM docker.io/library/python:3.12
+COPY requirements.txt /deps/requirements.txt
+RUN pip install --no-cache-dir -q -r /deps/requirements.txt pytest \
+ && pip show docusign-esign | sed -n 's/^Version: /docusign-esign /p' > /deps/SDK_VERSION

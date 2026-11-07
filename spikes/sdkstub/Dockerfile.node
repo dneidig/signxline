@@ -1,0 +1,8 @@
+# Spike D node runner. Build context: spikes/.cache/code-examples-node.
+# Installs dependencies only (needs the internet); the tests run later on the
+# internal network against a scratch copy of the read-only repo mount.
+FROM docker.io/library/node:22
+COPY package.json package-lock.json /deps/
+COPY shims /deps/shims
+RUN cd /deps && npm ci --no-audit --no-fund --loglevel=error \
+ && node -p "'docusign-esign ' + require('/deps/node_modules/docusign-esign/package.json').version" > /deps/SDK_VERSION
