@@ -30,13 +30,13 @@ certificates), which are listed separately in §7.
 | 1.0 Spikes | Throwaway proofs, each with a pass/fail result in its record: hayro text positions for anchor tabs; lopdf incremental update and flattening; PAdES B-B seal validated by pyHanko; each of the four SDKs against a non-DocuSign OAuth host over local TLS | 1.5–2 wk | 1–2 d |
 | 1.1 Foundation | Cargo workspace, CLI (`serve`/`migrate`/`seed`/`keys`), config; SQLite and PostgreSQL drivers with a shared store test suite; disk and S3 blob store; envelope encryption; durable job queue; CI, `cargo-deny`; README, CONTRIBUTING, CLEAN_ROOM.md, PR template | 3–4 wk | 2–3 d |
 | 1.2 OAuth and accounts | `/oauth/auth` (code + PKCE), `/oauth/token` (code, JWT bearer, refresh), `/oauth/userinfo`, consent; built-in users with password + TOTP; integration keys and RSA keys; multi-account isolation tests; dev TLS helper | 3–4 wk | 2–3 d |
-| 1.3 Contract and envelopes | Tooling that extracts implemented operations from DocuSign's MIT spec into `api/esignature.yaml` with `x-source`; error model; envelopes (create, send, get, list/filter, void, delete/restore drafts); recipients (signer, CC, certified delivery, routing order); documents (base64 JSON and multipart); envelope custom fields | 4–6 wk | 3–4 d |
-| 1.4 PDF engine I | `signxline-pdf`: page rendering at several resolutions, text extraction with positions, anchor-tab resolution, the tab model (signHere, initialHere, dateSigned, text, checkbox, fullName, email, company, title); sandboxed render worker; corpus of 200+ PDFs and fuzzing | 4–6 wk | 3–5 d |
+| 1.3 Contract and envelopes | Tooling that extracts implemented operations from DocuSign's MIT spec into `api/esignature.yaml` with `x-source`; error model; envelopes (create, send, get, list/filter, void, delete/restore drafts); recipients (signer, CC, certified delivery, routing order); documents (base64 JSON and multipart); envelope custom fields; minimal folders and recycle bin; `audit_events`; consumer-disclosure endpoints | 5–7 wk | 4–5 d |
+| 1.4 PDF engine I | `signxline-pdf`: page rendering at several resolutions, text extraction with positions, anchor-tab resolution, the tab model (18 types per the sub-project 1 design §2.3); `transformPdfFields`; page and page-image endpoints; envelope-ID stamping; sandboxed render worker; corpus of 200+ PDFs and fuzzing | 6–9 wk | 4–6 d |
 | 1.5 Signing experience | Signing web app: guided page view and simple mode, signature adoption (draw/type/upload), consumer disclosure, access code, decline and finish later; email invitations via SMTP; `createRecipientView`; Playwright mobile tests, accessibility checks, the performance budget (roadmap §9.1) | 5–7 wk | 4–6 d |
 | 1.6 Completion and evidence | Flattening; certificate of completion; PAdES B-B/B-T seal with an optional TSA; hash-chained audit trail; `combined`/`certificate`/`archive` downloads; pyHanko and EU DSS validation in CI | 4–5 wk | 3–4 d |
-| 1.7 Connect and conversion | Account Connect configurations and envelope `eventNotification`, JSON payloads, HMAC, retries; Gotenberg sidecar client for HTML/Word/Excel, with a PDF-only fallback | 2–3 wk | 2 d |
+| 1.7 Connect and conversion | Account Connect configurations and envelope `eventNotification`, JSON payloads, HMAC and secret management, retries; Gotenberg sidecar client for HTML/Word/Excel, with a PDF-only fallback | 2.5–3.5 wk | 2 d |
 | 1.8 Conformance and release | Harnesses for the `code-examples-*` scenarios in Node, Python, Java and C# (roadmap §7.1); compatibility matrix; `decisions.md` review; release build and Docker image | 3–4 wk | 3–4 d |
-| **Total** | | **29–41 wk (≈7–10 months)** | **23–33 d (≈5–7 weeks)** |
+| **Total** | | **33–45 wk (≈8–11 months)** | **25–35 d (≈5–7 weeks)** |
 
 **Order and parallel work:**
 
@@ -102,8 +102,10 @@ cloud storage) is 1–3 wk solo / 1–2 d AI-assisted. Another DocuSign API
 ## 7. Totals, outside dependencies and risks
 
 **Sub-projects 1–4:**
-- Solo: about 81–113 weeks, roughly 1.7–2.4 developer-years.
-- AI-assisted: about 63–86 working days, roughly 13–18 weeks.
+- Solo: about 85–117 weeks, roughly 1.8–2.5 developer-years.
+- AI-assisted: about 65–88 working days, roughly 13–18 weeks.
+
+(Revised 2026-11-06 after the sub-project 1 design widened plans 1.3, 1.4 and 1.7.)
 
 **Outside dependencies (not in the estimates):**
 
