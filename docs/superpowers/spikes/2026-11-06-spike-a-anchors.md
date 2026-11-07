@@ -141,13 +141,14 @@ This is a real-world case of text under a scaled CTM, and it comes out right.
 Other pinned PDFs (same tool, needle `/sn1/`): `Term_Of_Service.pdf` (3
 pages) gives a match on page 3 (`x=72.024 y_top=134.094`). The C# copy of
 `Terms_of_service.pdf` gives a match on page 1. `World_Wide_Corp_Web_Form.pdf`
-gives `x=111.310 y_top=387.460`. Four copies give 0 matches: the `code-examples-python` copies of
-`World_Wide_Corp_fields.pdf` and `World_Wide_Corp_Web_Form.pdf`, and node's
-`test/docs/Term_Of_Service.pdf`. These are different revisions (their bytes
-differ from the node demo copies). For the python `World_Wide_Corp_fields.pdf`
-the extracted text has `signed` on the same baseline (598.08) but no `/sn1/`,
-so 0 matches is correct there, not a miss. The other two were not checked
-further. None of the fixtures uses object
+gives `x=111.310 y_top=387.460`. Of the 21 PDFs in the pinned repositories, 16 give a match and 5 give
+0 matches. The 5 are node's `test/docs/Term_Of_Service.pdf`, and python's
+`Term_Of_Service.pdf`, `World_Wide_Corp_Web_Form.pdf` and two
+`World_Wide_Corp_fields.pdf` copies. These are different revisions: their bytes
+and glyph counts differ from the node demo copies. For the python
+`World_Wide_Corp_fields.pdf`, the extracted text has `signed` on the same
+baseline (598.08) but no `/sn1/`, so 0 matches is correct there, not a miss.
+The other zero-match files were not checked further. None of the fixtures uses object
 streams, xref streams or `/Rotate`.
 
 ## Fonts without ToUnicode
@@ -167,7 +168,7 @@ streams, xref streams or `/Rotate`.
   TrebuchetMS have **no ToUnicode** (`/Encoding /MacRomanEncoding`), and the
   Calibri fonts that carry `/sn1/` have ToUnicode with custom codes
   (`(!)`, `("#)` …). All 1487 glyphs mapped (`unmapped=0`), and so did every
-  glyph in all 19 pinned PDFs.
+  glyph in all 21 pinned PDFs.
 
 ## Cost
 
