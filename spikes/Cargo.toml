@@ -1,5 +1,5 @@
 # Throwaway spike workspace. Each spike task adds its own crate to `members`
 # (anchors, incremental, pades, sdkstub).
 [workspace]
-members = ["anchors"]
+members = ["anchors", "incremental"]
 resolver = "3"

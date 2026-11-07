@@ -1,0 +1,18 @@
+[package]
+name = "incremental"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+lopdf = { version = "0.47", default-features = false }
+hayro = "0.9"
+
+[dev-dependencies]
+anchors = { path = "../anchors" }
+
+# Cargo forbids a binary named `incremental` (it clashes with target/<profile>/incremental).
+[[bin]]
+name = "incremental-cli"
+path = "src/main.rs"
