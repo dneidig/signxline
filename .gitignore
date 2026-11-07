@@ -1,2 +1,4 @@
 .superpowers/
 /target/
+spikes/.cache/
+spikes/target/
