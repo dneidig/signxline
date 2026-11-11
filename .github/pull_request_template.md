@@ -9,6 +9,10 @@
 - [ ] No DocuSign code, templates, styles, images or product copy were copied, except MIT-licensed SDK or example code with its notice kept and recorded in `NOTICE`.
 - [ ] No AGPL/GPL PDF code (iText, MuPDF, Ghostscript, Poppler) was copied, adapted or consulted.
 
+## Licence
+
+- [ ] Every commit is signed off (`git commit -s`) under the Developer Certificate of Origin; see `CONTRIBUTING.md`.
+
 ## Testing
 
 <!-- Commands run and results -->
