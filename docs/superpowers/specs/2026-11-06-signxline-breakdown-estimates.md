@@ -6,6 +6,10 @@
 
 ## 1. How to read the estimates
 
+Who is working on which plan, and what is free to claim, is tracked in
+[`docs/paths/`](../../paths/README.md) (added 2026-11-15). Plan 1.4 is split
+there into 1.4a (the library) and 1.4b (the server half).
+
 Each sub-project is split into **plans**: units of work that each get one
 implementation plan and one implementation record, as in zeroauthy's
 `docs/superpowers/plans/`. Each plan gets two estimates:

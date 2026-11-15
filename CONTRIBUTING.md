@@ -10,7 +10,10 @@ changes and what every contribution must agree to.
    policy, and the pull request template asks you to confirm it.
 2. **Agree on the work first.** Open an issue, or ask the maintainer, before
    starting anything substantial, so effort isn't spent on changes that
-   can't be merged. Reviews may take a while.
+   can't be merged. Reviews may take a while. Roadmap items are claimed on
+   their GitHub issue before work starts: comment `claiming`, and the
+   maintainer confirms it. Every item, what it needs and who has it are
+   listed in [`docs/paths/README.md`](docs/paths/README.md).
 
 ## Prerequisites
 
@@ -41,9 +44,12 @@ created:
 [`docs/superpowers/specs/2026-11-06-signxline-roadmap-design.md`](docs/superpowers/specs/2026-11-06-signxline-roadmap-design.md).
 Section 7 of the roadmap splits the project into sub-projects, which are
 broken down further into numbered plans. Specs and plans that already exist
-are under `docs/superpowers/specs/` and `docs/superpowers/plans/`. Check them
-before starting, and pick up the next unfinished item rather than starting a
-new one.
+are under `docs/superpowers/specs/` and `docs/superpowers/plans/`.
+
+Several people work on the roadmap at once, so each plan is an item you
+claim. [`docs/paths/README.md`](docs/paths/README.md) lists the items, which
+are free, and the claim rules. Claim a free item rather than starting
+something new; its brief says where the spec and plan go.
 
 ### 1. Set up Claude Code with the Superpowers plugin
 
@@ -93,14 +99,34 @@ required. Either option is fine:
 Contributors work from a fork. Nobody pushes directly to this repository.
 
 1. Fork the repository and create a branch from `main`.
-2. Make your change. Keep each pull request focused on one thing.
+2. Claim the item or bug (see [`docs/paths/README.md`](docs/paths/README.md#claiming)),
+   then make your change. Keep each pull request focused on one thing.
 3. Run `make lint`, `make deny` and `make test` (and `make test-pg` when
    you touch storage), plus the relevant spike tests (see
    `spikes/README.md`), and note the commands and results in the pull
    request.
 4. Sign off every commit (see below).
 5. Open a pull request against `main` and complete the template, including
-   the clean-room checklist.
+   the clean-room checklist. Write `Closes #<issue>` in it, so merging
+   closes the item's issue.
+
+### Migration numbers
+
+Database migrations live in `crates/signxline-store/migrations/sqlite/` and
+`crates/signxline-store/migrations/postgres/`, named `NNNN_<name>.sql`. The
+store applies only migrations numbered above the highest one a database has
+recorded, so a lower number merged later would be skipped.
+
+A new migration takes its number when your branch merges: the next one after
+the latest on `main`, the same number in both folders. Don't reserve a
+number while you work. If `main` gains a migration first, rename yours
+before merging. The `migrations` check catches a stale number on the pull
+request. To run it yourself, with `upstream` pointing at this repository:
+
+```bash
+git fetch upstream
+scripts/check-migrations.sh upstream/main HEAD
+```
 
 ## Licence and sign-off (DCO)
 

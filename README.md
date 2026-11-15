@@ -21,6 +21,9 @@ by plan:
 - Plan 1.1 (foundation) is in progress. The `signxline` binary only prints
   its version so far.
 
+Who is working on what, and what is free to pick up, is in
+[docs/paths/README.md](docs/paths/README.md).
+
 Nothing here is ready for production use.
 
 ## Quick start
@@ -46,6 +49,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
   follows.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to propose and build changes.
 - [AGENTS.md](AGENTS.md): rules for AI coding agents working here.
+- [docs/paths/](docs/paths/README.md): the roadmap items contributors can
+  claim.
 - [docs/superpowers/specs/](docs/superpowers/specs/): the roadmap and
   designs.
 - [docs/superpowers/plans/](docs/superpowers/plans/): implementation plans.

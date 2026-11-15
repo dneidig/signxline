@@ -7,6 +7,10 @@ D-0003 to D-0006 are reserved by design §16 for later plans and are not yet
 written: D-0003 tab default sizes, D-0004 recycle-bin semantics edge cases,
 D-0005 ignored request fields, D-0006 error codes where the docs list none.
 
+From D-0100 on, IDs are taken from blocks, so parallel branches don't
+collide: Plan N.M owns D-0NM0 to D-0NM9. See
+[docs/paths/README.md](../paths/README.md#decision-ids).
+
 <!-- Template:
 ## D-0001: <title>
 - **Context:**

@@ -397,6 +397,9 @@ just like zeroauthy's.
 
 ## 7. Sub-projects
 
+Who is working on which plan, and what is free to claim, is tracked in
+[`docs/paths/`](../../paths/README.md) (added 2026-11-15).
+
 Each sub-project gets its own design, plans and implementation records
 under `docs/superpowers/`. Breakdowns and estimates come in a follow-up
 document.
