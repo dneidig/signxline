@@ -35,8 +35,10 @@ Show every item with one status, using the rules in
   comment starting with `claiming`, `released` or `declined` (any case) is a
   `claiming` comment from someone other than the maintainer. If several such
   `claiming` comments follow the last `released`/`declined`, the first one
-  wins. This counts as taken for the item and its track. A `released` or
-  `declined` comment cancels the claims before it. `claiming` comments on
+  wins. This counts as taken for the item and its track. A `released`
+  comment from the claimant or the maintainer, or a `declined` comment from
+  the maintainer, cancels the claims before it; the same words from anyone
+  else change nothing. `claiming` comments on
   `maintainer-only` items are ignored.
 - **blocked by #N, #M:** an item it needs is still open, or another item in
   its track is claimed or claim requested. List every direct blocker by

@@ -11,6 +11,10 @@ base=${1:?usage: check-migrations.sh <base> <head>}
 head=${2:?usage: check-migrations.sh <base> <head>}
 root=crates/signxline-store/migrations
 
+# The pathspecs below are relative to the repository root, so run from there
+# whatever directory the script was called from.
+cd "$(git rev-parse --show-toplevel)"
+
 for ref in "$base" "$head"; do
 	if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
 		echo "::error::$ref is not a commit in this clone; fetch it first (e.g. git fetch upstream)"
