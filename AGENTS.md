@@ -3,6 +3,87 @@
 These rules apply to AI coding agents working in this repository, and to
 the people directing them.
 
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CLEAN_ROOM.md](CLEAN_ROOM.md)
+before changing anything. Several people work on this project at once. Who
+is doing what is tracked in [docs/paths/README.md](docs/paths/README.md).
+
+The maintainer is the GitHub user `thomasmeadows`. Only the maintainer
+confirms claims (adds `claimed`) and works on `maintainer-only` items. The
+person is the maintainer when the authenticated `gh` user
+(`gh api user --jq .login`) is `thomasmeadows`.
+
+## Session protocol
+
+### 1. At session start
+
+If the person has already named a task, do that task and skip this step.
+
+Otherwise, list the roadmap items and ask which one to work on:
+
+```bash
+gh issue list -R occupysaas/signxline --label path --state open --limit 50 \
+  --json number,title,labels,assignees,comments
+```
+
+Show every item with one status, using the rules in
+[docs/paths/README.md](docs/paths/README.md#free-items):
+
+- **free:** it can be claimed now
+- **claimed by @user:** it has the `claimed` label. The label outranks any
+  comment: later `claiming` comments from other people don't change it.
+- **claim requested by @user:** it has no `claimed` label, and its latest
+  comment starting with `claiming`, `released` or `declined` (any case) is a
+  `claiming` comment from someone other than the maintainer. If several such
+  `claiming` comments follow the last `released`/`declined`, the first one
+  wins. This counts as taken for the item and its track. A `released` or
+  `declined` comment cancels the claims before it. `claiming` comments on
+  `maintainer-only` items are ignored.
+- **blocked by #N, #M:** an item it needs is still open, or another item in
+  its track is claimed or claim requested. List every direct blocker by
+  issue number. Each issue's body lists what it needs, and the README's
+  table maps items to issues.
+- **maintainer-only:** it has that label. Add what it still needs, for
+  example "maintainer-only (needs #10)". Offer it only when the person is
+  the maintainer.
+
+Independent items ignore the track rule and don't count toward it: every
+`track:t` item, every `track:i` item and Plan 4.4 (which is labelled
+`track:d`, like the rest of the desktop items).
+
+Then ask which item to work on. List the free items first.
+
+If the command fails for any reason (no `gh`, not logged in, no network),
+list the briefs in `docs/paths/` (`plan-*.md`), say that claim status is
+unknown, and ask the person to check the issues before starting.
+
+### 2. On the chosen item
+
+1. Claim it: comment `claiming` on its issue. If the person is the
+   maintainer, also add the `claimed` label and assign them. Otherwise,
+   don't add labels even if you can, and say that the claim stays "claim
+   requested" until the maintainer confirms it.
+2. Read its brief and the roadmap, breakdown and design sections it names.
+3. Work through brainstorming → spec → plan → implementation as
+   CONTRIBUTING describes. The brief's "How to start" section gives the file
+   paths and the branch name.
+
+### 3. When the work merges or stops
+
+- **If it merged:** the pull request's `Closes #<issue>` closes the issue.
+- **If it stopped:** comment on the issue with where it stands. If the
+  person is not coming back to it, comment `released` (and, as the
+  maintainer, remove `claimed` and the assignee).
+
+Then ask what is next, showing the free items again.
+
+## Other rules
+
+- Every commit is signed off (`git commit -s`), see CONTRIBUTING.md.
+- New migrations take their number at merge time, see CONTRIBUTING.md,
+  "Migration numbers".
+- New entries in `docs/compat/decisions.md` use the item's block of IDs, see
+  [docs/paths/README.md](docs/paths/README.md#decision-ids).
+
 ## Long-running test suites
 
 Adapted, in our own words, from the section of the same name in zeroauthy's
