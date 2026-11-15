@@ -20,7 +20,6 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 ## Out of scope
 
-- The `audit_events` data itself, which Plan 1.3 already records.
 - Anything learned from a DocuSign account, web app, signing page or email. Sources are the public documentation, the published specs and the MIT-licensed SDKs and examples only; see [CLEAN_ROOM.md](../../CLEAN_ROOM.md).
 
 ## Code areas
@@ -32,6 +31,7 @@ Likely to touch:
 
 ## Decisions needed
 
+- What is left of the envelope audit-events API for this plan. The breakdown lists it here, but the sub-project 1 design (§17, §2.2) pulled `audit_events` and `GET /envelopes/{id}/audit_events` forward into [Plan 1.3](plan-1.3-contract-envelopes.md).
 - Sub-project 3 has no design document yet. Your spec settles, with the maintainer, the sub-project-level questions this plan depends on.
 - Which account settings change behaviour and which are stored only.
 

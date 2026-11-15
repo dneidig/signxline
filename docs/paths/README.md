@@ -95,7 +95,8 @@ Plan 1.0 (spikes) has merged, so a dependency on it is already met.
   and for its track, until the maintainer confirms it or declines it. This
   stops two people claiming the same thing before anyone has looked. If two
   people comment `claiming`, the first comment wins.
-- **Only the latest claim comment counts.** A later comment starting with
+- **Only the latest claim comment counts.** The three keywords are matched
+  at the start of a comment, in any case. A later comment starting with
   `released` (from the claimant or the maintainer) or `declined` (from the
   maintainer) cancels every earlier `claiming` comment, and the item is free
   again unless it still has the `claimed` label.

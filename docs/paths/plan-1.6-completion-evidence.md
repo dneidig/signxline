@@ -19,7 +19,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - The `combined`, `certificate` and `archive` downloads.
 - pyHanko and EU DSS validation in CI.
 - Seal keys are ECDSA only in sub-project 1 (D-0009).
-- *Done when:* milestone M1, "first envelope", is reached partway through this plan: an SDK sends a PDF through the JWT grant, someone signs it on a phone, and the sealed PDF downloads (breakdown §2).
+- *Milestone, not the acceptance line:* milestone M1, "first envelope", is reached partway through this plan: an SDK sends a PDF through the JWT grant, someone signs it on a phone, and the sealed PDF downloads (breakdown §2).
 
 ## Out of scope
 

@@ -38,7 +38,7 @@ Likely to touch:
 ## Decisions needed
 
 - Sub-project 2 has no design document yet. Your spec settles, with the maintainer, the sub-project-level questions this plan depends on.
-- Whether this lands as one pull request or one per feature; the breakdown estimates it as the largest plan in the sub-project.
+- Whether this lands as one pull request or one per feature; the breakdown estimates it, with Plan 2.3, as the largest in the sub-project.
 
 ## Decision IDs
 

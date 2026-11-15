@@ -65,6 +65,19 @@ run_case stale-postgres-only main 1 "postgres/0002_e.sql" "sqlite/0003_e.sql" --
 # A base that was never fetched must be an error, not "ok".
 run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 
+# Run from a subdirectory: the answer must not depend on the current directory.
+git checkout -q -b from-subdir main
+echo "-- from-subdir" > "$mig/sqlite/0002_s.sql"
+git add -A && git commit -qm from-subdir
+got=0
+out=$(cd "$mig" && "$script" main from-subdir 2>&1) || got=$?
+git checkout -q main
+if [ "$got" -eq 1 ] && grep -qF -- "0002_s.sql" <<<"$out"; then
+	echo "ok from-subdir"
+else
+	echo "FAIL from-subdir (exit $got, want 1)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1))
+fi
+
 # A repository with no migrations folder yet (signxline before Plan 1.1 Task 3).
 new_repo "$tmp/without"
 run_case first-migration main 0 "2 new migration(s)" "" -- "$mig/sqlite/0001_foundation.sql" "$mig/postgres/0001_foundation.sql"

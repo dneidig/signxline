@@ -37,7 +37,7 @@ Likely to touch:
 
 ## Decisions needed
 
-- The front-end framework (roadmap §10 leaves it to the builder; the budget constrains it).
+- The front-end framework, within design §9.3: Vue 3, Preact or plain TypeScript are acceptable, and the budget favours a light build.
 - The default consumer-disclosure wording is an original placeholder that the maintainer must review before 1.0 (roadmap §9.1).
 
 ## Decision IDs
