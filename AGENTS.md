@@ -22,7 +22,7 @@ Otherwise, list the roadmap items and ask which one to work on:
 
 ```bash
 gh issue list -R occupysaas/signxline --label path --state open --limit 50 \
-  --json number,title,labels,assignees,comments
+  --json number,title,labels,assignees,comments,body
 ```
 
 Show every item with one status, using the rules in
