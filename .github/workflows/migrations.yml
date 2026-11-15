@@ -1,0 +1,34 @@
+name: migrations
+# A new database migration must be numbered above the base branch's latest in
+# its driver folder (CONTRIBUTING.md, "Migration numbers"). It also runs on
+# pushes to main as a backstop for a pull request that went stale after its
+# last check. Runs on pull_request, so fork PRs get a read-only token and no
+# secrets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  migrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test the migration-order check
+        run: bash scripts/check-migrations_test.sh
+      - name: Check migration order
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # On a push, `before` is all zeros for a new branch and may be
+          # unreachable after a force-push; compare with the parent instead.
+          if [ "$GITHUB_EVENT_NAME" = push ] && ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            BASE="$HEAD~1"
+          fi
+          ./scripts/check-migrations.sh "$BASE" "$HEAD"
