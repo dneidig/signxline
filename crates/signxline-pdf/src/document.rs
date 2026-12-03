@@ -8,8 +8,8 @@ use crate::ascent::FontIndex;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
 use crate::{
-    AnchorMatch, AnchorQuery, Glyph, PageImage, PageInfo, PageText, PdfError, RenderSize, anchor,
-    render,
+    AnchorMatch, AnchorQuery, FormField, Glyph, PageImage, PageInfo, PageText, PdfError,
+    RenderSize, anchor, form, render,
 };
 
 /// An open PDF with at least one page.
@@ -98,6 +98,20 @@ impl Document {
             };
             render::render(found, info, size)
         })
+    }
+
+    /// The form fields, one for each place where a field is shown. They are in
+    /// page order, and on a page in the order in which the file lists them. A
+    /// field that isn't shown on any page is left out. A document with too many
+    /// fields, or too much text in them, is `TooComplex`. One with a list of
+    /// fields or choices that can't be read to its end is `Malformed`.
+    pub fn form_fields(&self) -> Result<Vec<FormField>, PdfError> {
+        guarded(|| form::read(&self.pdf, form::Limits::default()))
+    }
+
+    /// Whether the document has a signature. Writing the file again breaks it.
+    pub fn has_signatures(&self) -> Result<bool, PdfError> {
+        guarded(|| Ok(form::has_signatures(&self.pdf)))
     }
 }
 

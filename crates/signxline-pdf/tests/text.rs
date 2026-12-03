@@ -235,3 +235,15 @@ fn glyph_without_a_finite_position_is_replaced() {
     }
     assert_bounds(&glyphs[2], [100.0, 83.156, 3.336, 9.072]);
 }
+
+#[test]
+fn debug_output_has_no_text() {
+    let pages = pages(document("BT /F1 12 Tf 100 700 Td (QZQZ) Tj ET"));
+    assert_eq!(join(&pages[0].glyphs), "QZQZ");
+    let output = format!("{pages:?} {:?}", pages[0].glyphs);
+    assert!(!output.contains(['Q', 'Z']), "{output}");
+    assert!(
+        output.contains("PageText { page: 1, glyphs: 4 }"),
+        "{output}"
+    );
+}

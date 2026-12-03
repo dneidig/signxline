@@ -162,18 +162,48 @@ pub fn add_filled_field(doc: &mut Document, page: u32, rect: [f64; 4], text: &st
 
 /// Puts a text field on a page, with this form XObject as its appearance.
 pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) {
-    let widget = doc.add_object(dictionary! {
-        "Type" => "Annot",
-        "Subtype" => "Widget",
+    let widget = dictionary! {
         "FT" => "Tx",
         "T" => Object::string_literal("field"),
         "F" => 4,
         "Rect" => numbers(&rect),
         "AP" => dictionary! { "N" => appearance },
-    });
+    };
+    add_field(doc, page, widget);
+}
+
+/// Puts a widget with these entries on a page. Without a `/Rect` it is at
+/// `100 100 200 120`.
+pub fn add_field(doc: &mut Document, page: u32, entries: Dictionary) -> ObjectId {
+    let mut widget = dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => numbers(&[100.0, 100.0, 200.0, 120.0]),
+    };
+    for (key, value) in entries {
+        widget.set(key, value);
+    }
+    let widget = doc.add_object(widget);
+    add_annotation(doc, page, widget);
+    widget
+}
+
+/// Adds an annotation to the end of a page's list.
+pub fn add_annotation(doc: &mut Document, page: u32, annotation: impl Into<Object>) {
     let id = doc.get_pages()[&page];
     let page = doc.get_dictionary_mut(id).expect("the page");
-    page.set("Annots", vec![Object::Reference(widget)]);
+    if !page.has(b"Annots") {
+        page.set("Annots", Vec::<Object>::new());
+    }
+    let list = page.get_mut(b"Annots").and_then(Object::as_array_mut);
+    list.expect("the annotations").push(annotation.into());
+}
+
+/// Gives the document a form with these fields at the top of its tree.
+pub fn set_form(doc: &mut Document, fields: &[ObjectId]) {
+    let fields: Vec<Object> = fields.iter().map(|id| Object::Reference(*id)).collect();
+    let catalog = doc.catalog_mut().expect("the catalog");
+    catalog.set("AcroForm", dictionary! { "Fields" => fields });
 }
 
 /// Adds an optional content group that is switched on or off.

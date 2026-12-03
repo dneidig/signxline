@@ -445,9 +445,10 @@ is the commit.
     `/Encrypt` and no encryption dictionary, so `Document::open` accepts it,
     and its text is readable
   - `remove_fields`: no widgets and no `/AcroForm`; a link annotation stays;
-    the page text is unchanged; the field's value is gone from the rendered
-    page and from the file's objects, also when
-    a structure tree refers to the widget
+    the page text is unchanged; signature values are deleted too, so
+    `has_signatures` is false afterwards; the field's value is gone from the
+    rendered page and from the file's objects, also when a structure tree
+    refers to the widget
   - `remove_fields_without_a_form_succeeds`
   - `file_that_lopdf_cannot_load`: a file without its `%PDF-` header opens
     and gives `CannotRewrite`

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use hayro_font::UNITS_PER_EM;
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro_interpret::kurbo::{self, Affine, BezPath, Shape, Vec2};
@@ -16,7 +18,7 @@ pub(crate) const UNMAPPED: char = char::REPLACEMENT_CHARACTER;
 
 /// The text of a page, in the order it is drawn. Annotations and form-field
 /// values aren't part of it, hidden text is.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PageText {
     /// Starts at 1.
     pub page: u32,
@@ -24,7 +26,7 @@ pub struct PageText {
 }
 
 /// A glyph, which can stand for several characters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Glyph {
     /// U+FFFD when the document doesn't say what the glyph means. Also U+FFFD,
     /// with all of `bounds` zero, when its position isn't finite.
@@ -32,6 +34,25 @@ pub struct Glyph {
     /// From the glyph's origin to its advance, and over the height of its ink,
     /// always including the baseline. A Type 3 glyph has no height.
     pub bounds: Rect,
+}
+
+/// Shows how many glyphs there are, so that a document can't end up in a log.
+impl fmt::Debug for PageText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageText")
+            .field("page", &self.page)
+            .field("glyphs", &self.glyphs.len())
+            .finish()
+    }
+}
+
+/// Leaves out the text.
+impl fmt::Debug for Glyph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Glyph")
+            .field("bounds", &self.bounds)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<RawGlyph> for Glyph {
@@ -44,7 +65,6 @@ impl From<RawGlyph> for Glyph {
 }
 
 /// A glyph as the rest of the crate uses it.
-#[derive(Debug)]
 pub(crate) struct RawGlyph {
     pub(crate) text: String,
     pub(crate) bounds: Rect,

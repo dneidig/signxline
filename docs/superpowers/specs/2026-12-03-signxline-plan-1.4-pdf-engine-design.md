@@ -144,8 +144,9 @@ Page numbers start at 1. `PdfError` has these variants:
 | `CannotRewrite` | The file opened, but it can't be loaded for writing, or the written file failed its check (§9) |
 | `Internal` | A dependency panicked |
 
-`Malformed` and `Internal` carry no text from the document, so an error can
-be logged.
+No error carries text from the document, so an error can be logged. The
+`Debug` output of the public types leaves out document text and pixels as
+well.
 
 ### 3.4 Panics
 
@@ -171,7 +172,7 @@ are bounded, per document:
 | Glyphs | 2,000,000 |
 | Extracted text (one glyph can stand for a long string) | 16 MiB |
 | Form-field widgets | 100,000 |
-| Decoded form-field text | 16 MiB |
+| Decoded form-field text, with 16 bytes more for each choice option and selected choice | 16 MiB |
 | Rendered image | §7 |
 
 Reaching a limit gives `TooComplex`, never a shortened result, because a
@@ -449,6 +450,17 @@ pub struct ChoiceOption { pub export: String, pub display: String }
   tooltip, read-only, required, default value and maximum length.
 - Strings are decoded from PDFDocEncoding, UTF-16BE and UTF-8 with a byte
   order mark. A multi-select value is joined with newlines.
+- `/FT`, `/Ff`, `/V`, `/DV`, `/MaxLen` and `/Opt` are inherited from parents.
+  A widget without a name belongs to the nearest parent that has one, and uses
+  that field's tooltip.
+- A widget without a name anywhere is kept, with an empty name. One without a
+  known type or a finite rectangle is left out.
+- A button is checked when its appearance state, or without one the field's
+  value, is its on-state. The on-state is the first state in its appearance
+  that isn't `Off`, and empty if the file doesn't give one.
+- A list entry that leads nowhere is skipped. hayro ends a list early at some
+  kinds of damage and reports nothing. The library notices that, and the
+  result is `Malformed`.
 - XFA forms aren't read. Their AcroForm fallback is, when there is one.
 
 ## 9. Writing: the stamp and removing fields
@@ -456,9 +468,11 @@ pub struct ChoiceOption { pub export: String, pub display: String }
 Both operations rewrite the whole file with lopdf and return the new bytes.
 
 - They come before sealing (Spike B, gap 4). They break a signature the file
-  already has. `has_signatures` tells the caller beforehand. It is true when
-  any signature field has a value, whether the field is in the AcroForm tree
-  or only a widget on a page. The walk stops at cycles.
+  already has. `has_signatures` tells the caller beforehand. It looks at every
+  object of the file for a signature dictionary, or for a field whose value is
+  a dictionary. It doesn't follow the field tree, which can be damaged, and
+  usage-rights signatures aren't in it. A signature that nothing refers to any
+  more counts too: a needless warning is better than a missed one.
 - Before anything is changed, lopdf's list of page objects must equal
   hayro's, in the same order. The two read an unusual page tree differently,
   and a page count alone wouldn't show a page that was skipped or stamped

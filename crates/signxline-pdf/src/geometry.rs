@@ -91,8 +91,6 @@ impl Frame {
     }
 }
 
-// On the whole block, because one of these methods calls another.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Tasks 3, 7 and 8"))]
 impl Frame {
     /// Maps a point in user space to the displayed page.
     pub(crate) fn to_displayed(self, user: Point) -> Point {
@@ -107,6 +105,7 @@ impl Frame {
     }
 
     /// Maps a point in the displayed page to user space.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 8"))]
     pub(crate) fn to_user(self, displayed: Point) -> Point {
         let Point { x, y } = displayed;
         let (px, py) = match self.rotation {
