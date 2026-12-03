@@ -11,6 +11,7 @@
 //! logs stderr should set a hook that prints no message.
 #![forbid(unsafe_code)]
 
+mod ascent;
 mod document;
 mod error;
 mod geometry;

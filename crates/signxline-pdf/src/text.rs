@@ -1,3 +1,4 @@
+use hayro_font::UNITS_PER_EM;
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::kurbo::{self, Affine, BezPath, Shape};
 use hayro_interpret::{
@@ -7,6 +8,7 @@ use hayro_interpret::{
 };
 use hayro_syntax::Pdf;
 
+use crate::ascent::FontIndex;
 use crate::{PdfError, Point, Rect};
 
 /// Stands for a glyph that has no known text or no usable position.
@@ -46,6 +48,10 @@ impl From<RawGlyph> for Glyph {
 pub(crate) struct RawGlyph {
     pub(crate) text: String,
     pub(crate) bounds: Rect,
+    /// Like `bounds`, but up to the font's ascent instead of the top of the
+    /// ink. Equal to `bounds` when the ascent isn't known.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 5"))]
+    pub(crate) anchor_bounds: Rect,
     /// The origin in the displayed page. `None` if it has no usable position.
     #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 5"))]
     pub(crate) origin: Option<Point>,
@@ -68,16 +74,32 @@ impl Default for Limits {
     }
 }
 
-/// Returns the glyphs of each page, or `TooComplex` when the document has more
-/// than the limits allow. The result is never cut short.
-pub(crate) fn extract(pdf: &Pdf, limits: Limits) -> Result<Vec<Vec<RawGlyph>>, PdfError> {
-    let cache = InterpreterCache::new();
-    let settings = InterpreterSettings {
+/// How pages are interpreted. The ascents are looked up with the same fonts.
+pub(crate) fn settings() -> InterpreterSettings {
+    InterpreterSettings {
         render_content: RenderContent::PAGE,
         ..Default::default()
-    };
+    }
+}
+
+/// Returns the glyphs of each page, or `TooComplex` when the document has more
+/// than the limits allow. The result is never cut short. The ascents aren't
+/// looked up.
+pub(crate) fn extract(pdf: &Pdf, limits: Limits) -> Result<Vec<Vec<RawGlyph>>, PdfError> {
+    extract_with(pdf, limits, None)
+}
+
+/// Like [`extract`], and looks up the ascents in the fonts of the document.
+pub(crate) fn extract_with(
+    pdf: &Pdf,
+    limits: Limits,
+    fonts: Option<FontIndex<'_>>,
+) -> Result<Vec<Vec<RawGlyph>>, PdfError> {
+    let cache = InterpreterCache::new();
+    let settings = settings();
     let mut collector = Collector {
         glyphs: Vec::new(),
+        fonts,
         last_fill: None,
         left: limits,
         limit_reached: false,
@@ -113,8 +135,10 @@ fn placements(run: &font::GlyphRun<'_, '_>, transform: Affine) -> impl Iterator<
 }
 
 /// Records the glyphs of a page and ignores everything else that is drawn.
-struct Collector {
+struct Collector<'f> {
     glyphs: Vec<RawGlyph>,
+    /// `None` if the ascents aren't needed.
+    fonts: Option<FontIndex<'f>>,
     /// The run drawn last on this page, if it was filled.
     last_fill: Option<Vec<Placement>>,
     /// What is left of the document's limits.
@@ -122,7 +146,7 @@ struct Collector {
     limit_reached: bool,
 }
 
-impl Collector {
+impl Collector<'_> {
     /// Returns `None` when the glyph exceeds a limit.
     fn record(&mut self, glyph: &font::Glyph<'_>, transform: Affine) -> Option<()> {
         let text = match glyph.as_unicode() {
@@ -134,12 +158,16 @@ impl Collector {
             glyphs: self.left.glyphs.checked_sub(1)?,
             text_bytes: self.left.text_bytes.checked_sub(text.len())?,
         };
-        self.glyphs.push(match bounds(glyph, transform) {
+        let glyph_box = glyph_box(glyph);
+        let raw = match displayed(glyph_box, transform) {
             Some(bounds) => {
                 let origin = transform * kurbo::Point::ORIGIN;
+                let anchor_box = self.anchor_box(glyph, glyph_box);
+                let anchor_bounds = anchor_box.and_then(|anchor| displayed(anchor, transform));
                 RawGlyph {
                     text,
                     bounds,
+                    anchor_bounds: anchor_bounds.unwrap_or(bounds),
                     origin: Some(Point {
                         x: origin.x,
                         y: origin.y,
@@ -148,33 +176,61 @@ impl Collector {
             }
             // It can't be placed on the page, so it must not match an anchor.
             // It stays in the list to keep the text around it apart.
-            None => RawGlyph {
-                text: String::from(UNMAPPED),
-                bounds: Rect {
+            None => {
+                let empty = Rect {
                     x: 0.0,
                     y: 0.0,
                     width: 0.0,
                     height: 0.0,
-                },
-                origin: None,
-            },
-        });
+                };
+                RawGlyph {
+                    text: String::from(UNMAPPED),
+                    bounds: empty,
+                    anchor_bounds: empty,
+                    origin: None,
+                }
+            }
+        };
+        self.glyphs.push(raw);
         Some(())
+    }
+
+    /// The box of a glyph with the font's ascent as its top, if it is known.
+    fn anchor_box(
+        &mut self,
+        glyph: &font::Glyph<'_>,
+        glyph_box: kurbo::Rect,
+    ) -> Option<kurbo::Rect> {
+        let fonts = self.fonts.as_mut()?;
+        let font::Glyph::Outline(glyph) = glyph else {
+            return None;
+        };
+        let key = glyph.identifier().cache_key();
+        let ascent = fonts.ascent(key, glyph.char_code())?;
+        Some(kurbo::Rect {
+            y1: ascent * f64::from(UNITS_PER_EM),
+            ..glyph_box
+        })
     }
 }
 
-/// The box of a glyph in the displayed page, or `None` if it isn't finite.
-fn bounds(glyph: &font::Glyph<'_>, transform: Affine) -> Option<Rect> {
-    if !transform.is_finite() {
-        return None;
-    }
+/// The box of a glyph in glyph units, with y pointing up.
+fn glyph_box(glyph: &font::Glyph<'_>) -> kurbo::Rect {
     let (advance, ink) = match glyph {
         font::Glyph::Outline(glyph) => (glyph.advance_width(), glyph.outline().bounding_box()),
         font::Glyph::Type3(glyph) => (glyph.advance_width(), kurbo::Rect::ZERO),
     };
     // Without a width, hayro doesn't advance either.
     let advance = f64::from(advance.unwrap_or(0.0));
-    let glyph_box = kurbo::Rect::new(0.0, ink.y0.min(0.0), advance, ink.y1.max(0.0));
+    kurbo::Rect::new(0.0, ink.y0.min(0.0), advance, ink.y1.max(0.0))
+}
+
+/// The box around a glyph's box in the displayed page, or `None` if it isn't
+/// finite.
+fn displayed(glyph_box: kurbo::Rect, transform: Affine) -> Option<Rect> {
+    if !transform.is_finite() {
+        return None;
+    }
     let displayed = transform.transform_rect_bbox(glyph_box);
     let rect = Rect {
         x: displayed.x0,
@@ -188,7 +244,7 @@ fn bounds(glyph: &font::Glyph<'_>, transform: Affine) -> Option<Rect> {
         .then_some(rect)
 }
 
-impl<'a> Device<'a> for Collector {
+impl<'a> Device<'a> for Collector<'_> {
     fn draw_glyph_run(
         &mut self,
         run: &font::GlyphRun<'_, 'a>,

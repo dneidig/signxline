@@ -309,9 +309,13 @@ remaining glyphs use the ink top. This stops a crafted file with many fonts
 and glyphs from making the work quadratic. The figure allows 10,000 distinct
 glyphs with 200 fonts.
 
-The approach is read from hayro's source and hasn't been run. The plan
-proves it in a task of its own, before anchors build on it. If it fails,
-every glyph uses the ink top and D-0140 says so.
+Plan 1.4a, Task 4 proved this on the pinned `World_Wide_Corp_lorem.pdf`. Its
+`/sn1/` is in an embedded Calibri-Bold at 13.92 points, whose `/Ascent` is
+952. All five glyphs get the top 193.680 - 0.952 × 13.92 = 180.428.
+
+Two rare cases can still get another font's ascent: text whose own font is
+missing or unreadable, which hayro draws in Helvetica, and a font that is
+written inline in a graphics state dictionary.
 
 ### 6.3 Lines and gaps
 
@@ -643,7 +647,6 @@ case, and only the named task waits for a reply:
 
 | Risk | Effect | Answer |
 |---|---|---|
-| The font lookup in §6.2 doesn't work in practice | Anchor tops vary by a point or two with the first letter | Proven first; fall back to ink top |
 | DocuSign uses another vertical reference point | Tabs sit slightly high or low | One function to change; D-0140 |
 | hayro 0.x changes its API | Upgrade work | No hayro type is public; the corpus catches changes |
 | Rendering differs between CPUs | Golden tests fail in CI only | The tolerance in §7 |
