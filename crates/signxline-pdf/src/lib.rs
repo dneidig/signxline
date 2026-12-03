@@ -11,6 +11,7 @@
 //! logs stderr should set a hook that prints no message.
 #![forbid(unsafe_code)]
 
+mod anchor;
 mod ascent;
 mod document;
 mod error;
@@ -22,6 +23,7 @@ mod text;
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+pub use anchor::{AnchorMatch, AnchorQuery};
 pub use document::Document;
 pub use error::PdfError;
 pub use geometry::{PageInfo, Point, Rect};

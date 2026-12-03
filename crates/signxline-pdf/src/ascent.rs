@@ -1,9 +1,10 @@
-//! Finds the ascent of the font that drew a glyph. hayro doesn't say which font
-//! that was, so each font of the document is asked for its glyph.
+//! Finds the ascent of the font that drew a glyph, and how far the glyph was
+//! stretched. hayro doesn't say which font that was, so each font of the
+//! document is asked for its glyph.
 
 use std::collections::{HashMap, HashSet};
 
-use hayro_font::{Font, FontCache, FontGlyph};
+use hayro_font::{Font, FontCache, FontGlyph, OutlineGlyph};
 use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Object, Stream};
 use hayro_syntax::page::Resources;
@@ -14,17 +15,34 @@ use crate::text;
 /// file with many fonts and glyphs from making the work quadratic.
 const MAX_COMPARISONS: u32 = 2_000_000;
 
+/// What is known about the font that drew a glyph.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawnWith {
+    /// In em. `None` if it isn't known for certain.
+    pub(crate) ascent: Option<f64>,
+    /// The factor by which hayro widened the glyph of a replacement font. It is
+    /// part of the glyph's transform, but not of the distance to the next one.
+    /// 1 if it isn't known.
+    pub(crate) stretch: f64,
+}
+
+impl DrawnWith {
+    pub(crate) const UNKNOWN: DrawnWith = DrawnWith {
+        ascent: None,
+        stretch: 1.0,
+    };
+}
+
 /// The fonts of a document, loaded when the first glyph is looked up.
 pub(crate) struct FontIndex<'a> {
     pdf: &'a Pdf,
     fonts: Option<Vec<IndexedFont<'a>>>,
     comparisons_left: u32,
-    /// The results by glyph key and character code.
-    known: HashMap<(u128, u32), Option<f64>>,
+    /// The results by glyph key, character code and the bits of the advance.
+    known: HashMap<(u128, u32, Option<u32>), DrawnWith>,
 }
 
 impl<'a> FontIndex<'a> {
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 5"))]
     pub(crate) fn new(pdf: &'a Pdf) -> Self {
         Self::with_limit(pdf, MAX_COMPARISONS)
     }
@@ -38,36 +56,73 @@ impl<'a> FontIndex<'a> {
         }
     }
 
-    /// The ascent, in em, of the font that drew the glyph with this identifier
-    /// key and character code. `None` if it isn't known for certain, or if the
-    /// limit is used up and this glyph wasn't looked up before.
-    pub(crate) fn ascent(&mut self, key: u128, code: u32) -> Option<f64> {
-        if let Some(ascent) = self.known.get(&(key, code)) {
-            return *ascent;
+    /// Looks up the font of a drawn glyph. The result is `UNKNOWN` if the limit
+    /// is used up and the same glyph wasn't looked up before.
+    pub(crate) fn font_of(&mut self, drawn: &OutlineGlyph) -> DrawnWith {
+        let key = drawn.identifier().cache_key();
+        let advance = drawn.advance_width();
+        let known_as = (key, drawn.char_code(), advance.map(f32::to_bits));
+        if let Some(font) = self.known.get(&known_as) {
+            return *font;
         }
-        let ascent = self.find(key, code);
-        self.known.insert((key, code), ascent);
-        ascent
+        let font = self.find(key, drawn.char_code(), advance);
+        let font = font.unwrap_or(DrawnWith::UNKNOWN);
+        self.known.insert(known_as, font);
+        font
     }
 
-    fn find(&mut self, key: u128, code: u32) -> Option<f64> {
+    /// Returns `None` when the limit is used up.
+    fn find(&mut self, key: u128, code: u32, advance: Option<f32>) -> Option<DrawnWith> {
         let pdf = self.pdf;
         let fonts = self.fonts.get_or_insert_with(|| load_fonts(pdf));
-        let mut found: Option<f64> = None;
+        // Fonts that aren't embedded can share a replacement. Any of the
+        // matching fonts may have drawn the glyph, so they must all agree.
+        let mut ascent = Agreed::Nothing;
+        let mut stretch = Agreed::Nothing;
         for font in fonts.iter().filter(|font| font.has_code(code)) {
             self.comparisons_left = self.comparisons_left.checked_sub(1)?;
-            if font.glyph_key(code) != Some(key) {
+            let Some(glyph) = font.glyph(code) else {
+                continue;
+            };
+            if glyph.identifier().cache_key() != key {
                 continue;
             }
-            // Fonts that aren't embedded can share a replacement. Any of the
-            // matching fonts may have drawn the glyph, so they must all agree.
-            let ascent = font.ascent?;
-            if found.is_some_and(|other| other != ascent) {
-                return None;
+            ascent.add(font.ascent);
+            // The stretch follows from the advance, so a font with another
+            // advance has no say in it.
+            if glyph.advance_width() == advance {
+                let factor = font.font.glyph_stretch(glyph.glyph_id(), code);
+                stretch.add(factor.is_finite().then_some(factor));
             }
-            found = Some(ascent);
         }
-        found
+        Some(DrawnWith {
+            ascent: ascent.value(),
+            stretch: stretch.value().unwrap_or(1.0),
+        })
+    }
+}
+
+/// A value that all matching fonts must have in common.
+enum Agreed {
+    Nothing,
+    On(f64),
+    Disagreed,
+}
+
+impl Agreed {
+    fn add(&mut self, value: Option<f64>) {
+        *self = match (&*self, value) {
+            (Agreed::Nothing, Some(value)) => Agreed::On(value),
+            (Agreed::On(other), Some(value)) if *other == value => Agreed::On(value),
+            _ => Agreed::Disagreed,
+        };
+    }
+
+    fn value(self) -> Option<f64> {
+        match self {
+            Agreed::On(value) => Some(value),
+            Agreed::Nothing | Agreed::Disagreed => None,
+        }
     }
 }
 
@@ -86,9 +141,9 @@ impl IndexedFont<'_> {
         self.composite || code <= u32::from(u8::MAX)
     }
 
-    fn glyph_key(&self, code: u32) -> Option<u128> {
+    fn glyph(&self, code: u32) -> Option<OutlineGlyph> {
         match self.font.glyph(self.font.map_code(code), code) {
-            FontGlyph::Outline(glyph) => Some(glyph.identifier().cache_key()),
+            FontGlyph::Outline(glyph) => Some(glyph),
             FontGlyph::Type3(_) => None,
         }
     }

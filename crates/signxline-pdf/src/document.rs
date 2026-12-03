@@ -4,9 +4,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 
+use crate::ascent::FontIndex;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
-use crate::{Glyph, PageInfo, PageText, PdfError};
+use crate::{AnchorMatch, AnchorQuery, Glyph, PageInfo, PageText, PdfError, anchor};
 
 /// An open PDF with at least one page.
 pub struct Document {
@@ -50,6 +51,32 @@ impl Document {
                 glyphs: glyphs.into_iter().map(Glyph::from).collect(),
             });
             Ok(pages.collect())
+        })
+    }
+
+    /// Searches the text of every page. Returns one list of matches for each
+    /// query, in the same order. A list is in page order, and on a page in the
+    /// order in which the text is drawn. A document with too much text is
+    /// `TooComplex`.
+    pub fn find_anchors(&self, queries: &[AnchorQuery]) -> Result<Vec<Vec<AnchorMatch>>, PdfError> {
+        guarded(|| {
+            let mut found = vec![Vec::new(); queries.len()];
+            if queries.is_empty() {
+                return Ok(found);
+            }
+            let fonts = FontIndex::new(&self.pdf);
+            let pages = text::extract_with(&self.pdf, Limits::default(), Some(fonts))?;
+            for (page, glyphs) in (1..).zip(&pages) {
+                let on_page = anchor::search_page(glyphs, queries);
+                for (matches, on_page) in found.iter_mut().zip(on_page) {
+                    matches.extend(on_page.into_iter().map(|(first, last)| AnchorMatch {
+                        page,
+                        first: glyphs[first].anchor_bounds,
+                        last: glyphs[last].anchor_bounds,
+                    }));
+                }
+            }
+            Ok(found)
         })
     }
 }

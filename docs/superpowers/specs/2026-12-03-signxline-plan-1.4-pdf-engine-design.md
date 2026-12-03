@@ -280,8 +280,9 @@ D-0002 puts the top of an anchor at the font's `/Ascent`, so the position
 doesn't depend on which letter the anchor starts with. hayro's glyph API
 has no font metrics and doesn't say which font drew a glyph.
 
-The library works it out, once for each distinct pair of glyph identifier
-and character code, while it extracts the text:
+The library works it out, once for each distinct combination of glyph
+identifier, character code and advance, while it extracts the text for an
+anchor search:
 
 1. It collects the document's font dictionaries: the numbered ones in object
    order, then the ones written inline in the resources of pages and of the
@@ -321,8 +322,10 @@ written inline in a graphics state dictionary.
 
 Spike A joined all glyphs of a page, so the end of one line could match
 with the start of the next. The library compares each glyph's origin with
-the end of the glyph before it, along the writing direction. The unit is the
-em of the earlier glyph: the length of 1000 glyph units, upwards, after the
+the end of the glyph before it, along the writing direction. When hayro has
+stretched a replacement glyph, the stretch is taken out of its advance first,
+or the end would lie beyond the next glyph's origin. The unit is the em of the
+earlier glyph: the length of 1000 glyph units, upwards, after the
 glyph's full transform.
 
 | Next glyph's position | Result |
@@ -358,6 +361,7 @@ open is logged in D-0141.
     whitespace character.
   - Where the anchor has whitespace, the document must have at least one
     whitespace character and may have any number.
+  - Several whitespace characters in a row in the anchor count as one.
   - When the option is off, each whitespace character in the anchor matches
     exactly one in the document, and no others are allowed.
 - **Whole word,** off by default: the characters directly before and after
@@ -374,10 +378,12 @@ open is logged in D-0141.
   forms aren't unified.
 - **Repeats:** matches don't overlap. For a one-character anchor, matches
   with nothing between them count as one, so `i` matches once in `skiing`.
-  `first` is the first of them and `last` is the last.
+  `first` is the first of them and `last` is the last. As a whole word, `i`
+  doesn't match in `ii`, because each has a letter beside it.
 - **Overprinted text:** a match whose first glyph is within 1 point of an
   earlier match's, in both directions on the same page, is the same text
-  drawn twice for a bold effect. It is dropped.
+  drawn twice for a bold effect. It is dropped. Text that is made bold by
+  drawing each letter twice in turn (`//ssnn`) isn't recognised.
 
 `first` and `last` are the boxes of the match's first and last glyph, with
 the top from §6.2. 1.4b needs `last` for `anchorHorizontalAlignment`.

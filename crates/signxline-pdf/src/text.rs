@@ -1,6 +1,6 @@
 use hayro_font::UNITS_PER_EM;
-use hayro_interpret::hayro_cmap::BfString;
-use hayro_interpret::kurbo::{self, Affine, BezPath, Shape};
+use hayro_interpret::hayro_cmap::{BfString, WritingMode};
+use hayro_interpret::kurbo::{self, Affine, BezPath, Shape, Vec2};
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, RenderContent, SoftMask, TransformExt, font,
@@ -8,11 +8,11 @@ use hayro_interpret::{
 };
 use hayro_syntax::Pdf;
 
-use crate::ascent::FontIndex;
+use crate::ascent::{DrawnWith, FontIndex};
 use crate::{PdfError, Point, Rect};
 
 /// Stands for a glyph that has no known text or no usable position.
-const UNMAPPED: char = char::REPLACEMENT_CHARACTER;
+pub(crate) const UNMAPPED: char = char::REPLACEMENT_CHARACTER;
 
 /// The text of a page, in the order it is drawn. Annotations and form-field
 /// values aren't part of it, hidden text is.
@@ -50,11 +50,53 @@ pub(crate) struct RawGlyph {
     pub(crate) bounds: Rect,
     /// Like `bounds`, but up to the font's ascent instead of the top of the
     /// ink. Equal to `bounds` when the ascent isn't known.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 5"))]
     pub(crate) anchor_bounds: Rect,
     /// The origin in the displayed page. `None` if it has no usable position.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 5"))]
     pub(crate) origin: Option<Point>,
+    pub(crate) pen: Pen,
+}
+
+/// Where the text goes on after a glyph, in the displayed page. The numbers may
+/// not be finite.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pen {
+    /// The end of the glyph's advance.
+    pub(crate) end: Point,
+    /// The x and y of the writing direction, with a length of 1.
+    pub(crate) direction: (f64, f64),
+    /// The length of 1000 glyph units, upwards.
+    pub(crate) em: f64,
+}
+
+impl Pen {
+    fn new(transform: Affine, advance: f64, stretch: f64, mode: WritingMode) -> Pen {
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let (right, up) = (Vec2::new(a, b), Vec2::new(c, d));
+        let em = f64::from(UNITS_PER_EM);
+        let (end, direction) = match mode {
+            // hayro gives horizontal advances only, so each one is taken as 1 em.
+            WritingMode::Vertical => ((0.0, -em), -up),
+            WritingMode::Horizontal => {
+                // A stretch of 0 comes from an advance of 0. The transform has
+                // no right then, so it is taken from up.
+                let end = if stretch == 0.0 {
+                    0.0
+                } else {
+                    advance / stretch
+                };
+                let has_right = right != Vec2::ZERO;
+                let direction = if has_right { right } else { Vec2::new(-d, c) };
+                ((end, 0.0), direction)
+            }
+        };
+        let end = transform * kurbo::Point::from(end);
+        let direction = direction.normalize();
+        Pen {
+            end: Point { x: end.x, y: end.y },
+            direction: (direction.x, direction.y),
+            em: up.hypot() * em,
+        }
+    }
 }
 
 /// What may be extracted from one document.
@@ -148,7 +190,12 @@ struct Collector<'f> {
 
 impl Collector<'_> {
     /// Returns `None` when the glyph exceeds a limit.
-    fn record(&mut self, glyph: &font::Glyph<'_>, transform: Affine) -> Option<()> {
+    fn record(
+        &mut self,
+        glyph: &font::Glyph<'_>,
+        transform: Affine,
+        mode: WritingMode,
+    ) -> Option<()> {
         let text = match glyph.as_unicode() {
             Some(BfString::Char(character)) => character.into(),
             Some(BfString::String(text)) => text,
@@ -162,7 +209,11 @@ impl Collector<'_> {
         let raw = match displayed(glyph_box, transform) {
             Some(bounds) => {
                 let origin = transform * kurbo::Point::ORIGIN;
-                let anchor_box = self.anchor_box(glyph, glyph_box);
+                let DrawnWith { ascent, stretch } = self.font_of(glyph);
+                let anchor_box = ascent.map(|ascent| kurbo::Rect {
+                    y1: ascent * f64::from(UNITS_PER_EM),
+                    ..glyph_box
+                });
                 let anchor_bounds = anchor_box.and_then(|anchor| displayed(anchor, transform));
                 RawGlyph {
                     text,
@@ -172,6 +223,7 @@ impl Collector<'_> {
                         x: origin.x,
                         y: origin.y,
                     }),
+                    pen: Pen::new(transform, glyph_box.x1, stretch, mode),
                 }
             }
             // It can't be placed on the page, so it must not match an anchor.
@@ -188,6 +240,11 @@ impl Collector<'_> {
                     bounds: empty,
                     anchor_bounds: empty,
                     origin: None,
+                    pen: Pen {
+                        end: Point { x: 0.0, y: 0.0 },
+                        direction: (0.0, 0.0),
+                        em: 0.0,
+                    },
                 }
             }
         };
@@ -195,26 +252,15 @@ impl Collector<'_> {
         Some(())
     }
 
-    /// The box of a glyph with the font's ascent as its top, if it is known.
-    fn anchor_box(
-        &mut self,
-        glyph: &font::Glyph<'_>,
-        glyph_box: kurbo::Rect,
-    ) -> Option<kurbo::Rect> {
-        let fonts = self.fonts.as_mut()?;
-        let font::Glyph::Outline(glyph) = glyph else {
-            return None;
-        };
-        let key = glyph.identifier().cache_key();
-        let ascent = fonts.ascent(key, glyph.char_code())?;
-        Some(kurbo::Rect {
-            y1: ascent * f64::from(UNITS_PER_EM),
-            ..glyph_box
-        })
+    fn font_of(&mut self, glyph: &font::Glyph<'_>) -> DrawnWith {
+        match (&mut self.fonts, glyph) {
+            (Some(fonts), font::Glyph::Outline(glyph)) => fonts.font_of(glyph),
+            _ => DrawnWith::UNKNOWN,
+        }
     }
 }
 
-/// The box of a glyph in glyph units, with y pointing up.
+/// The box of a glyph in glyph units, with y pointing up. `x1` is the advance.
 fn glyph_box(glyph: &font::Glyph<'_>) -> kurbo::Rect {
     let (advance, ink) = match glyph {
         font::Glyph::Outline(glyph) => (glyph.advance_width(), glyph.outline().bounding_box()),
@@ -264,9 +310,10 @@ impl<'a> Device<'a> for Collector<'_> {
         if matches!(mode, DrawMode::Fill(_)) {
             self.last_fill = Some(placements(run, props.transform).collect());
         }
+        let writing_mode = run.writing_mode();
         for glyph in run.glyphs() {
             let transform = props.transform * glyph.transform();
-            if self.record(glyph, transform).is_none() {
+            if self.record(glyph, transform, writing_mode).is_none() {
                 self.limit_reached = true;
                 return;
             }
@@ -325,6 +372,47 @@ mod tests {
                 "{origin:?} at {rotate} degrees"
             );
         }
+    }
+
+    #[track_caller]
+    fn assert_pen(pen: Pen, end: (f64, f64), direction: (f64, f64)) {
+        let pairs = [
+            (pen.end.x, end.0),
+            (pen.end.y, end.1),
+            (pen.direction.0, direction.0),
+            (pen.direction.1, direction.1),
+            (pen.em, 12.0),
+        ];
+        assert!(
+            pairs.iter().all(|(a, b)| (a - b).abs() < 1e-6),
+            "{pen:?} is not {end:?}, {direction:?}"
+        );
+    }
+
+    #[test]
+    fn pen_follows_the_transform() {
+        use WritingMode::{Horizontal, Vertical};
+        // 12 points, with the origin at (100, 92).
+        let upright = |stretch| Affine::new([0.012 * stretch, 0.0, 0.0, -0.012, 100.0, 92.0]);
+        let right = (1.0, 0.0);
+        let pen = Pen::new(upright(1.0), 500.0, 1.0, Horizontal);
+        assert_pen(pen, (106.0, 92.0), right);
+        // The advance isn't stretched.
+        let pen = Pen::new(upright(2.0), 500.0, 2.0, Horizontal);
+        assert_pen(pen, (106.0, 92.0), right);
+        // Without an advance there is still a direction.
+        let pen = Pen::new(upright(1.0), 0.0, 1.0, Horizontal);
+        assert_pen(pen, (100.0, 92.0), right);
+        let pen = Pen::new(upright(0.0), 0.0, 0.0, Horizontal);
+        assert_pen(pen, (100.0, 92.0), right);
+
+        let pen = Pen::new(upright(1.0), 0.0, 1.0, Vertical);
+        assert_pen(pen, (100.0, 104.0), (0.0, 1.0));
+
+        // Text that runs down the displayed page.
+        let turned = Affine::new([0.0, 0.012, 0.012, 0.0, 100.0, 92.0]);
+        let pen = Pen::new(turned, 500.0, 1.0, Horizontal);
+        assert_pen(pen, (100.0, 98.0), (0.0, 1.0));
     }
 
     #[test]
