@@ -5,7 +5,8 @@ use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 
 use crate::geometry::Frame;
-use crate::{PageInfo, PdfError};
+use crate::text::{self, Limits};
+use crate::{Glyph, PageInfo, PageText, PdfError};
 
 /// An open PDF with at least one page.
 pub struct Document {
@@ -37,6 +38,19 @@ impl Document {
     /// The pages in order, at least one.
     pub fn pages(&self) -> &[PageInfo] {
         &self.pages
+    }
+
+    /// The text of every page, in page order. A page without text has no
+    /// glyphs. A document with too much text is `TooComplex`.
+    pub fn text(&self) -> Result<Vec<PageText>, PdfError> {
+        guarded(|| {
+            let pages = text::extract(&self.pdf, Limits::default())?;
+            let pages = (1..).zip(pages).map(|(page, glyphs)| PageText {
+                page,
+                glyphs: glyphs.into_iter().map(Glyph::from).collect(),
+            });
+            Ok(pages.collect())
+        })
     }
 }
 

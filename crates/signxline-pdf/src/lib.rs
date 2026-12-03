@@ -14,6 +14,7 @@
 mod document;
 mod error;
 mod geometry;
+mod text;
 
 /// The PDF builder of the integration tests, for the unit tests.
 #[cfg(test)]
@@ -23,3 +24,4 @@ mod common;
 pub use document::Document;
 pub use error::PdfError;
 pub use geometry::{PageInfo, Point, Rect};
+pub use text::{Glyph, PageText};

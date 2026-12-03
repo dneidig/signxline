@@ -10,8 +10,8 @@ use std::sync::Arc;
 use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
 use lopdf::xref::XrefType;
 use lopdf::{
-    Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
-    dictionary,
+    Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions,
+    Stream, dictionary,
 };
 
 /// One page. The default is a Letter page with a line of text in Helvetica.
@@ -94,6 +94,130 @@ pub fn document(pages: &[Page]) -> Document {
 
 fn numbers(values: &[f64]) -> Vec<Object> {
     values.iter().map(|value| Object::from(*value)).collect()
+}
+
+/// Adds an entry to the resources of a page, such as a form to `XObject`. Page
+/// numbers start at 1.
+pub fn add_resource(
+    doc: &mut Document,
+    page: u32,
+    kind: &str,
+    name: &str,
+    value: impl Into<Object>,
+) {
+    let id = doc.get_pages()[&page];
+    let page = doc.get_dictionary_mut(id).expect("the page");
+    let resources = page.get_mut(b"Resources").and_then(Object::as_dict_mut);
+    let resources = resources.expect("the resources");
+    if !resources.has(kind.as_bytes()) {
+        resources.set(kind, Dictionary::new());
+    }
+    let entries = resources.get_mut(kind.as_bytes());
+    let entries = entries.and_then(Object::as_dict_mut).expect("the entries");
+    entries.set(name, value);
+}
+
+/// Adds a form XObject as large as a Letter page. Its font `F1` is Helvetica.
+pub fn add_form(doc: &mut Document, matrix: [f64; 6], content: &str) -> ObjectId {
+    let dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Form",
+        "BBox" => numbers(&[0.0, 0.0, 612.0, 792.0]),
+        "Matrix" => numbers(&matrix),
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => helvetica() } },
+    };
+    doc.add_object(Stream::new(dict, content.into()))
+}
+
+/// Puts a text field on a page, with this form XObject as its appearance.
+pub fn add_widget(doc: &mut Document, page: u32, rect: [f64; 4], appearance: ObjectId) {
+    let widget = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("field"),
+        "F" => 4,
+        "Rect" => numbers(&rect),
+        "AP" => dictionary! { "N" => appearance },
+    });
+    let id = doc.get_pages()[&page];
+    let page = doc.get_dictionary_mut(id).expect("the page");
+    page.set("Annots", vec![Object::Reference(widget)]);
+}
+
+/// Adds an optional content group that is switched on or off.
+pub fn add_layer(doc: &mut Document, on: bool) -> ObjectId {
+    let layer = doc.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::string_literal("Layer"),
+    });
+    let layers = vec![Object::Reference(layer)];
+    let state = if on { "ON" } else { "OFF" };
+    let properties = dictionary! {
+        "OCGs" => layers.clone(),
+        "D" => dictionary! { state => layers },
+    };
+    let catalog = doc.catalog_mut().expect("the catalog");
+    catalog.set("OCProperties", properties);
+    layer
+}
+
+/// Adds a `/ToUnicode` map with one entry. The code is in hexadecimal.
+pub fn add_to_unicode(doc: &mut Document, code: &str, text: &str) -> ObjectId {
+    let (low, high) = ("0".repeat(code.len()), "F".repeat(code.len()));
+    let units = text.encode_utf16().map(|unit| format!("{unit:04X}"));
+    let text: String = units.collect();
+    let map = format!(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CMapName /Test def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<{low}> <{high}>\nendcodespacerange\n\
+         1 beginbfchar\n<{code}> <{text}>\nendbfchar\n\
+         endcmap\nend\nend\n"
+    );
+    doc.add_object(Stream::new(Dictionary::new(), map.into()))
+}
+
+/// A Type 3 font whose only glyph is `a`, a square half an em wide.
+pub fn type3_font(doc: &mut Document) -> Dictionary {
+    let square = b"500 0 0 0 500 500 d1 0 0 500 500 re f".to_vec();
+    let square = doc.add_object(Stream::new(Dictionary::new(), square));
+    dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type3",
+        "FontBBox" => numbers(&[0.0, 0.0, 500.0, 500.0]),
+        "FontMatrix" => numbers(&[0.001, 0.0, 0.0, 0.001, 0.0, 0.0]),
+        "CharProcs" => dictionary! { "a" => square },
+        "Encoding" => dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![Object::from(97), Object::from("a")],
+        },
+        "FirstChar" => 97,
+        "LastChar" => 97,
+        "Widths" => numbers(&[500.0]),
+        "Resources" => Dictionary::new(),
+    }
+}
+
+/// A composite font with two-byte codes, not embedded and without `/ToUnicode`.
+pub fn type0_font() -> Dictionary {
+    let descendant = dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "Helvetica",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "DW" => 500,
+    };
+    dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Dictionary(descendant)],
+    }
 }
 
 /// Encrypts the document with 128-bit RC4 (`/V 2`).

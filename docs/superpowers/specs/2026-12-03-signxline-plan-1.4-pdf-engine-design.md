@@ -175,7 +175,8 @@ are bounded, per document:
 | Rendered image | §7 |
 
 Reaching a limit gives `TooComplex`, never a shortened result, because a
-silently missing anchor would be worse than an error. The limits bound
+silently missing anchor would be worse than an error. (§6.1 names text that
+hayro itself leaves out.) The limits bound
 memory, not time: hayro can't be stopped in the middle of a page. Time is
 the worker's job on the server. The desktop app has no such protection yet,
 and Plan 4.2 has to decide whether it needs the worker too.
@@ -258,6 +259,13 @@ A hayro `Device` receives each glyph run, as in Spike A. The rules:
    their place, so text on either side of one isn't joined.
 5. **Order** is drawing order. Text drawn out of reading order, such as a
    word whose letters are placed in two passes, may not match.
+6. **A glyph without a finite position** becomes U+FFFD with empty bounds. It
+   can't match, and it keeps the text around it apart.
+
+hayro leaves out some text without reporting it, so the library can't turn
+it into an error: text in form XObjects nested more than 50 deep, text inside
+tiling patterns, and text that isn't ASCII in a font hayro can't load.
+Anchors there aren't found. The crate's README lists this.
 
 `bounds` runs from the glyph's origin to its advance, and vertically over
 its ink, always including the baseline. For a Type 3 glyph it has no height
