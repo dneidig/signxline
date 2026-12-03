@@ -337,9 +337,9 @@ is the commit.
   - `background_is_opaque_white`
   - `golden_*`: text, a rotated page with an offset crop box, an image, and
     a filled form field. A pixel differs when a channel is off by more than
-    16; at most 0.5% may differ.
+    16; at most 5% of the ink may differ.
   - `golden_compare_notices_a_change`: the comparison fails when a 40 × 40
-    black square is added to a 480 × 621 image (0.54%)
+    black square is added to a white image, and when a page loses its text
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement with `hayro::render_into`, so that the size is
   ours: `hayro::render` cuts fractions off. The size is checked before

@@ -861,6 +861,7 @@ dependencies = [
  "hayro-interpret",
  "hayro-syntax",
  "lopdf",
+ "png",
  "thiserror",
 ]
 

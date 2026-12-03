@@ -7,7 +7,10 @@ use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use crate::ascent::FontIndex;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
-use crate::{AnchorMatch, AnchorQuery, Glyph, PageInfo, PageText, PdfError, anchor};
+use crate::{
+    AnchorMatch, AnchorQuery, Glyph, PageImage, PageInfo, PageText, PdfError, RenderSize, anchor,
+    render,
+};
 
 /// An open PDF with at least one page.
 pub struct Document {
@@ -77,6 +80,23 @@ impl Document {
                 }
             }
             Ok(found)
+        })
+    }
+
+    /// Renders a page on white, with its annotations, so filled form fields
+    /// show. Page numbers start at 1. The longest side is at most 8192 pixels
+    /// and the image at most 32 million pixels, otherwise the result is
+    /// `ImageTooLarge`.
+    pub fn render(&self, page: u32, size: RenderSize) -> Result<PageImage, PdfError> {
+        guarded(|| {
+            let mut pages = self.pages.iter().zip(self.pdf.pages().iter());
+            let Some((info, found)) = pages.find(|(info, _)| info.number == page) else {
+                return Err(PdfError::PageOutOfRange {
+                    page,
+                    pages: self.pages.len() as u32,
+                });
+            };
+            render::render(found, info, size)
         })
     }
 }

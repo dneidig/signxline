@@ -177,9 +177,11 @@ are bounded, per document:
 Reaching a limit gives `TooComplex`, never a shortened result, because a
 silently missing anchor would be worse than an error. (§6.1 names text that
 hayro itself leaves out.) The limits bound
-memory, not time: hayro can't be stopped in the middle of a page. Time is
-the worker's job on the server. The desktop app has no such protection yet,
-and Plan 4.2 has to decide whether it needs the worker too.
+the results, not hayro's own work: it can't be stopped in the middle of a
+page, and a crafted pattern can make it allocate far more than the image
+needs. Time and memory are the worker's job on the server. The desktop app
+has no such protection yet, and Plan 4.2 has to decide whether it needs the
+worker too.
 
 ## 4. Opening
 
@@ -404,8 +406,11 @@ the top from §6.2. 1.4b needs `last` for `anchorHorizontalAlignment`.
   only, and lossy WebP needs the C library. 1.4b decides it with the mobile
   performance budget in view.
 - **Golden renders** are PNG files of pages the tests build themselves. A
-  pixel differs when a channel is off by more than 16. A test fails when
-  more than 0.5% of the pixels differ.
+  pixel differs when a channel is off by more than 16, because hayro's
+  anti-aliasing depends on the processor. A test fails when more than 5% of
+  the ink differs, which is every pixel that isn't white in both images. A
+  share of the whole page wouldn't notice a missing line of text. Each test
+  also checks where the ink is, without the stored file.
 
 ## 8. Form fields
 

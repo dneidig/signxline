@@ -119,14 +119,45 @@ pub fn add_resource(
 
 /// Adds a form XObject as large as a Letter page. Its font `F1` is Helvetica.
 pub fn add_form(doc: &mut Document, matrix: [f64; 6], content: &str) -> ObjectId {
+    add_form_with_size(doc, (612.0, 792.0), matrix, content)
+}
+
+fn add_form_with_size(
+    doc: &mut Document,
+    (width, height): (f64, f64),
+    matrix: [f64; 6],
+    content: &str,
+) -> ObjectId {
     let dict = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Form",
-        "BBox" => numbers(&[0.0, 0.0, 612.0, 792.0]),
+        "BBox" => numbers(&[0.0, 0.0, width, height]),
         "Matrix" => numbers(&matrix),
         "Resources" => dictionary! { "Font" => dictionary! { "F1" => helvetica() } },
     };
     doc.add_object(Stream::new(dict, content.into()))
+}
+
+/// Adds an image XObject with 8 bits per channel. The rows start at the top.
+pub fn add_image(doc: &mut Document, width: u32, height: u32, rgb: Vec<u8>) -> ObjectId {
+    let dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => width,
+        "Height" => height,
+        "ColorSpace" => "DeviceRGB",
+        "BitsPerComponent" => 8,
+    };
+    doc.add_object(Stream::new(dict, rgb))
+}
+
+/// Puts a text field on a page whose appearance shows the text in 18 point
+/// Helvetica, 4 points from the left and 9 from the bottom of the field.
+pub fn add_filled_field(doc: &mut Document, page: u32, rect: [f64; 4], text: &str) {
+    let size = (rect[2] - rect[0], rect[3] - rect[1]);
+    let content = format!("/Tx BMC q BT /F1 18 Tf 4 9 Td ({text}) Tj ET Q EMC");
+    let appearance = add_form_with_size(doc, size, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &content);
+    add_widget(doc, page, rect, appearance);
 }
 
 /// Puts a text field on a page, with this form XObject as its appearance.

@@ -16,6 +16,7 @@ mod ascent;
 mod document;
 mod error;
 mod geometry;
+mod render;
 mod text;
 
 /// The PDF builder of the integration tests, for the unit tests.
@@ -27,4 +28,5 @@ pub use anchor::{AnchorMatch, AnchorQuery};
 pub use document::Document;
 pub use error::PdfError;
 pub use geometry::{PageInfo, Point, Rect};
+pub use render::{PageImage, RenderSize};
 pub use text::{Glyph, PageText};

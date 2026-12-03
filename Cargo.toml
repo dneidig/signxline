@@ -53,3 +53,4 @@ lopdf = { version = "0.47", default-features = false }
 tempfile = "3"
 assert_cmd = "2"
 tracing-test = "0.2"
+png = "0.18"
