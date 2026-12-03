@@ -22,8 +22,8 @@ fn assert_none(differences: &[String]) {
 #[test]
 fn built_and_mutated_files() {
     let files: BTreeMap<(&str, String), Vec<u8>> = [
-        (BUILT, corpus_support::built_files()),
-        (MUTATED, corpus_support::mutated_files()),
+        (BUILT, corpus_support::built::built_files()),
+        (MUTATED, corpus_support::built::mutated_files()),
     ]
     .into_iter()
     .flat_map(|(set, files)| {
@@ -76,8 +76,8 @@ fn every_manifest_line_has_a_licence() {
 fn manifest_matches_the_built_files() {
     let lines = manifest();
     let sets = [
-        (BUILT, corpus_support::built_files()),
-        (MUTATED, corpus_support::mutated_files()),
+        (BUILT, corpus_support::built::built_files()),
+        (MUTATED, corpus_support::built::mutated_files()),
     ];
     for (set, files) in sets {
         let made: BTreeSet<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
@@ -96,8 +96,8 @@ fn manifest_matches_the_built_files() {
 #[test]
 fn mutated_files_are_always_the_same() {
     let (first, second) = (
-        corpus_support::mutated_files(),
-        corpus_support::mutated_files(),
+        corpus_support::built::mutated_files(),
+        corpus_support::built::mutated_files(),
     );
     for ((name, first), (_, second)) in first.iter().zip(&second) {
         assert!(first == second, "{name}");

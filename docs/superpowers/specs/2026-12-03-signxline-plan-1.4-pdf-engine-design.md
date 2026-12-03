@@ -608,7 +608,7 @@ workspace of its own like `spikes/`:
 - cargo-fuzz aborts on any panic, so `catch_unwind` can't hide one.
 - CI runs each target for 60 seconds on pull requests that touch the crate,
   and for 15 minutes once a week. It needs a pinned nightly toolchain, in
-  that job only.
+  that job only. The input of a crash is printed in the job's log as base64.
 
 ## 12. Dependencies
 
@@ -624,9 +624,10 @@ workspace of its own like `spikes/`:
 | `sha2` | 0.11 (in the workspace), tests only | MIT OR Apache-2.0 | Corpus checks |
 | `libfuzzer-sys` | 0.4, fuzz workspace only | (MIT OR Apache-2.0) AND NCSA | Fuzzing |
 
-- `cargo deny check` covers everything these pull in, and runs in the first
-  task. A licence outside the list in `CLEAN_ROOM.md` is a stop, not a new
-  allow-list entry.
+- `cargo deny check` covers everything these pull in, except
+  `libfuzzer-sys`, and runs in the first task. The fuzz workspace is outside
+  it: the licences in its lock file were checked by hand. A licence outside
+  the list in `CLEAN_ROOM.md` is a stop, not a new allow-list entry.
 - hayro bundles replacement fonts for the standard 14. Spike A found them to
   be PDFium's Foxit fonts under a BSD licence. `NOTICE` gets an entry.
 - `NOTICE` also gets the Adobe CMap data (BSD-3-Clause) in `hayro-cmap` and
@@ -640,9 +641,10 @@ workspace of its own like `spikes/`:
   files may be used, changed and distributed for any purpose if their notices
   are kept. See §15. The Adobe glyph lists in `hayro-font` and lopdf are
   BSD-3-Clause, which is in the list. `NOTICE` has all of them.
-- **NCSA isn't in the `CLEAN_ROOM.md` list.** It is a permissive licence,
-  and `libfuzzer-sys` is never part of a signxline binary, but the list has
-  no exception for tools. See §15.
+- **NCSA isn't in the `CLEAN_ROOM.md` list,** and neither is the LLVM
+  exception to Apache-2.0 that files of libFuzzer, inside `libfuzzer-sys`,
+  carry. NCSA is a permissive licence, and `libfuzzer-sys` is never part of a
+  signxline binary, but the list has no exception for tools. See §15.
 
 ## 13. What 1.4b builds on this
 
@@ -696,7 +698,8 @@ Logged in [`decisions.md`](../../compat/decisions.md):
 D-0144 is free.
 
 **Questions for the maintainer.** The spec takes the first answer in each
-case, and only the named task waits for a reply:
+case, and the work goes ahead on it as a proposal. The maintainer decides
+when merging. The fuzz targets and each CI job are easy to take out again:
 
 1. Third-party corpus files are fetched by pinned commit and never
    committed (§10). Is that enough, or do you want files in the repository?

@@ -45,8 +45,8 @@ fn print_manifest() -> Result<(), String> {
 
     let mut files: Vec<(Line, Option<Vec<u8>>)> = Vec::new();
     let sets = [
-        (BUILT, corpus_support::built_files()),
-        (MUTATED, corpus_support::mutated_files()),
+        (BUILT, corpus_support::built::built_files()),
+        (MUTATED, corpus_support::built::mutated_files()),
     ];
     for (set, made) in sets {
         let made = made.into_iter();

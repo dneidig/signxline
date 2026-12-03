@@ -507,7 +507,8 @@ is the commit.
 
 ### Task 10: Fuzzing
 
-**Needs the maintainer's answers** to questions 2 and 3 of spec §15.
+**Goes ahead as a proposal:** questions 2 and 3 of spec §15 are open, and the
+maintainer decides them when merging.
 
 **Files:**
 - Create: `crates/signxline-pdf/fuzz/Cargo.toml` (its own workspace),
@@ -529,7 +530,7 @@ is the commit.
 - [ ] **Step 3:** Write the workflow: 60 seconds per target on pull requests
   that touch `crates/signxline-pdf`, 15 minutes weekly, `permissions:
   contents: read`, and the nightly toolchain and cargo-fuzz pinned to exact versions. The input that
-  caused a crash is uploaded as an artifact.
+  caused a crash is printed in the log as base64, which needs no new action.
 - [ ] **Step 4:** Run `make lint`, `make deny` and `make test`.
   Expected: PASS. The main workspace doesn't contain the fuzz crate.
 - [ ] **Step 5: Commit** `test(pdf): fuzz the parser and the anchor search`

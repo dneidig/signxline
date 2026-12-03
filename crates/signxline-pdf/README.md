@@ -88,6 +88,7 @@ message.
 |---------|--------------|
 | `make test` | All tests, and a corpus of 99 files that are made in code |
 | `make test-corpus` | Fetches 433 real and malformed PDFs at pinned commits, checks them, and runs them |
+| `make fuzz` | Fuzzes opening, the anchor search and rewriting, one minute each. Needs a nightly toolchain and cargo-fuzz, see the `Makefile` |
 | `SIGNXLINE_BLESS=1 cargo test -p signxline-pdf --test render` | Writes the golden images again. Look at each one before you commit it |
 
 The design is in

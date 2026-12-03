@@ -32,6 +32,7 @@ changes and what every contribution must agree to.
 | `make test` | Runs all tests; PostgreSQL tests are skipped |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
+| `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
 | `make deny` | `cargo deny check` (licences, advisories, sources) |
 

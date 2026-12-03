@@ -1,10 +1,11 @@
 //! The corpus: its files, its manifest, and what is tried with each file.
 //!
-//! The test `corpus` and the example `corpus_outcomes` include this module, and
-//! each uses a part of it. Both also have the module `common`.
+//! The test `corpus` and the examples `corpus_outcomes` and `fuzz_seeds`
+//! include this module, and each uses a part of it. All three also have the
+//! module `common`.
 #![allow(dead_code)]
 
-mod built;
+pub mod built;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -18,8 +19,6 @@ use std::thread;
 
 use sha2::{Digest, Sha256};
 use signxline_pdf::{AnchorQuery, Document, PdfError, RenderSize};
-
-pub use built::{built_files, mutated_files};
 
 pub const ANCHOR: &str = "/sn1/";
 const STAMP: &str = "Envelope ID: 00000000-0000-4000-8000-000000000001";
