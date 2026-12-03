@@ -22,3 +22,93 @@ Third-party material
    They are used as test inputs: they are fetched at run time into a
    git-ignored cache at pinned commits, and their files are not committed to
    this repository or modified.
+
+3. Foxit fonts from PDFium, bundled in the hayro-font crate
+   https://github.com/LaurenzV/hayro (hayro-font, assets/*.pfb)
+   signxline-pdf uses them in place of the 14 standard PDF fonts when a
+   document doesn't embed them. They are compiled into binaries that include
+   that crate, and their files are not committed to this repository. The
+   crate's assets/README.md says that they were extracted from PDFium and
+   gives this original copyright notice:
+
+     Copyright 2014 PDFium Authors. All rights reserved.
+      Use of this source code is governed by a BSD-style license that can be
+      found in the LICENSE file.
+
+     Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
+
+   Their licence, from the crate's assets/LICENSE_FOXIT:
+
+     Copyright 2014 PDFium Authors. All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+        * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+        * Redistributions in binary form must reproduce the above
+     copyright notice, this list of conditions and the following disclaimer
+     in the documentation and/or other materials provided with the
+     distribution.
+        * Neither the name of Google Inc. nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+4. Adobe CMap resources, bundled in the hayro-cmap crate
+   https://github.com/LaurenzV/hayro (hayro-cmap, assets/cmaps.brotli)
+   signxline-pdf uses them to read text in fonts that name a predefined
+   CMap. They are compiled into binaries that include that crate, and are
+   not committed to this repository. Their licence, from the crate's
+   assets/LICENSE.txt:
+
+     Copyright 1990-2023 Adobe. All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+     Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+
+     Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+
+     Neither the name of Adobe nor the names of its contributors may be
+     used to endorse or promote products derived from this software without
+     specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+5. ICC colour profiles, bundled in the hayro-interpret and hayro-jpeg2000
+   crates
+   https://github.com/LaurenzV/hayro (assets/*.icc in both crates)
+   They are compiled into binaries that include those crates, and are not
+   committed to this repository. The README files in the two assets folders
+   say that the CMYK (CGATS001) and ProPhoto profiles come from
+   https://github.com/saucecontrol/Compact-ICC-Profiles, that the Lab
+   profile was made with LCMS, and that all of them are available under
+   CC0-1.0.

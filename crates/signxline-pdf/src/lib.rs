@@ -1,0 +1,18 @@
+//! The PDF engine of signxline.
+//!
+//! hayro does all the reading, and lopdf is used only to write files. Neither
+//! crate's types are part of the public API. This crate depends on no other
+//! signxline crate.
+//!
+//! A panic in a dependency is returned as [`PdfError::Internal`]. Stack
+//! overflow, memory exhaustion and endless loops can't be caught, so untrusted
+//! files belong in a separate process. The panic hook still runs before a
+//! panic is caught, and its message can quote the document: a program that
+//! logs stderr should set a hook that prints no message.
+#![forbid(unsafe_code)]
+
+mod document;
+mod error;
+
+pub use document::Document;
+pub use error::PdfError;

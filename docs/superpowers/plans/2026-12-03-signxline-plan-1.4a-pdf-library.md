@@ -109,6 +109,11 @@ origin follows from the table in spec §5:
   - `password_required`: encrypted by lopdf with user password `x`
   - `opens_with_empty_user_password`: only an owner password is set
   - `unsupported_encryption`: an `/Encrypt` dictionary with `/V 9`
+  - `encrypted_file_without_a_trailer_is_refused`,
+    `encrypt_entry_that_leads_nowhere_is_refused`,
+    `public_key_encryption_without_a_trailer_is_refused`,
+    `aes_encryption_opens_only_with_a_known_filter` and
+    `plain_file_with_the_name_standard_opens` (spec §4)
   - `panic_becomes_internal` *(unit)*: calls `guarded`
   - `errors_hold_no_document_text`: a garbage file containing `SECRET`;
     neither `Display` nor `Debug` of the error has it
@@ -164,6 +169,8 @@ origin follows from the table in spec §5:
   with `/sn1/` at (100, 700) on a 612 × 792 page. The `/` glyph's box is
   `0 -19 278 737`, so its width is 0.278 × 12 and its top is
   792 - 700 - 0.737 × 12.
+  - `encrypted_text_is_decrypted`: the text of a file with an empty user
+    password
   - `first_glyph_bounds`: x 100.0, y 83.156, width 3.336, height 9.072, to
     0.05
   - `offset_page_origins_in_all_rotations`: the raw origins match the table
@@ -435,7 +442,8 @@ is the commit.
   - `stamp_refuses_other_characters`: `é` and a newline
   - `original_text_is_kept`
   - `empty_password_file_is_stamped_unencrypted`: the result has no
-    `/Encrypt`, and its text is readable
+    `/Encrypt` and no encryption dictionary, so `Document::open` accepts it,
+    and its text is readable
   - `remove_fields`: no widgets and no `/AcroForm`; a link annotation stays;
     the page text is unchanged; the field's value is gone from the rendered
     page and from the file's objects, also when
@@ -536,7 +544,8 @@ is the commit.
   is also a doc test, the limits, and the known gaps (text out of reading
   order, anchors across lines, Type 3 and vertical text, XFA).
 - [ ] **Step 2:** Compare the decisions and the spec with the code. Correct
-  what differs.
+  what differs. Check where the glyph-name tables in `hayro-font` and lopdf
+  come from, and add a `NOTICE` entry if their licence asks for one.
 - [ ] **Step 3:** Run `make lint`, `make deny`, `make test` and
   `make test-corpus`, and in `spikes/`: `cargo test -p anchors` and
   `cargo test -p incremental`. Record the commands and results for the pull

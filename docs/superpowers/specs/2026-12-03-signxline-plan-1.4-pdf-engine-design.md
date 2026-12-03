@@ -155,6 +155,11 @@ the server the child process is the boundary, because stack overflow,
 memory exhaustion and endless loops can't be caught. The library starts no
 threads.
 
+Rust's panic hook still prints a dependency's panic message to stderr before
+the panic is caught, and that message could quote the document. A library
+shouldn't replace the process's hook. So the render worker (1.4b) and the
+desktop app (4.2) must set one that prints no message.
+
 ### 3.5 Limits
 
 A small file can describe an enormous result. For example, hayro limits how
@@ -182,6 +187,29 @@ and Plan 4.2 has to decide whether it needs the worker too.
 - A file that opens with the empty password is accepted, as SP1 design §7
   refuses only PDFs that *need* a password. Stamping such a file writes it
   without encryption. See D-0142.
+- When hayro repairs an encrypted file, it can lose track of the encryption:
+  - If the repair finds the trailer but the empty password is wrong, the
+    result is `Malformed` instead of `PasswordRequired`.
+  - If it finds no usable trailer, it would read the encrypted content as if
+    it were plain. So a file with an `/Encrypt` entry or an encryption
+    dictionary is opened a second time with a made-up password. If that
+    works, nothing was decrypted, and the result is `UnsupportedEncryption`.
+    This also refuses the rare plain file that still holds an old encryption
+    dictionary, or the name `/Encrypt` in uncompressed text. Our own rewritten
+    files must not hold such a dictionary (§9).
+- hayro reads data as plain when its crypt filter is missing or of an unknown
+  method. So the filters for strings and streams must be `Identity`, or use
+  the method `V2`, `AESV2` or `AESV3`. Otherwise the result is
+  `UnsupportedEncryption`.
+- Some encrypted files can't be recognised from outside hayro. They open with
+  unreadable content. All of them are damaged or deliberately odd. The known
+  cases are:
+  - a file that has lost both its trailer and its encryption dictionary
+  - a file without its trailer that uses another vendor's security handler
+  - an unknown crypt filter in an encryption dictionary that is written inside
+    the trailer instead of as an object
+  - a lost trailer or an unknown crypt filter, in a file that spells the
+    names we look for with `#` escapes
 - Embedded JavaScript is never run. The library has no interpreter for it.
 
 ## 5. Coordinates
@@ -411,6 +439,8 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
   hayro's, in the same order. The two read an unusual page tree differently,
   and a page count alone wouldn't show a page that was skipped or stamped
   twice.
+- The encryption dictionary of a decrypted file is deleted, not only its
+  `/Encrypt` entry. Otherwise §4 would refuse the result.
 - The result is opened again before it is returned.
 - If lopdf can't load the original, the page lists differ, or the result
   doesn't open or has a different page count, the error is `CannotRewrite`.
@@ -519,6 +549,12 @@ workspace of its own like `spikes/`:
   allow-list entry.
 - hayro bundles replacement fonts for the standard 14. Spike A found them to
   be PDFium's Foxit fonts under a BSD licence. `NOTICE` gets an entry.
+- `NOTICE` also gets the Adobe CMap data (BSD-3-Clause) in `hayro-cmap` and
+  the colour profiles below.
+- **CC0-1.0 isn't in the `CLEAN_ROOM.md` list.** `hayro-interpret` and
+  `hayro-jpeg2000` are Apache-2.0 OR MIT, so `cargo deny` passes, but they
+  embed small ICC colour profiles. The README files beside them give the
+  licence as CC0-1.0. No feature leaves them out. See §15.
 - **NCSA isn't in the `CLEAN_ROOM.md` list.** It is a permissive licence,
   and `libfuzzer-sys` is never part of a signxline binary, but the list has
   no exception for tools. See §15.
@@ -589,6 +625,10 @@ case, and only the named task waits for a reply:
    Is that right? *(rewriting task)*
 5. May a PDF that opens without a password, but restricts editing, be
    stamped and saved unencrypted (D-0142)? *(rewriting task)*
+6. hayro embeds colour profiles under CC0-1.0, a public-domain dedication
+   that isn't in the `CLEAN_ROOM.md` list (§12). Is that acceptable? If not,
+   hayro can't be used as it is published. *(merging; the spec goes ahead on
+   the assumption that it is)*
 
 ## 16. Risks
 

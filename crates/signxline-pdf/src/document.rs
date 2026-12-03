@@ -1,0 +1,152 @@
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use hayro_syntax::object::{Dict, Name, Object};
+use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+
+use crate::PdfError;
+
+/// An open PDF with at least one page.
+pub struct Document {
+    pdf: Pdf,
+}
+
+impl Document {
+    /// Opens a PDF. A broken cross-reference table is repaired when possible,
+    /// and an encrypted file is accepted when the empty password opens it.
+    pub fn open(bytes: Vec<u8>) -> Result<Document, PdfError> {
+        guarded(|| {
+            let pdf = Pdf::new(bytes).map_err(load_error)?;
+            check_encryption(&pdf)?;
+            // hayro gives an empty list when the page tree can be read but
+            // holds no usable page. Without a readable page tree it searches
+            // all objects for pages, and finding none is `Invalid`.
+            if pdf.pages().is_empty() {
+                return Err(PdfError::NoPages);
+            }
+            Ok(Document { pdf })
+        })
+    }
+}
+
+/// Shows the page count only, so that a document can't end up in a log.
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("pages", &self.pdf.pages().len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Refuses a file that hayro would read without decrypting it.
+fn check_encryption(pdf: &Pdf) -> Result<(), PdfError> {
+    let bytes: &[u8] = pdf.data().as_ref();
+    let has_entry = has_name(bytes, b"/Encrypt");
+    // Reading every object is slow, so look for the names first.
+    if !has_entry && !has_name(bytes, b"/Standard") && !has_name(bytes, b"/Recipients") {
+        return Ok(());
+    }
+    // Without a trailer, nothing refers to the encryption dictionary, so it is
+    // searched for.
+    let dicts: Vec<Dict<'_>> = pdf
+        .objects()
+        .into_iter()
+        .filter_map(|object| match object {
+            Object::Dict(dict) if is_encryption_dict(&dict) => Some(dict),
+            _ => None,
+        })
+        .collect();
+    if !has_entry && dicts.is_empty() {
+        return Ok(());
+    }
+    if dicts.iter().all(has_known_filters) && is_decrypted(pdf) {
+        Ok(())
+    } else {
+        Err(PdfError::UnsupportedEncryption)
+    }
+}
+
+/// Password encryption has `/O`, `/U` and `/R`. Public-key encryption has
+/// `/Recipients`, either directly or inside `/CF`.
+fn is_encryption_dict(dict: &Dict<'_>) -> bool {
+    let has = |keys: &[&str]| keys.iter().all(|key| dict.contains_key(key));
+    has(&["Filter", "V"]) && (has(&["O", "U", "R"]) || has(&["Recipients"]) || has(&["CF"]))
+}
+
+/// Whether hayro knows the crypt filters for strings and streams. It reads the
+/// data of any other filter as if it were plain.
+fn has_known_filters(dict: &Dict<'_>) -> bool {
+    if !matches!(dict.get::<i32>("V"), Some(4 | 5)) {
+        return true;
+    }
+    ["StmF", "StrF"].iter().all(|key| {
+        let Some(name) = dict.get::<Name<'_>>(key) else {
+            return false;
+        };
+        if name.as_str() == "Identity" {
+            return true;
+        }
+        dict.get::<Dict<'_>>("CF")
+            .and_then(|filters| filters.get::<Dict<'_>>(&*name))
+            .and_then(|filter| filter.get::<Name<'_>>("CFM"))
+            .is_some_and(|method| matches!(method.as_str(), "V2" | "AESV2" | "AESV3"))
+    })
+}
+
+/// Whether hayro really decrypts the file. When it repairs a file without a
+/// usable trailer, it reads the encrypted content as if it were plain, and then
+/// any password opens the file.
+fn is_decrypted(pdf: &Pdf) -> bool {
+    const WRONG_PASSWORD: &str = "signxline: not the password";
+    Pdf::new_with_password(pdf.data().clone(), WRONG_PASSWORD).is_err()
+}
+
+/// Whether the bytes contain this name, and not only a longer one.
+fn has_name(bytes: &[u8], name: &[u8]) -> bool {
+    bytes.windows(name.len()).enumerate().any(|(at, window)| {
+        window == name
+            && !bytes
+                .get(at + name.len())
+                .is_some_and(|next| next.is_ascii_alphanumeric())
+    })
+}
+
+fn load_error(error: LoadPdfError) -> PdfError {
+    match error {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => PdfError::PasswordRequired,
+        LoadPdfError::Decryption(
+            DecryptionError::MissingIDEntry
+            | DecryptionError::InvalidEncryption
+            | DecryptionError::UnsupportedAlgorithm,
+        ) => PdfError::UnsupportedEncryption,
+        LoadPdfError::Invalid => PdfError::Malformed,
+    }
+}
+
+/// Runs `f` and turns a panic into [`PdfError::Internal`]. Every public method
+/// that does fallible work goes through it.
+///
+/// `AssertUnwindSafe` is sound here: what `f` can leave half-done is hayro's
+/// caches, and using those again can at worst give another error or panic,
+/// which is caught the same way.
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, PdfError>) -> Result<T, PdfError> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(PdfError::Internal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_becomes_internal() {
+        let result: Result<(), PdfError> = guarded(|| panic!("a dependency panicked"));
+        assert_eq!(result, Err(PdfError::Internal));
+
+        // Results that aren't panics pass through.
+        assert_eq!(guarded(|| Ok(7)), Ok(7));
+        assert_eq!(
+            guarded(|| Err::<(), _>(PdfError::NoPages)),
+            Err(PdfError::NoPages)
+        );
+    }
+}
