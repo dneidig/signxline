@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg lint deny
+.PHONY: dev test test-pg test-corpus lint deny
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -20,6 +20,12 @@ test-pg:
 	@trap 'docker stop $(PG_CONTAINER) >/dev/null' EXIT; \
 	until docker exec $(PG_CONTAINER) pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	SIGNXLINE_TEST_PG_URL=$(PG_URL) cargo test --workspace
+
+# Fetch the PDFs of the corpus, check them and run them. Needs the network once.
+# The files that are made in code run in `make test`.
+test-corpus:
+	bash scripts/fetch-pdf-corpus.sh --verify
+	cargo test --release -p signxline-pdf --test corpus -- --ignored
 
 lint:
 	cargo fmt --check
