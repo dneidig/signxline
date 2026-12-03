@@ -413,7 +413,8 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
   twice.
 - The result is opened again before it is returned.
 - If lopdf can't load the original, the page lists differ, or the result
-  doesn't open or has a different page count, the error is `CannotRewrite`. hayro repairs some damaged files that lopdf
+  doesn't open or has a different page count, the error is `CannotRewrite`.
+  hayro repairs some damaged files that lopdf
   can't load, so a file can open and still fail here.
 
 **`stamp_all_pages(text)`** draws one line at the top-left of every page.
@@ -423,14 +424,22 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
   rotated pages. See D-0143.
 - Printable ASCII only, otherwise `UnsupportedText`. An envelope ID is a
   GUID. Names in other scripts need an embedded font, which is 1.6's.
-- Existing page content is wrapped in `q … Q`, so a matrix it leaves changed
-  doesn't move the stamp. Content with more `Q` than `q` can still undo the
-  wrapper. So the stamp is searched for in the result, and if it isn't at
-  its place on every page, the error is `CannotRewrite`.
+- Existing page content is wrapped, so a matrix it leaves changed doesn't
+  move the stamp. A single `q … Q` isn't enough when the content has more
+  `Q` than `q`, or the reverse. So the operators of the page's whole content
+  are counted. With *m* the furthest the depth falls below zero and *d* the
+  depth at the end, *m* + 1 `q` go before the content and *m* + 1 + *d* `Q`
+  after it. Content that can't be parsed for this is `CannotRewrite`.
+- The stamp is then searched for in the result. If it isn't at its place on
+  every page, the error is `CannotRewrite`. This alone wouldn't be enough:
+  hayro saves the state once more than the file says, so it can show a stamp
+  in place that other viewers move.
 
 **`remove_form_fields()`** deletes every widget annotation and the catalog's
-`/AcroForm`, and draws nothing in their place. Objects that nothing refers
-to any more are dropped, so the old values don't stay in the file. Other
+`/AcroForm`, and draws nothing in their place. The field and widget
+objects themselves are deleted, even if something else, such as the structure
+tree of a tagged PDF, still refers to them. Otherwise the old values would
+stay in the file. Other
 annotations stay. 1.4b
 calls it after it has turned the fields into tabs. Flattening, which draws
 the values first, is 1.6's.
@@ -438,7 +447,7 @@ the values first, is 1.6's.
 ## 10. Corpus
 
 `crates/signxline-pdf/corpus/manifest.tsv` has one line per file: set, path,
-SHA-256, source repository and commit, licence, and two expected outcomes:
+SHA-256 (fetched files only), source repository and commit, licence, and two expected outcomes:
 one for reading and one for rewriting. Each is `ok` or an error variant. The
 second is `-` for a file that doesn't open.
 
