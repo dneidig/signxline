@@ -96,6 +96,19 @@ fn numbers(values: &[f64]) -> Vec<Object> {
     values.iter().map(|value| Object::from(*value)).collect()
 }
 
+/// The root of the page tree.
+pub fn page_tree(doc: &Document) -> ObjectId {
+    let catalog = doc.catalog().expect("the catalog");
+    let tree = catalog.get(b"Pages").and_then(Object::as_reference);
+    tree.expect("the page tree")
+}
+
+/// The dictionary of a page. Page numbers start at 1.
+pub fn page_mut(doc: &mut Document, page: u32) -> &mut Dictionary {
+    let id = doc.get_pages()[&page];
+    doc.get_dictionary_mut(id).expect("the page")
+}
+
 /// Adds an entry to the resources of a page, such as a form to `XObject`. Page
 /// numbers start at 1.
 pub fn add_resource(
@@ -297,10 +310,15 @@ pub fn encrypt(doc: &mut Document, owner_password: &str, user_password: &str) {
 /// Encrypts the document with 128-bit AES (`/V 4`), with the empty user
 /// password. The crypt filter is called `StdCF`.
 pub fn encrypt_aes(doc: &mut Document) {
+    encrypt_aes_with(doc, true);
+}
+
+/// Like [`encrypt_aes`]. Objects of the type `Metadata` can be left out.
+pub fn encrypt_aes_with(doc: &mut Document, encrypt_metadata: bool) {
     let filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
     let state = EncryptionState::try_from(EncryptionVersion::V4 {
         document: doc,
-        encrypt_metadata: true,
+        encrypt_metadata,
         crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), filter)]),
         stream_filter: b"StdCF".to_vec(),
         string_filter: b"StdCF".to_vec(),

@@ -2,19 +2,19 @@ use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use hayro_syntax::object::{Dict, Name, Object};
-use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
+use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 
 use crate::ascent::FontIndex;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
 use crate::{
     AnchorMatch, AnchorQuery, FormField, Glyph, PageImage, PageInfo, PageText, PdfError,
-    RenderSize, anchor, form, render,
+    RenderSize, anchor, form, render, rewrite,
 };
 
 /// An open PDF with at least one page.
 pub struct Document {
-    pdf: Pdf,
+    data: PdfData,
     pages: Vec<PageInfo>,
 }
 
@@ -24,6 +24,11 @@ impl Document {
     pub fn open(bytes: Vec<u8>) -> Result<Document, PdfError> {
         guarded(|| {
             let pdf = Pdf::new(bytes).map_err(load_error)?;
+            let infos = (1..)
+                .zip(pdf.pages().iter())
+                .map(|(number, page)| Frame::new(page).map(|frame| frame.page_info(number)))
+                .collect::<Result<Vec<_>, _>>();
+            // It reads all objects, so it comes last, see `read`.
             check_encryption(&pdf)?;
             // hayro gives an empty list when the page tree can be read but
             // holds no usable page. Without a readable page tree it searches
@@ -31,12 +36,19 @@ impl Document {
             if pdf.pages().is_empty() {
                 return Err(PdfError::NoPages);
             }
-            let pages = (1..)
-                .zip(pdf.pages().iter())
-                .map(|(number, page)| Frame::new(page).map(|frame| frame.page_info(number)))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Document { pdf, pages })
+            Ok(Document {
+                data: pdf.data().clone(),
+                pages: infos?,
+            })
         })
+    }
+
+    /// Reads the file again, for one operation. hayro repairs its list of objects
+    /// when it meets a wrong offset, and can find other versions of objects then.
+    /// With a `Pdf` for all operations, the result of one could depend on which
+    /// others ran before it.
+    pub(crate) fn read(&self) -> Result<Pdf, PdfError> {
+        Pdf::new(self.data.clone()).map_err(load_error)
     }
 
     /// The pages in order, at least one.
@@ -48,7 +60,7 @@ impl Document {
     /// glyphs. A document with too much text is `TooComplex`.
     pub fn text(&self) -> Result<Vec<PageText>, PdfError> {
         guarded(|| {
-            let pages = text::extract(&self.pdf, Limits::default())?;
+            let pages = text::extract(&self.read()?, Limits::default())?;
             let pages = (1..).zip(pages).map(|(page, glyphs)| PageText {
                 page,
                 glyphs: glyphs.into_iter().map(Glyph::from).collect(),
@@ -67,8 +79,11 @@ impl Document {
             if queries.is_empty() {
                 return Ok(found);
             }
-            let fonts = FontIndex::new(&self.pdf);
-            let pages = text::extract_with(&self.pdf, Limits::default(), Some(fonts))?;
+            // The fonts are searched for in all objects, so they have a `Pdf` of
+            // their own, see `read`.
+            let (pdf, font_pdf) = (self.read()?, self.read()?);
+            let fonts = FontIndex::new(&font_pdf);
+            let pages = text::extract_with(&pdf, Limits::default(), Some(fonts))?;
             for (page, glyphs) in (1..).zip(&pages) {
                 let on_page = anchor::search_page(glyphs, queries);
                 for (matches, on_page) in found.iter_mut().zip(on_page) {
@@ -89,7 +104,8 @@ impl Document {
     /// `ImageTooLarge`.
     pub fn render(&self, page: u32, size: RenderSize) -> Result<PageImage, PdfError> {
         guarded(|| {
-            let mut pages = self.pages.iter().zip(self.pdf.pages().iter());
+            let pdf = self.read()?;
+            let mut pages = self.pages.iter().zip(pdf.pages().iter());
             let Some((info, found)) = pages.find(|(info, _)| info.number == page) else {
                 return Err(PdfError::PageOutOfRange {
                     page,
@@ -106,12 +122,31 @@ impl Document {
     /// fields, or too much text in them, is `TooComplex`. One with a list of
     /// fields or choices that can't be read to its end is `Malformed`.
     pub fn form_fields(&self) -> Result<Vec<FormField>, PdfError> {
-        guarded(|| form::read(&self.pdf, form::Limits::default()))
+        guarded(|| form::read(&self.read()?, form::Limits::default()))
     }
 
     /// Whether the document has a signature. Writing the file again breaks it.
     pub fn has_signatures(&self) -> Result<bool, PdfError> {
-        guarded(|| Ok(form::has_signatures(&self.pdf)))
+        guarded(|| Ok(form::has_signatures(&self.read()?)))
+    }
+
+    /// Draws a line of small text at the top left of every page and returns the
+    /// new file. It isn't encrypted, and signatures in it are broken. The text
+    /// can have the printable characters of ASCII only. Other characters and a
+    /// blank text are `UnsupportedText`. Text that is wider than the page is cut
+    /// off there. A file that opens can still be impossible to write again, which
+    /// is `CannotRewrite`.
+    pub fn stamp_all_pages(&self, text: &str) -> Result<Vec<u8>, PdfError> {
+        guarded(|| rewrite::stamp_all_pages(&self.data, text))
+    }
+
+    /// Deletes all form fields with their values and returns the new file.
+    /// Nothing is drawn in their place, and other annotations stay. The file
+    /// isn't encrypted. Signatures in fields are deleted, and others are broken.
+    /// A file that opens can still be impossible to write again, which is
+    /// `CannotRewrite`.
+    pub fn remove_form_fields(&self) -> Result<Vec<u8>, PdfError> {
+        guarded(|| rewrite::remove_form_fields(&self.data))
     }
 }
 
@@ -119,7 +154,7 @@ impl Document {
 impl fmt::Debug for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Document")
-            .field("pages", &self.pdf.pages().len())
+            .field("pages", &self.pages.len())
             .finish_non_exhaustive()
     }
 }
@@ -188,7 +223,7 @@ fn is_decrypted(pdf: &Pdf) -> bool {
 }
 
 /// Whether the bytes contain this name, and not only a longer one.
-fn has_name(bytes: &[u8], name: &[u8]) -> bool {
+pub(crate) fn has_name(bytes: &[u8], name: &[u8]) -> bool {
     bytes.windows(name.len()).enumerate().any(|(at, window)| {
         window == name
             && !bytes

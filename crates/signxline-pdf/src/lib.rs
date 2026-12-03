@@ -18,6 +18,7 @@ mod error;
 mod form;
 mod geometry;
 mod render;
+mod rewrite;
 mod text;
 
 /// The PDF builder of the integration tests, for the unit tests.

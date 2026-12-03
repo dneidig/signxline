@@ -269,7 +269,7 @@ fn has_bit(flags: u32, bit: u32) -> bool {
 /// hayro ends an array without an error at an item that is damaged in certain
 /// ways, and the items after it are lost. A copy with a mark at its end shows
 /// whether the end is reached.
-fn check_complete(array: &Array<'_>) -> Result<(), PdfError> {
+pub(crate) fn check_complete(array: &Array<'_>) -> Result<(), PdfError> {
     const MARK: &[u8] = b"SignxlineEnd";
     let copy = [b"[", array.data(), b"\n/", MARK, b"]"].concat();
     let copy = Array::from_bytes(&copy).ok_or(PdfError::Malformed)?;

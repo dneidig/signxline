@@ -105,7 +105,6 @@ impl Frame {
     }
 
     /// Maps a point in the displayed page to user space.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used from Task 8"))]
     pub(crate) fn to_user(self, displayed: Point) -> Point {
         let Point { x, y } = displayed;
         let (px, py) = match self.rotation {

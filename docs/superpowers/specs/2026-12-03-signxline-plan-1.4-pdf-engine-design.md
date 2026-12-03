@@ -156,6 +156,10 @@ the server the child process is the boundary, because stack overflow,
 memory exhaustion and endless loops can't be caught. The library starts no
 threads.
 
+Each method reads the file again. hayro repairs its list of objects when it
+meets a wrong offset, and can then find other versions of objects. With one
+reader for all methods, the result of one could depend on which ran before.
+
 Rust's panic hook still prints a dependency's panic message to stderr before
 the panic is caught, and that message could quote the document. A library
 shouldn't replace the process's hook. So the render worker (1.4b) and the
@@ -173,6 +177,8 @@ are bounded, per document:
 | Extracted text (one glyph can stand for a long string) | 16 MiB |
 | Form-field widgets | 100,000 |
 | Decoded form-field text, with 16 bytes more for each choice option and selected choice | 16 MiB |
+| Operators and stream references written around page content | 1,000,000 |
+| Decoded content when stamping | 256 MiB for a page, 1 GiB for all |
 | Rendered image | §7 |
 
 Reaching a limit gives `TooComplex`, never a shortened result, because a
@@ -477,40 +483,75 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
   hayro's, in the same order. The two read an unusual page tree differently,
   and a page count alone wouldn't show a page that was skipped or stamped
   twice.
+- **The written file is compared with the original.** lopdf can lose, empty or
+  mix up objects of a damaged file without an error. So hayro reads both
+  files, and everything that can be reached from the catalog, the pages and
+  the document information must be the same, object by object. Only what the
+  operation changes may differ: the content list and one more font for the
+  stamp, the form and its widgets for removing fields. Real numbers may differ
+  by the precision of an `f32`, because lopdf writes them so.
+- The comparison is only worth something if hayro reads the document that was
+  shown before. When hayro meets a wrong offset, it searches the bytes for
+  objects and can then find other versions of them. To notice that, an object
+  that the file's own list lacks is put after the end of the copy that hayro
+  reads. Its number is random, so no file can be made to list it. hayro has it
+  only after such a repair, and then the result is
+  `CannotRewrite`. A file that is repaired to be opened is accepted, because
+  it is never repaired again.
+- Not compared: the `/ID`, which hayro doesn't give, and the data of metadata
+  that an encrypted file leaves unencrypted, which hayro would decrypt wrongly.
 - The encryption dictionary of a decrypted file is deleted, not only its
   `/Encrypt` entry. Otherwise §4 would refuse the result.
-- The result is opened again before it is returned.
-- If lopdf can't load the original, the page lists differ, or the result
-  doesn't open or has a different page count, the error is `CannotRewrite`.
-  hayro repairs some damaged files that lopdf
-  can't load, so a file can open and still fail here.
+- If lopdf can't load the original, the page lists or the files differ, or the
+  result doesn't open, the error is `CannotRewrite`. hayro repairs some damaged
+  files that lopdf can't load, so a file can open and still fail here.
 
 **`stamp_all_pages(text)`** draws one line at the top-left of every page.
 
 - Helvetica at 7 points in black. The left edge is at x = 18 and the top of
   the capitals at y = 12, in the displayed frame. The text is upright on
   rotated pages. See D-0143.
-- Printable ASCII only, otherwise `UnsupportedText`. An envelope ID is a
+- Printable ASCII only, and not blank, otherwise `UnsupportedText`. Text that
+  is wider than the page is cut off. An envelope ID is a
   GUID. Names in other scripts need an embedded font, which is 1.6's.
 - Existing page content is wrapped, so a matrix it leaves changed doesn't
   move the stamp. A single `q … Q` isn't enough when the content has more
   `Q` than `q`, or the reverse. So the operators of the page's whole content
   are counted. With *m* the furthest the depth falls below zero and *d* the
   depth at the end, *m* + 1 `q` go before the content and *m* + 1 + *d* `Q`
-  after it. Content that can't be parsed for this is `CannotRewrite`.
+  after it. Text and marked content that are left open are ended first,
+  because an open layer that is switched off would hide the stamp.
+- The wrapper must be right for every viewer. So content is `CannotRewrite`
+  when it can't be parsed to its end, has an inline image without an end, or
+  counts differently when its streams are joined with a line break instead of
+  a space.
+- Balancing the operators can change how hayro draws annotations on a page
+  with unmatched `Q`: before, the page's colour leaked into them. The result is
+  what the standard asks for.
 - The stamp is then searched for in the result. If it isn't at its place on
   every page, the error is `CannotRewrite`. This alone wouldn't be enough:
   hayro saves the state once more than the file says, so it can show a stamp
   in place that other viewers move.
+- The stamp's font goes into a copy of shared or inherited resources, one copy
+  for all pages that use them. Other users of the resources don't see it.
 
 **`remove_form_fields()`** deletes every widget annotation and the catalog's
-`/AcroForm`, and draws nothing in their place. The field and widget
-objects themselves are deleted, even if something else, such as the structure
-tree of a tagged PDF, still refers to them. Otherwise the old values would
-stay in the file. Other
-annotations stay. 1.4b
-calls it after it has turned the fields into tabs. Flattening, which draws
-the values first, is 1.6's.
+`/AcroForm`, and draws nothing in their place.
+
+- The field and widget objects themselves are deleted, even if something else,
+  such as the structure tree of a tagged PDF, still refers to them. Otherwise
+  the old values would stay in the file. The numbers of deleted objects aren't
+  used again, or such a reference would lead to the stamp. The appearances of
+  widgets, which show the values, are deleted too, unless the page or another
+  annotation draws them.
+- Signatures in fields are deleted too. Usage-rights signatures, which aren't
+  in a field, stay, and the rewrite breaks them.
+- Other annotations stay. What the pages draw is never deleted, even if a
+  damaged field refers to it. If a part of the form is also drawn, the result
+  is `CannotRewrite`.
+
+1.4b calls it after it has turned the fields into tabs. Flattening, which
+draws the values first, is 1.6's.
 
 ## 10. Corpus
 
