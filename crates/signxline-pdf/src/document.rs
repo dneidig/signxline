@@ -134,8 +134,8 @@ impl Document {
     /// new file. It isn't encrypted, and signatures in it are broken. The text
     /// can have the printable characters of ASCII only. Other characters and a
     /// blank text are `UnsupportedText`. Text that is wider than the page is cut
-    /// off there. A file that opens can still be impossible to write again, which
-    /// is `CannotRewrite`.
+    /// off there. Pages with too much content are `TooComplex`. A file that opens
+    /// can still be impossible to write again, which is `CannotRewrite`.
     pub fn stamp_all_pages(&self, text: &str) -> Result<Vec<u8>, PdfError> {
         guarded(|| rewrite::stamp_all_pages(&self.data, text))
     }

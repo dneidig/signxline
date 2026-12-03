@@ -80,7 +80,7 @@ The public API exposes neither crate's types, so either can be replaced.
 |---|---|
 | `src/lib.rs` | Crate docs, re-exports |
 | `src/error.rs` | `PdfError` |
-| `src/document.rs` | `Document`: open, page list |
+| `src/document.rs` | `Document`: opening, the encryption checks of §4, the public methods |
 | `src/geometry.rs` | `Point`, `Rect`, `PageInfo`, the frame mapping |
 | `src/text.rs` | Glyph extraction, `PageText` |
 | `src/ascent.rs` | Which font drew a glyph, and its ascent (§6.2) |
@@ -140,7 +140,7 @@ Page numbers start at 1. `PdfError` has these variants:
 | `InvalidSize` | A requested width of 0, or a scale that isn't a positive finite number |
 | `ImageTooLarge { width, height }` | The requested image exceeds the limit (§7) |
 | `TooComplex` | A limit in §3.5 was reached |
-| `UnsupportedText` | The stamp text has a character the stamp font lacks |
+| `UnsupportedText` | The stamp text is blank or has a character the stamp font lacks |
 | `CannotRewrite` | The file opened, but it can't be loaded for writing, or the written file failed its check (§9) |
 | `Internal` | A dependency panicked |
 
@@ -556,16 +556,17 @@ draws the values first, is 1.6's.
 ## 10. Corpus
 
 `crates/signxline-pdf/corpus/manifest.tsv` has one line per file: set, path,
-SHA-256 (fetched files only), source repository and commit, licence, and two expected outcomes:
-one for reading and one for rewriting. Each is `ok` or an error variant. The
-second is `-` for a file that doesn't open.
+SHA-256 (fetched files only), source repository and commit, licence, two
+expected outcomes and a note. One outcome is for reading and one for
+rewriting. Each is `ok` or an error variant. The second is `-` for a file that
+doesn't open.
 
 | Set | Files | Source | In the repository |
 |---|---:|---|---|
-| `built` | about 30 | Built by the tests in code: rotations, crop boxes, fonts, forms, object streams | Code only |
+| `built` | 39 | Built by the tests in code: rotations, crop boxes, fonts, forms, object streams | Code only |
 | `mutated` | 60 | Fixed-seed damage to the built files: cut, flipped bytes, broken offsets | Code only |
-| `hayro` | about 330 | hayro `tests/pdfs/{custom,text,other}` at `99b8172b` | Manifest only |
-| `hayro-load` | about 90 | The same commit, `tests/pdfs/load`, mostly malformed on purpose | Manifest only |
+| `hayro` | 332 | hayro `tests/pdfs/{custom,text,other}` at `99b8172b` | Manifest only |
+| `hayro-load` | 93 | The same commit, `tests/pdfs/load`, mostly malformed on purpose | Manifest only |
 | `docusign` | 8 | The pinned MIT `code-examples-*` repositories | Manifest only |
 
 **No third-party PDF is committed.** The hayro repository is MIT or
@@ -634,6 +635,11 @@ workspace of its own like `spikes/`:
   `hayro-jpeg2000` are Apache-2.0 OR MIT, so `cargo deny` passes, but they
   embed small ICC colour profiles. The README files beside them give the
   licence as CC0-1.0. No feature leaves them out. See §15.
+- **The licence of Adobe's Core 14 AFM files isn't in the list either.**
+  `hayro-font` has tables of the standard fonts' widths made from them. The
+  files may be used, changed and distributed for any purpose if their notices
+  are kept. See §15. The Adobe glyph lists in `hayro-font` and lopdf are
+  BSD-3-Clause, which is in the list. `NOTICE` has all of them.
 - **NCSA isn't in the `CLEAN_ROOM.md` list.** It is a permissive licence,
   and `libfuzzer-sys` is never part of a signxline binary, but the list has
   no exception for tools. See §15.
@@ -650,7 +656,8 @@ workspace of its own like `spikes/`:
   would come at completion, after everyone has signed.
 - Anchor tabs: one `find_anchors` call per document, with all its distinct
   queries. Offsets are added to `first`, or measured from `last` for right
-  alignment.
+  alignment. The cost of a query is at worst the length of the text times the
+  length of the anchor, so 1.4b must limit the number and length of anchors.
 - SP1 design §8 lists `points` as an `anchorUnits` value. The published
   specification lists only `pixels`, `inches`, `mms` and `cms`. 1.4b decides
   what to do with it.
@@ -704,8 +711,9 @@ case, and only the named task waits for a reply:
    Is that right? *(rewriting task)*
 5. May a PDF that opens without a password, but restricts editing, be
    stamped and saved unencrypted (D-0142)? *(rewriting task)*
-6. hayro embeds colour profiles under CC0-1.0, a public-domain dedication
-   that isn't in the `CLEAN_ROOM.md` list (§12). Is that acceptable? If not,
+6. hayro embeds colour profiles under CC0-1.0, a public-domain dedication,
+   and font widths from Adobe's AFM files under Adobe's own permissive terms.
+   Neither is in the `CLEAN_ROOM.md` list (§12). Is that acceptable? If not,
    hayro can't be used as it is published. *(merging; the spec goes ahead on
    the assumption that it is)*
 

@@ -47,12 +47,13 @@ pub struct AnchorMatch {
 
 /// Returns the matches of one query on a page, each as the indices of its first
 /// and last glyph.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Task 10"))]
+#[cfg(test)]
 pub(crate) fn search(glyphs: &[RawGlyph], query: &AnchorQuery) -> Vec<(usize, usize)> {
     SearchText::new(glyphs, query.case_sensitive).search(glyphs, query)
 }
 
-/// Like [`search`] for several queries, with one list for each.
+/// Returns the matches of several queries on a page, with one list for each
+/// query. A match is the indices of its first and last glyph.
 pub(crate) fn search_page(
     glyphs: &[RawGlyph],
     queries: &[AnchorQuery],

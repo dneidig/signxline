@@ -1337,8 +1337,12 @@ struct FieldSearch<'a> {
     /// stay in the file.
     is_drawn: bool,
     found: HashSet<ObjectId>,
-    /// Lists and dictionaries of appearances that were looked at.
+    /// Lists that were looked at.
     lists: HashSet<ObjectId>,
+    /// The same for dictionaries of appearances, and of their states. One object
+    /// can be both in a damaged file.
+    appearances: HashSet<ObjectId>,
+    states: HashSet<ObjectId>,
     /// What was found, but not yet followed.
     pending: Vec<&'a Dictionary>,
 }
@@ -1358,6 +1362,8 @@ impl<'a> FieldSearch<'a> {
             is_drawn: false,
             found: HashSet::new(),
             lists: HashSet::new(),
+            appearances: HashSet::new(),
+            states: HashSet::new(),
             pending: Vec::new(),
         };
 
@@ -1429,12 +1435,14 @@ impl<'a> FieldSearch<'a> {
     /// The appearances of a widget show its value, and the structure tree of a
     /// tagged file can refer to them. One that is also drawn elsewhere is kept.
     fn add_appearances(&mut self, dict: &'a Dictionary) {
-        let Some(appearance) = self.dictionary(dict.get(b"AP").ok()) else {
+        let file = self.file;
+        let appearance = dict.get(b"AP").ok();
+        let Some(appearance) = new_dictionary(file, appearance, &mut self.appearances) else {
             return;
         };
         for (_, object) in appearance {
             // A stream, or a dictionary with a stream for each state.
-            let states = self.dictionary(Some(object));
+            let states = new_dictionary(file, Some(object), &mut self.states);
             let states = states.into_iter().flatten().map(|(_, state)| state);
             for id in states
                 .chain([object])
@@ -1445,16 +1453,6 @@ impl<'a> FieldSearch<'a> {
                     self.found.insert(id);
                 }
             }
-        }
-    }
-
-    /// `None` if it was looked at before, because many widgets can share it.
-    fn dictionary(&mut self, object: Option<&'a Object>) -> Option<&'a Dictionary> {
-        match self.file.dereference(object?) {
-            Ok((id, Object::Dictionary(dict))) if id.is_none_or(|id| self.lists.insert(id)) => {
-                Some(dict)
-            }
-            _ => None,
         }
     }
 
@@ -1472,6 +1470,18 @@ impl<'a> FieldSearch<'a> {
             }
         }
         self.pending.push(dict);
+    }
+}
+
+/// `None` if it was looked at before, because many widgets can share it.
+fn new_dictionary<'a>(
+    file: &'a lopdf::Document,
+    object: Option<&'a Object>,
+    seen: &mut HashSet<ObjectId>,
+) -> Option<&'a Dictionary> {
+    match file.dereference(object?) {
+        Ok((id, Object::Dictionary(dict))) if id.is_none_or(|id| seen.insert(id)) => Some(dict),
+        _ => None,
     }
 }
 

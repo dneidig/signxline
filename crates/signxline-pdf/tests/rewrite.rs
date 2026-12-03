@@ -668,6 +668,37 @@ fn appearance_in_a_structure_tree_is_deleted() {
     assert!(!contains(&written, "SecretValue"));
 }
 
+/// A damaged file can use one dictionary for the states of one widget and for
+/// all appearances of another. Each has other streams to delete then.
+#[test]
+fn appearances_that_are_also_states_are_deleted() {
+    for states_first in [true, false] {
+        let mut doc = common::document(&[page("")]);
+        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let content = "BT /F1 12 Tf 10 10 Td (SecretState) Tj ET";
+        let secret = common::add_form(&mut doc, identity, content);
+        let inner = doc.add_object(dictionary! { "On" => secret });
+        let shared = doc.add_object(dictionary! { "N" => inner });
+        let as_states = dictionary! { "FT" => "Btn", "AP" => dictionary! { "N" => shared } };
+        let as_appearances = dictionary! { "FT" => "Btn", "AP" => shared };
+        let widgets = if states_first {
+            [as_states, as_appearances]
+        } else {
+            [as_appearances, as_states]
+        };
+        for widget in widgets {
+            common::add_field(&mut doc, 1, widget);
+        }
+        let catalog = doc.catalog_mut().expect("the catalog");
+        catalog.set("Outside", secret);
+        let written = without_fields(doc);
+        assert!(
+            !contains(&written, "SecretState"),
+            "states first: {states_first}"
+        );
+    }
+}
+
 /// The page draws the appearance of the field, and its font is in the form.
 #[test]
 fn objects_shared_with_a_field_are_kept() {

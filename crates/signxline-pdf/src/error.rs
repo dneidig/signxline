@@ -29,8 +29,8 @@ pub enum PdfError {
     /// The document exceeds one of the limits on what is read from it.
     #[error("the PDF is too complex")]
     TooComplex,
-    /// The stamp text has a character that the stamp font lacks.
-    #[error("the stamp text has a character that can't be drawn")]
+    /// The stamp text is blank or has a character that the stamp font lacks.
+    #[error("the stamp text is blank or has a character that can't be drawn")]
     UnsupportedText,
     /// The file opened, but it can't be loaded for writing, or the written
     /// file failed its check.

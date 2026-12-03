@@ -26,6 +26,11 @@ mod text;
 #[path = "../tests/common/mod.rs"]
 mod common;
 
+/// Compiles the example in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub use anchor::{AnchorMatch, AnchorQuery};
 pub use document::Document;
 pub use error::PdfError;
