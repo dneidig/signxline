@@ -13,6 +13,13 @@
 
 mod document;
 mod error;
+mod geometry;
+
+/// The PDF builder of the integration tests, for the unit tests.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 pub use document::Document;
 pub use error::PdfError;
+pub use geometry::{PageInfo, Point, Rect};

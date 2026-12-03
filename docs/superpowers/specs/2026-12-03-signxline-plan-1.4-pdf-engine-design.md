@@ -222,7 +222,8 @@ The public documentation confirms the unit (1/72 inch) and the origin. It
 doesn't mention rotated pages or crop boxes, so that half of D-0002 stays
 our decision. D-0140 records this. For a degenerate box, the frame is the
 one hayro renders with: A4 for a box with no area, and sides of at least 1
-point.
+point. A `/Rotate` that isn't a multiple of 90 counts as 0. If a box has a
+corner or size that isn't finite, the whole file is `Malformed`.
 
 For a visible box `(llx, lly, urx, ury)` of width `w` and height `h`, a
 user-space point `(px, py)` maps to:

@@ -10,12 +10,11 @@ fn open_error(bytes: impl Into<Vec<u8>>) -> PdfError {
     Document::open(bytes.into()).expect_err("the file must not open")
 }
 
-/// Opens the file and checks its page count, which `Debug` shows.
+/// Opens the file and checks its page count.
 #[track_caller]
 fn assert_opens(bytes: Vec<u8>, pages: usize) {
     let doc = Document::open(bytes).expect("the file must open");
-    let expected = format!("Document {{ pages: {pages}, .. }}");
-    assert_eq!(format!("{doc:?}"), expected);
+    assert_eq!(doc.pages().len(), pages);
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -192,6 +191,13 @@ fn errors_hold_no_document_text() {
         assert!(!display.contains("SECRET"), "{display}");
         assert!(!debug.contains("SECRET"), "{debug}");
     }
+}
+
+#[test]
+fn debug_shows_only_the_page_count() {
+    let bytes = common::save_classic(common::document(&[Page::default()]));
+    let doc = Document::open(bytes).expect("the file must open");
+    assert_eq!(format!("{doc:?}"), "Document { pages: 1, .. }");
 }
 
 #[test]

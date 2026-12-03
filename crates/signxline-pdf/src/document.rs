@@ -4,11 +4,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 
-use crate::PdfError;
+use crate::geometry::Frame;
+use crate::{PageInfo, PdfError};
 
 /// An open PDF with at least one page.
 pub struct Document {
     pdf: Pdf,
+    pages: Vec<PageInfo>,
 }
 
 impl Document {
@@ -24,8 +26,17 @@ impl Document {
             if pdf.pages().is_empty() {
                 return Err(PdfError::NoPages);
             }
-            Ok(Document { pdf })
+            let pages = (1..)
+                .zip(pdf.pages().iter())
+                .map(|(number, page)| Frame::new(page).map(|frame| frame.page_info(number)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Document { pdf, pages })
         })
+    }
+
+    /// The pages in order, at least one.
+    pub fn pages(&self) -> &[PageInfo] {
+        &self.pages
     }
 }
 
