@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "vue";
+import { logError } from "./api";
 import App from "./App.vue";
 import { strings } from "./strings";
 
@@ -154,6 +155,42 @@ describe("the page", () => {
     expect(alert.textContent).toBe(strings.loadFailed);
     expect(box.disabled).toBe(true);
     expect(calls("page_error")).toEqual([{ text: "refused" }]);
+  });
+});
+
+describe("a logged error", () => {
+  const place = "[address or path]";
+
+  test.each([
+    ["can't load https://example.com/private.js now", `can't load ${place}`],
+    ["can't load tauri://localhost/a", `can't load ${place}`],
+    ["can't load blob:tauri://localhost/a", `can't load ${place}`],
+    ["can't load data:text/html,private", `can't load ${place}`],
+    ["can't open /home/anna/My contract.pdf", `can't open ${place}`],
+    ["can't open '/a/b'", `can't open '${place}`],
+    ["/a/b: not found", place],
+    ["can't open C:\\Users\\Anna\\My contract.pdf", `can't open ${place}`],
+    ["can't open c:/Users/Anna", `can't open ${place}`],
+    ["can't open \\\\server\\share\\a", `can't open ${place}`],
+    ["first line\n/a/b\nlast line", `first line\n${place}`],
+    ["https://example.com/a and /b/c", place],
+    // Nothing to replace.
+    ["read and/or write failed: 1 / 2", "read and/or write failed: 1 / 2"],
+    ["TypeError: a is undefined", "TypeError: a is undefined"],
+  ])("has no address and no path: %j", async (text, expected) => {
+    await logError(text);
+    expect(calls("page_error")).toEqual([{ text: expected }]);
+
+    // The same in the message of an error. The place in the code stays.
+    const error = new Error(text);
+    error.stack = "run@tauri://localhost/assets/index.js:1:23";
+    await logError(error);
+    expect(calls("page_error")[1]).toEqual({ text: `Error: ${expected} (index.js:1:23)` });
+  });
+
+  test("is cut before it is searched", async () => {
+    await logError("x".repeat(1_000_000));
+    expect(calls("page_error")).toEqual([{ text: "x".repeat(1000) }]);
   });
 });
 

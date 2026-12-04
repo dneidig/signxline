@@ -4,8 +4,9 @@
 mod commands;
 mod log;
 mod settings;
+mod update;
 
-use commands::{PageErrors, UrlOpener};
+use commands::{PageLog, UrlOpener};
 use settings::SettingsStore;
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Builder, Config, Manager, Runtime, Url, WebviewUrl, WebviewWindowBuilder};
@@ -34,11 +35,14 @@ pub fn configure<R: Runtime>(
                 .open_js_links_on_click(false)
                 .build(),
         )
-        .manage(PageErrors::default())
+        .manage(PageLog::default())
         .manage(UrlOpener(Box::new(open_url)))
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::check_for_update,
             commands::get_settings,
+            commands::get_update_state,
+            commands::install_update,
             commands::open_download_page,
             commands::page_error,
             commands::page_ready,
@@ -46,7 +50,8 @@ pub fn configure<R: Runtime>(
         ])
         .setup(|app| {
             start(app.handle());
-            // Only now, because the page asks for the settings at once.
+            update::start(app.handle())?;
+            // Only now, because the page asks for all of this at once.
             open_window(app.handle())?;
             Ok(())
         })

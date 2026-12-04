@@ -2,14 +2,18 @@
 //! `capabilities/main.json` and `src/api.ts`.
 //!
 //! The errors are for developers. The page has its own text for each command
-//! that fails.
+//! that fails, and for each `UpdateError`.
+//!
+//! The page can call a command without end. So whatever a command logs needs a
+//! limit, or it could push everything else out of the log.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::Serialize;
-use tauri::{AppHandle, Runtime, State};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::settings::SettingsStore;
+use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
 
 /// The release that always links to the current version.
 pub(crate) const DOWNLOAD_PAGE: &str =
@@ -19,6 +23,8 @@ pub(crate) const DOWNLOAD_PAGE: &str =
 const MAX_ERROR_CHARS: usize = 500;
 /// The most page errors that are logged per start.
 const MAX_ERRORS: u64 = 20;
+/// The most warnings about the page's commands that are logged per start.
+const MAX_WARNINGS: u64 = 20;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +34,7 @@ pub(crate) struct AppInfo {
     updates: UpdateMode,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Platform {
     Linux,
@@ -36,10 +42,21 @@ pub(crate) enum Platform {
     Windows,
 }
 
+impl Platform {
+    pub(crate) fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Linux
+        }
+    }
+}
+
 /// How this build gets a new version.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[expect(dead_code, reason = "every build is `Off` until the updater is there")]
 pub(crate) enum UpdateMode {
     /// The app installs it.
     InPlace,
@@ -63,29 +80,75 @@ type OpenUrl<R> = dyn Fn(&AppHandle<R>, &str) -> bool + Send + Sync;
 /// replace it.
 pub(crate) struct UrlOpener<R: Runtime>(pub(crate) Box<OpenUrl<R>>);
 
-/// Logs the errors of the page, limited in number and length, so that a page
-/// with an endless error doesn't push everything else out of the log.
-#[derive(Default)]
-pub(crate) struct PageErrors {
+/// Lets a number of log lines through per start, and then says once that there
+/// are more.
+pub(crate) struct Limit {
+    what: &'static str,
+    most: u64,
     count: AtomicU64,
 }
 
-impl PageErrors {
-    fn log(&self, text: &str) {
+impl Limit {
+    pub(crate) fn new(what: &'static str, most: u64) -> Self {
+        Self {
+            what,
+            most,
+            count: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn allows(&self) -> bool {
         let before = self.count.fetch_add(1, Ordering::Relaxed);
-        if before < MAX_ERRORS {
-            tracing::error!("page error: {}", one_line(text));
-        } else if before == MAX_ERRORS {
-            tracing::warn!("more page errors are not logged");
+        if before == self.most {
+            tracing::warn!("more {} are not logged", self.what);
+        }
+        before < self.most
+    }
+}
+
+/// Everything that the commands in this file log for the page.
+pub(crate) struct PageLog {
+    ready: AtomicBool,
+    errors: Limit,
+    warnings: Limit,
+}
+
+impl Default for PageLog {
+    fn default() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            errors: Limit::new("page errors", MAX_ERRORS),
+            warnings: Limit::new("warnings about commands", MAX_WARNINGS),
         }
     }
 }
 
-/// The start of the text, without characters that could look like another log
-/// line or change a terminal.
-fn one_line(text: &str) -> String {
+impl PageLog {
+    /// Once per start, however often the page is loaded.
+    fn ready(&self) {
+        if !self.ready.swap(true, Ordering::Relaxed) {
+            tracing::info!("page ready");
+        }
+    }
+
+    fn error(&self, text: &str) {
+        if self.errors.allows() {
+            tracing::error!("page error: {}", one_line(text, MAX_ERROR_CHARS));
+        }
+    }
+
+    fn warning(&self, text: &str) {
+        if self.warnings.allows() {
+            tracing::warn!("{text}");
+        }
+    }
+}
+
+/// The first `most` characters of the text, without those that could look like
+/// another log line or change a terminal.
+pub(crate) fn one_line(text: &str, most: usize) -> String {
     text.chars()
-        .take(MAX_ERROR_CHARS)
+        .take(most)
         .map(|c| match c {
             '\u{2028}' | '\u{2029}' => ' ',
             c if c.is_control() => ' ',
@@ -96,51 +159,71 @@ fn one_line(text: &str) -> String {
 
 /// The start test waits for this line.
 #[tauri::command]
-pub(crate) fn page_ready() {
-    tracing::info!("page ready");
+pub(crate) fn page_ready(log: State<'_, PageLog>) {
+    log.ready();
 }
 
 #[tauri::command]
-pub(crate) fn page_error(errors: State<'_, PageErrors>, text: String) {
-    errors.log(&text);
+pub(crate) fn page_error(log: State<'_, PageLog>, text: String) {
+    log.error(&text);
 }
 
 #[tauri::command]
 pub(crate) fn app_info<R: Runtime>(app: AppHandle<R>) -> AppInfo {
-    let platform = if cfg!(windows) {
-        Platform::Windows
-    } else if cfg!(target_os = "macos") {
-        Platform::Macos
-    } else {
-        Platform::Linux
-    };
     AppInfo {
         // Not CARGO_PKG_VERSION, because the configuration can set another one.
         version: app.package_info().version.to_string(),
-        platform,
-        updates: UpdateMode::Off,
+        platform: Platform::current(),
+        updates: app.state::<Updates<R>>().mode(),
     }
 }
 
-#[tauri::command]
+/// `async` here means: not on the window's thread, because it can wait for
+/// another command that is writing to the disk.
+#[tauri::command(async)]
 pub(crate) fn get_settings(settings: State<'_, SettingsStore>) -> PageSettings {
     PageSettings {
         auto_check: settings.get().auto_check,
     }
 }
 
-/// `async` here means: not on the window's thread, because it waits for the disk.
+/// Not on the window's thread, because it waits for the disk.
 #[tauri::command(async)]
 pub(crate) fn set_auto_check(
     settings: State<'_, SettingsStore>,
+    log: State<'_, PageLog>,
     enabled: bool,
 ) -> Result<(), &'static str> {
     settings
         .update(|settings| settings.auto_check = enabled)
         .map_err(|error| {
-            tracing::warn!("the settings can't be saved: {}", error.kind());
+            log.warning(&format!("the settings can't be saved: {}", error.kind()));
             "the settings can't be saved"
         })
+}
+
+#[tauri::command]
+pub(crate) async fn check_for_update<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Option<UpdateInfo>, UpdateError> {
+    let updates = app.state::<Updates<R>>().inner().clone();
+    updates.check(true).await
+}
+
+/// The page asks for this once a second. It can't be an event, because the page
+/// may not listen to events. The page must keep asking while it shows an update:
+/// an automatic check can replace that with a newer one, and `install_update`
+/// then installs the newer one.
+#[tauri::command]
+pub(crate) fn get_update_state<R: Runtime>(app: AppHandle<R>) -> UpdateState {
+    app.state::<Updates<R>>().state()
+}
+
+/// Takes nothing, so the page can't choose what is installed.
+#[tauri::command]
+pub(crate) async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), UpdateError> {
+    let updates = app.state::<Updates<R>>().inner().clone();
+    updates.install().await
 }
 
 /// Takes no address, so the page can't choose what is opened.
@@ -148,11 +231,12 @@ pub(crate) fn set_auto_check(
 pub(crate) fn open_download_page<R: Runtime>(
     app: AppHandle<R>,
     opener: State<'_, UrlOpener<R>>,
+    log: State<'_, PageLog>,
 ) -> Result<(), &'static str> {
     if (opener.0)(&app, DOWNLOAD_PAGE) {
         Ok(())
     } else {
-        tracing::warn!("the download page can't be opened");
+        log.warning("the download page can't be opened");
         Err("the download page can't be opened")
     }
 }
@@ -167,9 +251,9 @@ mod tests {
         log::testing::install();
         log::testing::take();
 
-        let errors = PageErrors::default();
+        let page = PageLog::default();
         for number in 0..50 {
-            errors.log(&format!("number {number}\nsecond line"));
+            page.error(&format!("number {number}\nsecond line"));
         }
 
         let text = log::testing::take();
@@ -183,7 +267,35 @@ mod tests {
     }
 
     #[test]
+    fn other_page_lines_are_limited() {
+        log::testing::install();
+        log::testing::take();
+
+        let page = PageLog::default();
+        for _ in 0..50 {
+            page.ready();
+        }
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains(" INFO ") && text.ends_with("page ready\n"));
+
+        for _ in 0..50 {
+            page.warning("a warning");
+        }
+        let text = log::testing::take();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 21, "{text}");
+        assert!(lines[19].contains(" WARN ") && lines[19].ends_with("a warning"));
+        assert!(lines[20].ends_with("more warnings about commands are not logged"));
+
+        // Each has its own limit, so the warnings don't hide an error.
+        page.error("an error");
+        assert!(log::testing::take().ends_with("page error: an error\n"));
+    }
+
+    #[test]
     fn page_error_is_one_short_line() {
+        let one_line = |text: &str| one_line(text, MAX_ERROR_CHARS);
         assert_eq!(
             one_line("a\nb\r\tc\u{1b}[31m\u{85}\u{2028}\u{2029}d\0"),
             "a b  c [31m   d "

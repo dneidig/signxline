@@ -12,6 +12,37 @@ export interface Settings {
   autoCheck: boolean;
 }
 
+export interface UpdateInfo {
+  version: string;
+  // Not signed, so it may only be shown as plain text.
+  notes: string | null;
+}
+
+// What check_for_update and install_update throw.
+export type UpdateError =
+  | {
+      kind:
+        | "offline"
+        | "badSignature"
+        | "tooLarge"
+        | "insecure"
+        | "busy"
+        | "installFailed"
+        | "other";
+    }
+  // The old app is at this path now.
+  | { kind: "appMoved"; path: string };
+
+export type UpdateState =
+  | { state: "idle" }
+  | { state: "checking" }
+  | ({ state: "available" } & UpdateInfo)
+  // null if the size isn't known.
+  | { state: "downloading"; percent: number | null }
+  | { state: "installing" }
+  | { state: "failed"; error: UpdateError }
+  | { state: "unfinished" };
+
 export function pageReady(): Promise<void> {
   return invoke("page_ready");
 }
@@ -30,6 +61,19 @@ export function getSettings(): Promise<Settings> {
 
 export function setAutoCheck(enabled: boolean): Promise<void> {
   return invoke("set_auto_check", { enabled });
+}
+
+export function checkForUpdate(): Promise<UpdateInfo | null> {
+  return invoke("check_for_update");
+}
+
+export function getUpdateState(): Promise<UpdateState> {
+  return invoke("get_update_state");
+}
+
+// Installs the update that was shown last. The app restarts when it is done.
+export function installUpdate(): Promise<void> {
+  return invoke("install_update");
 }
 
 export function openDownloadPage(): Promise<void> {
@@ -52,7 +96,29 @@ export async function logError(error: unknown): Promise<void> {
 function describe(error: unknown): string {
   if (error instanceof Error) {
     const place = error.stack?.match(/[^/\\()\s@]+:\d+:\d+/)?.[0];
-    return `${error.name}: ${error.message}${place ? ` (${place})` : ""}`;
+    const text = withoutPlaces(`${error.name}: ${error.message}`);
+    return `${text}${place ? ` (${place})` : ""}`;
   }
-  return typeof error === "string" ? error : `not an error but: ${typeof error}`;
+  return typeof error === "string" ? withoutPlaces(error) : `not an error but: ${typeof error}`;
+}
+
+// Replaces the first address or path and everything after it. A path can have
+// spaces in it, so nobody can say where it ends.
+//
+// Plan 4.2, which opens documents, must look at this again: a file name without
+// a folder, or text of a document, is not recognised.
+function withoutPlaces(text: string): string {
+  const place = "[address or path]";
+  return (
+    text
+      // More isn't logged anyway, and the patterns are slow on a very long text.
+      .slice(0, 1000)
+      // Half a character at the cut, which the Rust side would refuse.
+      .replace(/[\uD800-\uDBFF]$/, "")
+      // scheme://…, data:…, blob:…, C:\…, C:/… and \\server\…
+      .replace(/(?:\b[a-z][a-z\d+.-]*:\/\/|\b(?:data|blob):\S|\b[a-z]:[\\/]|\\\\)[^]*/i, place)
+      // /…, but not the one in "and/or". No lookbehind, which older versions of
+      // macOS don't know.
+      .replace(/(^|[^\w/])\/\S[^]*/, `$1${place}`)
+  );
 }

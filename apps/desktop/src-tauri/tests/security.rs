@@ -14,7 +14,7 @@ use tauri::ipc::{CallbackFn, CapabilityBuilder, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Context, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{App, Config, Context, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tempfile::TempDir;
 
 const OWN_ADDRESS: &str = if cfg!(windows) {
@@ -94,6 +94,90 @@ fn there_is_one_capability_file() {
     assert_eq!(names, ["main.json"]);
 }
 
+/// The mock runtime never calls the two handlers, so this looks at the source: a
+/// second window, or one without them, could go anywhere.
+#[test]
+fn window_is_built_in_one_place() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut source = String::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        // Left by tools. Without `#[path]`, which is refused below, no module
+        // can be in there.
+        if path.file_name().unwrap().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        // A folder would have to be searched too.
+        assert!(
+            path.extension().is_some_and(|extension| extension == "rs"),
+            "{}",
+            path.display()
+        );
+        source += &fs::read_to_string(path).unwrap();
+    }
+
+    // Also finds `WebviewWindowBuilder`.
+    let parts: Vec<&str> = source.split("WindowBuilder::").collect();
+    assert_eq!(parts.len(), 2, "one window, built in one place");
+    for other in [
+        "WebviewBuilder",
+        "WindowBuilder as",
+        "from_config(",
+        "#[path",
+        "include!(",
+    ] {
+        assert!(!source.contains(other), "{other}");
+    }
+    let (window, _) = parts[1].split_once(".build()").unwrap();
+    assert!(window.starts_with("new(app, \"main\", "), "{window}");
+    for handler in [".on_navigation(", ".on_new_window("] {
+        assert_eq!(window.matches(handler).count(), 1, "{handler}");
+    }
+    assert!(window.contains(".on_new_window(|_, _| NewWindowResponse::Deny)"));
+}
+
+/// Only Windows calls this hook, right before the app ends, so no test can see
+/// it. The plugin's own one would leave the app without a window if the
+/// installer can't be started.
+#[test]
+fn updater_does_not_hide_the_window() {
+    let source = read("src/update.rs");
+    let (code, _) = source.split_once("#[cfg(test)]").unwrap();
+    // One updater, so there is none with the plugin's hook.
+    let parts: Vec<&str> = code.split(".updater_builder()").collect();
+    assert_eq!(parts.len(), 2, "one updater, made in one place");
+    assert!(!code.contains(".updater()"));
+    let (builder, _) = parts[1].split_once(".build()").unwrap();
+    // By line, because a checkout on Windows can have other line ends.
+    assert!(
+        builder
+            .lines()
+            .any(|line| line.trim() == ".on_before_exit(|| {})")
+    );
+    assert_eq!(code.matches(".on_before_exit(").count(), 1);
+}
+
+/// Tauri merges a file for the platform into `tauri.conf.json` without being
+/// asked, and reads other formats. Any of them could loosen the policy below.
+#[test]
+fn there_is_no_other_configuration() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut names = vec!["tauri.conf.json5".to_owned(), "Tauri.toml".to_owned()];
+    for platform in ["linux", "windows", "macos"] {
+        names.push(format!("tauri.{platform}.conf.json"));
+        names.push(format!("tauri.{platform}.conf.json5"));
+        names.push(format!("Tauri.{platform}.toml"));
+    }
+    for name in names {
+        assert!(!dir.join(&name).exists(), "{name}");
+    }
+    assert!(dir.join("tauri.conf.json").exists());
+
+    // The one that a release adds doesn't touch the window or the policy.
+    let release = read_json("tauri.release.conf.json");
+    assert!(release.is_object() && release.get("app").is_none());
+}
+
 #[test]
 fn policy_is_strict() {
     let config = read_json("tauri.conf.json");
@@ -155,11 +239,28 @@ struct TestApp {
 impl TestApp {
     /// The app as `run` starts it, but with the mock runtime, its own folders,
     /// another version and no browser.
+    fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+
+    /// The same with an updater, as in a release. Nothing answers at its
+    /// address.
+    fn start_with_updater() -> Self {
+        Self::start_with(|config| {
+            let updater = json!({
+                "pubkey": "a key",
+                "endpoints": ["https://127.0.0.1:1/latest.json"],
+                "requireSignedVersion": true,
+            });
+            config.plugins.0.insert("updater".to_owned(), updater);
+        })
+    }
+
     #[expect(
         deprecated,
         reason = "`run_iteration` is the way to run the setup hook without waiting for the end"
     )]
-    fn start() -> Self {
+    fn start_with(change: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("config");
 
@@ -174,6 +275,7 @@ impl TestApp {
                 cache: Some(dir.path().join("cache")),
                 log: Some(LOGS.clone()),
             }));
+        change(context.config_mut());
 
         let opened = Arc::new(Mutex::new(Vec::new()));
         let recorder = opened.clone();
@@ -206,9 +308,22 @@ impl TestApp {
     fn call(&self, command: &str, args: Value) -> Result<Value, String> {
         call(&self.window(), OWN_ADDRESS, command, args)
     }
+
+    /// Calls a command, which must get past the permissions and answer.
+    fn assert_allowed(&self, command: &str) {
+        let result = self.call(command, args(command));
+        match command {
+            // Their own answer in a build without an updater.
+            "check_for_update" | "install_update" => {
+                assert_eq!(result, Err(r#"{"kind":"other"}"#.to_owned()), "{command}");
+            }
+            _ => assert!(result.is_ok(), "{command}: {result:?}"),
+        }
+    }
 }
 
-/// Calls a command the way a page with this address does.
+/// Calls a command the way a page with this address does. An error that isn't
+/// text is returned as JSON.
 fn call(
     window: &WebviewWindow<MockRuntime>,
     address: &str,
@@ -226,7 +341,10 @@ fn call(
     };
     get_ipc_response(window, request)
         .map(|body| body.deserialize().unwrap())
-        .map_err(|error| error.as_str().unwrap().to_owned())
+        .map_err(|error| match error {
+            Value::String(text) => text,
+            other => other.to_string(),
+        })
 }
 
 fn args(command: &str) -> Value {
@@ -242,9 +360,7 @@ fn every_listed_command_is_allowed() {
     let app = TestApp::start();
     assert_eq!(app.app.webview_windows().len(), 1);
     for command in commands() {
-        if let Err(error) = app.call(&command, args(&command)) {
-            panic!("{command}: {error}");
-        }
+        app.assert_allowed(&command);
     }
 }
 
@@ -257,6 +373,8 @@ fn commands_answer() {
         "updates": "off",
     });
     assert_eq!(app.call("app_info", json!({})), Ok(info));
+    let state = app.call("get_update_state", json!({}));
+    assert_eq!(state, Ok(json!({ "state": "idle" })));
 
     let get = || app.call("get_settings", json!({})).unwrap();
     assert_eq!(get(), json!({ "autoCheck": true }));
@@ -266,6 +384,23 @@ fn commands_answer() {
     // It is saved, and in the test's own folder.
     let file = fs::read_to_string(app.config_dir.join("settings.json")).unwrap();
     assert!(file.contains(r#""auto_check": false"#), "{file}");
+}
+
+#[test]
+fn updater_is_there_with_a_key() {
+    let app = TestApp::start_with_updater();
+    let info = app.call("app_info", json!({})).unwrap();
+    let in_place = cfg!(any(windows, target_os = "macos"));
+    let expected = if in_place { "inPlace" } else { "notice" };
+    assert_eq!(info["updates"], json!(expected));
+
+    // It asks the address above, whatever the page says.
+    let args = json!({ "endpoints": ["https://example.com"], "timeout": 1 });
+    let error = r#"{"kind":"offline"}"#.to_owned();
+    assert_eq!(app.call("check_for_update", args), Err(error));
+    let state = app.call("get_update_state", json!({})).unwrap();
+    let expected = json!({ "state": "failed", "error": { "kind": "offline" } });
+    assert_eq!(state, expected);
 }
 
 #[test]
@@ -323,7 +458,7 @@ fn other_window_is_refused() {
         assert!(error.ends_with(&end), "{error}");
 
         // The same call works in the app's window.
-        app.call(&command, args(&command)).unwrap();
+        app.assert_allowed(&command);
     }
 }
 
@@ -341,27 +476,53 @@ fn other_address_is_refused() {
         assert!(error.ends_with(&end), "{error}");
 
         // The same call works from the app's own address.
-        app.call(&command, args(&command)).unwrap();
+        app.assert_allowed(&command);
     }
 }
 
 #[test]
 fn plugin_commands_are_refused() {
-    let app = TestApp::start();
-    for (command, name, permission) in [
+    let app = TestApp::start_with_updater();
+    // The arguments are wrong, so that nothing happens when the call is allowed.
+    for (command, name, permission, args) in [
         (
             "plugin:opener|open_url",
             "opener.open_url",
             "opener:allow-open-url",
+            json!({}),
         ),
         (
             "plugin:event|listen",
             "event.listen",
             "core:event:allow-listen",
+            json!({}),
+        ),
+        (
+            "plugin:updater|check",
+            "updater.check",
+            "updater:allow-check",
+            json!({ "timeout": "not a number" }),
+        ),
+        (
+            "plugin:updater|download",
+            "updater.download",
+            "updater:allow-download",
+            json!({}),
+        ),
+        (
+            "plugin:updater|install",
+            "updater.install",
+            "updater:allow-install",
+            json!({}),
+        ),
+        (
+            "plugin:updater|download_and_install",
+            "updater.download_and_install",
+            "updater:allow-download-and-install",
+            json!({}),
         ),
     ] {
-        // Without arguments, so that nothing happens when the call is allowed.
-        let error = app.call(command, json!({})).unwrap_err();
+        let error = app.call(command, args.clone()).unwrap_err();
         let start = format!("{name} not allowed. Permissions associated with this command: ");
         assert!(error.starts_with(&start), "{error}");
         assert!(error.contains(permission), "{error}");
@@ -372,11 +533,24 @@ fn plugin_commands_are_refused() {
             .window("main")
             .permission(permission);
         app.app.add_capability(capability).unwrap();
-        let error = app.call(command, json!({})).unwrap_err();
+        let error = app.call(command, args).unwrap_err();
         assert!(error.starts_with("invalid args"), "{error}");
     }
+}
 
-    // The app has no updater yet, so there is no permission to name.
-    let error = app.call("plugin:updater|check", json!({})).unwrap_err();
-    assert_eq!(error, "updater.check not allowed. Plugin not found");
+/// Without a key the plugin isn't registered at all. So even a permission, which
+/// the page doesn't have, would give nothing.
+#[test]
+fn there_is_no_updater_without_a_key() {
+    let app = TestApp::start();
+    let args = json!({ "timeout": "not a number" });
+    let error = app.call("plugin:updater|check", args.clone()).unwrap_err();
+    assert!(error.starts_with("updater.check not allowed. "), "{error}");
+
+    let capability = CapabilityBuilder::new("test-updater")
+        .window("main")
+        .permission("updater:allow-check");
+    app.app.add_capability(capability).unwrap();
+    let error = app.call("plugin:updater|check", args).unwrap_err();
+    assert_eq!(error, "plugin updater not found");
 }

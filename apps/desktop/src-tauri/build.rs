@@ -3,7 +3,10 @@
 /// commands and with the capability file.
 const COMMANDS: &[&str] = &[
     "app_info",
+    "check_for_update",
     "get_settings",
+    "get_update_state",
+    "install_update",
     "open_download_page",
     "page_error",
     "page_ready",

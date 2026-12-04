@@ -6,7 +6,10 @@
   "windows": ["main"],
   "permissions": [
     "allow-app-info",
+    "allow-check-for-update",
     "allow-get-settings",
+    "allow-get-update-state",
+    "allow-install-update",
     "allow-open-download-page",
     "allow-page-error",
     "allow-page-ready",

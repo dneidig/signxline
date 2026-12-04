@@ -138,7 +138,7 @@ live region, and it follows the system's light or dark theme.
 | `get_settings()` / `set_auto_check(bool)` | The one setting |
 | `check_for_update()` | None, or the version and notes of an update |
 | `get_update_state()` | What the update notice shows. The page asks once a second, because receiving events would need a plugin permission |
-| `install_update()` | Installs the update that the last check found; takes no argument |
+| `install_update()` | Installs the update that was shown last; takes no argument |
 | `open_download_page()` | Opens the `desktop-stable` release page (§7.3) in the browser; takes no argument |
 | `licences()` | The licence texts that come with the app (§6) |
 
