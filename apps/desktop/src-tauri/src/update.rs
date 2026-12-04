@@ -1731,6 +1731,76 @@ mod tests {
         test.assert_refused(UpdateError::BadSignature, "SignedVersionMismatch");
     }
 
+    /// What `verify.mjs`, which checks a release, says about this file and
+    /// signature.
+    fn release_script(file: &[u8], signature: &str) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, file).unwrap();
+        fs::write(dir.path().join("file.sig"), signature).unwrap();
+        let path = path.to_str().unwrap();
+        let output = Command::new("node")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../release/verify.mjs"))
+            .args(["--pubkey", &SIGNED.public_key, "--version", NEW, path])
+            .stdin(Stdio::null())
+            .output()
+            .expect("the release scripts need Node");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if output.status.success() {
+            // Shows that the check ran.
+            assert_eq!(stdout, format!("ok: {path}\n"));
+            return Ok(());
+        }
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        let message = stderr.strip_prefix(&format!("{path}: "));
+        Err(message.expect(&stderr).trim_end().to_owned())
+    }
+
+    /// The release is checked by a script and not by the plugin, so both must
+    /// accept and refuse the same files.
+    #[test]
+    fn release_script_and_app_agree() {
+        let app = |file: &[u8], signature: &str| {
+            let server = Server::offer(NEW, signature, Answer::File(file.to_vec()));
+            Test::new(&server.address, |_| {})
+        };
+        app(FILE, &SIGNED.new).assert_installs();
+        assert_eq!(release_script(FILE, &SIGNED.new), Ok(()));
+
+        let mut changed = FILE.to_vec();
+        changed[0] ^= 1;
+        for (file, signature, cause, message) in [
+            (
+                changed.as_slice(),
+                &SIGNED.new,
+                "Minisign",
+                "the file is not what was signed",
+            ),
+            (
+                FILE,
+                &SIGNED.old,
+                "SignedVersionMismatch",
+                "signed for version 1.0.0, not 1.3.0",
+            ),
+            (
+                FILE,
+                &SIGNED.without_version,
+                "MissingSignedVersion",
+                "signed without a version",
+            ),
+            (
+                FILE,
+                &SIGNED.other_key,
+                "Minisign",
+                "signed with another key",
+            ),
+        ] {
+            app(file, signature).assert_refused(UpdateError::BadSignature, cause);
+            assert_eq!(release_script(file, signature), Err(message.to_owned()));
+        }
+    }
+
     #[test]
     fn nothing_is_downloaded_if_the_app_cannot_be_replaced() {
         let server = Server::good();

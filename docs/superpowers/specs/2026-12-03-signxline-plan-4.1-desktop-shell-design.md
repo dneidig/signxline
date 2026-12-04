@@ -260,7 +260,7 @@ or agent ever sees it.
 | `tauri-plugin-updater` 2.14 | Apache-2.0 OR MIT | Updates |
 | `tauri-plugin-opener` 2 | Apache-2.0 OR MIT | Opening the download page |
 | `serde`, `serde_json`, `thiserror`, `time`, `tokio`, `tracing`, `tracing-subscriber`, `tempfile` (tests) | as in the root workspace | Settings, errors, timers, log |
-| `semver` 1, `url` 2; `minisign-verify` 0.3 (tests) | MIT OR Apache-2.0; MIT | Versions, addresses; comparing our signature check with the plugin's. The updater already needs all three |
+| `semver` 1, `url` 2 | MIT OR Apache-2.0 | Versions, addresses. The updater already needs both |
 | `vue` 3.5 | MIT | Page |
 | `@tauri-apps/api`, `@tauri-apps/cli` 2.13 | Apache-2.0 OR MIT | Commands; build tool |
 | `vite` 8, `@vitejs/plugin-vue` 6, `vue-tsc` 3, `vitest` 5, `happy-dom` 21 | MIT | Build and tests only |

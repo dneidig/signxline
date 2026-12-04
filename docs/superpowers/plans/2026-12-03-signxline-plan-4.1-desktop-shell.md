@@ -354,8 +354,10 @@ Details:
 - `check-tag.mjs <tag>`: the tag is `desktop-v` plus the version in
   `src-tauri/Cargo.toml`
 - `pack-macos.sh <signxline.app> <out.app.tar.gz>` and
-  `check-archive.mjs <file>`: every entry starts with `signxline.app/`, and
-  none has a part that starts with `._` or is `..`
+  `check-archive.mjs <file> [<signxline.app>]`: every entry starts with
+  `signxline.app/`, and none has a part that starts with `._` or is `..`.
+  There are only files and folders, with the rights they need. With the app,
+  the archive has all of it and nothing else
 - `check-config.mjs`: the base, packaging (Task 7) and release configurations,
   merged as Tauri does, follow the rules of Task 4 and have a key
 
@@ -382,10 +384,9 @@ signature of the comment, and the version in the comment is `--version`.
   - `config_rules`: each rule, broken alone
 - [ ] **Step 2:** Run `node --test release/*.test.mjs`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run again. Expected: PASS. Also verify one file with the
-  `minisign-verify` crate in a Rust test of the app, with the same key, so that
-  the script and the plugin agree. This is a dependency for tests that the
-  updater already has.
+- [ ] **Step 4:** Run again. Expected: PASS. Also give the same files and
+  signatures to the script and to the updater plugin, in a Rust test of the
+  app. Both must accept and refuse the same ones.
 - [ ] **Step 5: Commit** `feat(desktop): release scripts with signature checks`
 
 ### Task 7: Packages and licence texts
