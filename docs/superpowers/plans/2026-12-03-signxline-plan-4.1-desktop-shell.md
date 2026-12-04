@@ -95,7 +95,7 @@ workflows only call them (spec §2 to §4, §7).
 - `make desktop-lint`: `cargo fmt --check`, `cargo clippy --all-targets
   -- -D warnings`, `vue-tsc --noEmit`
 - `make desktop-test`: installs the npm packages if needed, then `cargo test`,
-  `vitest run`, `node --test release/`
+  `vitest run`, `node --test release/*.test.mjs`
 - `make desktop-deny`: `cargo deny check` in `src-tauri`, and the npm check
 - `make desktop-dev`: `tauri dev`
 
@@ -121,7 +121,7 @@ Details:
     IN x`, `UNLICENSED`
   - `counts_dev_and_optional_packages`
   - `skips_only_the_root_package`
-- [ ] **Step 2:** Run `node --test release/`. Expected: FAIL.
+- [ ] **Step 2:** Run `node --test release/*.test.mjs`. Expected: FAIL.
 - [ ] **Step 3:** Implement the script. Make the workspace and a page that
   shows the product name from `strings.ts`. `App.test.ts` mounts it with
   Vue's `createApp` in happy-dom and finds the name.
@@ -377,7 +377,7 @@ signature of the comment, and the version in the comment is `--version`.
   - `archive_with_a_dot_folder_is_refused`, `…_with_apple_files_…`,
     `…_with_a_parent_path_…`
   - `config_rules`: each rule, broken alone
-- [ ] **Step 2:** Run `node --test release/`. Expected: FAIL.
+- [ ] **Step 2:** Run `node --test release/*.test.mjs`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. Also verify one file with the
   `minisign-verify` crate in a Rust test of the app, with the same key, so that
