@@ -1,6 +1,9 @@
+// For the types of what only Vite can import, like the style sheet.
+/// <reference types="vite/client" />
 import { createApp } from "vue";
 import { logError, pageReady } from "./api";
 import App from "./App.vue";
+import "./style.css";
 
 // Before the app is mounted, so that an error while mounting is reported.
 window.addEventListener("error", (event) => {

@@ -8,9 +8,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::commands::Limit;
+
 const FILE: &str = "settings.json";
 /// Where a file goes that the app couldn't read.
 const BAD_FILE: &str = "settings.json.bad";
+/// The most warnings about the file that are logged per start. The page can
+/// change a setting without end, and each time the file is read again if it
+/// couldn't be read before.
+const MAX_WARNINGS: u64 = 20;
 
 /// The field names are the file format. Unknown fields are ignored and missing
 /// ones get their default, so that versions can read each other's file.
@@ -40,6 +46,7 @@ impl Default for Settings {
 pub(crate) struct SettingsStore {
     /// None if the system names no configuration folder.
     dir: Option<PathBuf>,
+    warnings: Limit,
     state: Mutex<State>,
 }
 
@@ -54,9 +61,12 @@ impl SettingsStore {
     /// Reads the settings in `dir`. Never fails: what can't be read gives the
     /// defaults and a warning in the log.
     pub(crate) fn open(dir: &Path) -> Self {
+        let warnings = Limit::new("settings warnings", MAX_WARNINGS);
+        let state = load(dir, &warnings);
         Self {
             dir: Some(dir.to_owned()),
-            state: Mutex::new(load(dir)),
+            warnings,
+            state: Mutex::new(state),
         }
     }
 
@@ -64,6 +74,7 @@ impl SettingsStore {
     pub(crate) fn without_folder() -> Self {
         Self {
             dir: None,
+            warnings: Limit::new("settings warnings", MAX_WARNINGS),
             state: Mutex::new(State {
                 settings: Settings::default(),
                 unread_file: false,
@@ -91,7 +102,7 @@ impl SettingsStore {
         // Held until the file is written, so that no change is lost.
         let mut state = self.lock();
         let mut next = if state.unread_file {
-            load(dir)
+            load(dir, &self.warnings)
         } else {
             State {
                 settings: state.settings.clone(),
@@ -99,7 +110,7 @@ impl SettingsStore {
             }
         };
         f(&mut next.settings);
-        save(dir, &next)?;
+        save(dir, &next, &self.warnings)?;
         next.unread_file = false;
         *state = next;
         Ok(())
@@ -114,7 +125,7 @@ impl SettingsStore {
 
 /// Reads the file. One that isn't valid is moved out of the way; one that can't
 /// be read at all is left alone, because the reason may pass.
-fn load(dir: &Path) -> State {
+fn load(dir: &Path, warnings: &Limit) -> State {
     let defaults = |unread_file| State {
         settings: Settings::default(),
         unread_file,
@@ -123,7 +134,9 @@ fn load(dir: &Path) -> State {
         Ok(json) => json,
         Err(error) if error.kind() == ErrorKind::NotFound => return defaults(false),
         Err(error) => {
-            tracing::warn!("{FILE} can't be read, using the defaults: {}", error.kind());
+            if warnings.allows() {
+                tracing::warn!("{FILE} can't be read, using the defaults: {}", error.kind());
+            }
             return defaults(true);
         }
     };
@@ -134,26 +147,30 @@ fn load(dir: &Path) -> State {
         },
         // The error isn't logged, because it can quote the file.
         Err(_) => {
-            tracing::warn!("{FILE} is damaged, using the defaults");
-            defaults(move_aside(dir).is_err())
+            if warnings.allows() {
+                tracing::warn!("{FILE} is damaged, using the defaults");
+            }
+            defaults(move_aside(dir, warnings).is_err())
         }
     }
 }
 
 /// Keeps a file that the app can't use under another name, in place of an older
 /// one.
-fn move_aside(dir: &Path) -> io::Result<()> {
+fn move_aside(dir: &Path, warnings: &Limit) -> io::Result<()> {
     let result = fs::rename(dir.join(FILE), dir.join(BAD_FILE));
-    match &result {
-        Ok(()) => tracing::warn!("the old {FILE} is now {BAD_FILE}"),
-        Err(error) => tracing::warn!("{FILE} can't be renamed: {}", error.kind()),
+    if warnings.allows() {
+        match &result {
+            Ok(()) => tracing::warn!("the old {FILE} is now {BAD_FILE}"),
+            Err(error) => tracing::warn!("{FILE} can't be renamed: {}", error.kind()),
+        }
     }
     result
 }
 
 /// Writes a new file and then puts it in place of the old one, so that there is
 /// a whole file at any time.
-fn save(dir: &Path, state: &State) -> io::Result<()> {
+fn save(dir: &Path, state: &State, warnings: &Limit) -> io::Result<()> {
     let mut json = serde_json::to_vec_pretty(&state.settings)?;
     json.push(b'\n');
     fs::create_dir_all(dir)?;
@@ -161,7 +178,7 @@ fn save(dir: &Path, state: &State) -> io::Result<()> {
     let temporary = dir.join(format!("{FILE}.{}.tmp", std::process::id()));
     let result = write_synced(&temporary, &json).and_then(|()| {
         if state.unread_file {
-            move_aside(dir)?;
+            move_aside(dir, warnings)?;
         }
         fs::rename(&temporary, dir.join(FILE))
     });
@@ -402,6 +419,32 @@ mod tests {
             assert_eq!(read(&dir, FILE), "damaged");
             assert_eq!(names(&dir), [FILE, BAD_FILE]);
         }
+    }
+
+    #[test]
+    fn repeated_changes_cannot_fill_the_log() {
+        let dir = dir_with("damaged");
+        // As above, the file can't be kept, so each change reads it again.
+        fs::create_dir(dir.path().join(BAD_FILE)).unwrap();
+        fs::write(dir.path().join(BAD_FILE).join("content"), "").unwrap();
+
+        log::testing::take();
+        let store = SettingsStore::open(dir.path());
+        for _ in 0..50 {
+            assert!(store.update(|s| s.auto_check = false).is_err());
+        }
+        let text = log::testing::take();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 21, "{text}");
+        assert!(lines[0].contains("settings.json is damaged"), "{text}");
+        assert!(lines[1].contains("settings.json can't be renamed"));
+        assert!(lines[20].ends_with("more settings warnings are not logged"));
+
+        // Only the log is limited: the file is still looked at.
+        fs::remove_dir_all(dir.path().join(BAD_FILE)).unwrap();
+        store.update(|settings| *settings = example()).unwrap();
+        assert_eq!(SettingsStore::open(dir.path()).get(), example());
+        assert_eq!(read(&dir, BAD_FILE), "damaged");
     }
 
     #[test]

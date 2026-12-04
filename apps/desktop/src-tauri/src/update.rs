@@ -1820,6 +1820,8 @@ mod tests {
         let test = Test::new(&server.address, |_| {});
         let check = test.updates.check(true);
         block_on(assert_busy(&test, UpdateState::Checking, check));
+        // The first one was dropped, and left nothing of the refused ones.
+        assert_eq!(test.updates.state(), UpdateState::Idle);
         assert!(server.requests().len() <= 1);
 
         let server = Server::offer(NEW, &SIGNED.new, Answer::Stalled(2000));
@@ -1827,6 +1829,7 @@ mod tests {
         assert_eq!(test.check(), Ok(Some(info())));
         let downloading = UpdateState::Downloading { percent: Some(50) };
         block_on(assert_busy(&test, downloading, test.updates.install()));
+        assert_eq!(test.updates.state(), UpdateState::Available(info()));
         assert_eq!(server.requests(), ["/latest.json", "/file"]);
         test.assert_not_installed();
     }

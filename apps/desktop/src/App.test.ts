@@ -57,6 +57,10 @@ test("shows the product name", () => {
 
 describe("the page", () => {
   let unmount = () => {};
+  beforeEach(() => {
+    answers.app_info = () => ({ version: "9.8.7", platform: "macos", updates: "inPlace" });
+    answers.get_update_state = () => ({ state: "idle" });
+  });
   afterEach(() => unmount());
 
   function mount() {
@@ -87,6 +91,27 @@ describe("the page", () => {
     expect(box.checked).toBe(true);
     expect(alert.textContent).toBe("");
     expect(calls("set_auto_check")).toEqual([]);
+  });
+
+  test("has the update notice from the start", async () => {
+    const { root } = mount();
+    const status = root.querySelector("[role=status]");
+    expect(status).not.toBeNull();
+    expect(root.querySelector("button")).toBeNull();
+    await settle();
+    expect(root.querySelector("[role=status]")).toBe(status);
+    expect(root.querySelector("button")?.textContent?.trim()).toBe(strings.updates.check);
+    expect(calls("get_update_state")).toHaveLength(1);
+  });
+
+  test("has no switch in a build that doesn't update itself", async () => {
+    answers.app_info = () => ({ version: "9.8.7", platform: "linux", updates: "off" });
+    const { root } = mount();
+    await settle();
+    expect(root.querySelector("[role=status]")?.textContent).toBe(strings.updates.off);
+    expect(root.querySelector("input, button")).toBeNull();
+    expect(root.textContent).toContain(strings.privacy);
+    expect(calls("get_update_state")).toEqual([]);
   });
 
   test("shows that the switch is off", async () => {

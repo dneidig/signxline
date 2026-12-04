@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { appInfo, getSettings, logError, setAutoCheck } from "./api";
+import { appInfo, getSettings, logError, setAutoCheck, type AppInfo } from "./api";
 import { strings } from "./strings";
+import UpdateNotice from "./UpdateNotice.vue";
 
 const version = ref("");
+const updates = ref<AppInfo["updates"]>();
 const error = ref("");
 const loaded = ref(false);
 // What the switch shows, and what the app has saved.
@@ -15,6 +17,7 @@ onMounted(async () => {
   try {
     const [info, settings] = await Promise.all([appInfo(), getSettings()]);
     version.value = info.version;
+    updates.value = info.updates;
     autoCheck.value = saved = settings.autoCheck;
     loaded.value = true;
   } catch (reason) {
@@ -50,7 +53,9 @@ async function saveAutoCheck() {
     <h1>{{ strings.productName }}</h1>
     <p v-if="version">{{ strings.version(version) }}</p>
     <p>{{ strings.privacy }}</p>
-    <p>
+    <UpdateNotice :updates="updates" />
+    <!-- A build without updates has nothing to switch, and the notice says so. -->
+    <p v-if="updates !== 'off'">
       <label>
         <input v-model="autoCheck" type="checkbox" :disabled="!loaded" @change="saveAutoCheck" />
         {{ strings.autoCheck }}
