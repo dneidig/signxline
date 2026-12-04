@@ -1,7 +1,6 @@
 import { expect, test } from "vitest";
 import { createApp } from "vue";
 import App from "./App.vue";
-import { strings } from "./strings";
 
 test("shows the product name", () => {
   const root = document.createElement("div");
@@ -9,7 +8,7 @@ test("shows the product name", () => {
   const app = createApp(App);
   try {
     app.mount(root);
-    expect(document.querySelector("h1")?.textContent).toBe(strings.productName);
+    expect(document.querySelector("h1")?.textContent).toBe("signxline");
   } finally {
     app.unmount();
     root.remove();

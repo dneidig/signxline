@@ -37,7 +37,8 @@ DESKTOP_PAGE_SOURCES := $(filter-out %.test.ts,$(wildcard $(DESKTOP)/src/*.* $(D
 	$(addprefix $(DESKTOP)/,index.html package.json tsconfig.json vite.config.ts)
 
 # npm writes this file last, so an installation that broke off is repeated.
-$(DESKTOP_NPM): $(DESKTOP)/package-lock.json
+# After a change of package.json, `npm ci` checks that the lock file still fits.
+$(DESKTOP_NPM): $(DESKTOP)/package-lock.json $(DESKTOP)/package.json
 	cd $(DESKTOP) && npm ci --ignore-scripts --no-audit --no-fund
 	touch $@
 
