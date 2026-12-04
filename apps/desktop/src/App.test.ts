@@ -1,6 +1,44 @@
-import { expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "vue";
 import App from "./App.vue";
+import { strings } from "./strings";
+
+type Args = Record<string, unknown>;
+
+// Takes the place of the Rust side.
+const invoke = vi.hoisted(() => vi.fn<(command: string, args?: Args) => Promise<unknown>>());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+let answers: Record<string, (args?: Args) => unknown>;
+
+beforeEach(() => {
+  answers = {
+    app_info: () => ({ version: "9.8.7", platform: "linux", updates: "off" }),
+    get_settings: () => ({ autoCheck: true }),
+    set_auto_check: () => null,
+    page_ready: () => null,
+    page_error: () => null,
+  };
+  invoke.mockReset();
+  invoke.mockImplementation(async (command, args) => {
+    if (!(command in answers)) throw new Error(`unexpected command: ${command}`);
+    return answers[command](args);
+  });
+});
+
+function refuse(): never {
+  throw "refused";
+}
+
+// The arguments of each call of a command.
+function calls(command: string) {
+  return invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
+}
+
+// Lets everything run that is waiting for an answer.
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve));
+}
 
 test("shows the product name", () => {
   const root = document.createElement("div");
@@ -14,4 +52,186 @@ test("shows the product name", () => {
     root.remove();
   }
   expect(document.querySelector("h1")).toBeNull();
+});
+
+describe("the page", () => {
+  let unmount = () => {};
+  afterEach(() => unmount());
+
+  function mount() {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const app = createApp(App);
+    app.mount(root);
+    unmount = () => {
+      app.unmount();
+      root.remove();
+    };
+    return {
+      root,
+      box: root.querySelector<HTMLInputElement>("label input[type=checkbox]")!,
+      alert: root.querySelector("[role=alert]")!,
+    };
+  }
+
+  test("shows the version, the sentence and the switch", async () => {
+    const { root, box, alert } = mount();
+    // Nothing can be changed before the saved value is known.
+    expect(box.disabled).toBe(true);
+    await settle();
+    expect(root.textContent).toContain("Version 9.8.7");
+    expect(root.textContent).toContain(strings.privacy);
+    expect(box.closest("label")?.textContent).toContain(strings.autoCheck);
+    expect(box.disabled).toBe(false);
+    expect(box.checked).toBe(true);
+    expect(alert.textContent).toBe("");
+    expect(calls("set_auto_check")).toEqual([]);
+  });
+
+  test("shows that the switch is off", async () => {
+    answers.get_settings = () => ({ autoCheck: false });
+    const { box } = mount();
+    await settle();
+    expect(box.checked).toBe(false);
+  });
+
+  test("the switch saves the setting", async () => {
+    const { box, alert } = mount();
+    await settle();
+    box.click();
+    await settle();
+    expect(box.checked).toBe(false);
+    box.click();
+    await settle();
+    expect(box.checked).toBe(true);
+    expect(calls("set_auto_check")).toEqual([{ enabled: false }, { enabled: true }]);
+    expect(alert.textContent).toBe("");
+  });
+
+  test("a change while saving is saved afterwards", async () => {
+    const finish: ((value: null) => void)[] = [];
+    answers.set_auto_check = () => new Promise<null>((resolve) => finish.push(resolve));
+    const { box } = mount();
+    await settle();
+    box.click();
+    await settle();
+    box.click();
+    await settle();
+    expect(calls("set_auto_check")).toEqual([{ enabled: false }]);
+    finish[0](null);
+    await settle();
+    expect(calls("set_auto_check")).toEqual([{ enabled: false }, { enabled: true }]);
+    finish[1](null);
+    await settle();
+    expect(box.checked).toBe(true);
+    expect(calls("set_auto_check")).toHaveLength(2);
+  });
+
+  test("a failed save is shown, and the switch goes back", async () => {
+    answers.set_auto_check = refuse;
+    const { box, alert } = mount();
+    await settle();
+    box.click();
+    await settle();
+    expect(calls("set_auto_check")).toEqual([{ enabled: false }]);
+    expect(box.checked).toBe(true);
+    // The same element as before, or it wouldn't be announced.
+    expect(alert.isConnected).toBe(true);
+    expect(alert.textContent).toBe(strings.saveFailed);
+
+    // The next try works and removes the error.
+    answers.set_auto_check = () => null;
+    box.click();
+    await settle();
+    expect(box.checked).toBe(false);
+    expect(alert.textContent).toBe("");
+  });
+
+  test.each(["app_info", "get_settings"])("a failed %s is shown and logged", async (command) => {
+    answers[command] = refuse;
+    const { box, alert } = mount();
+    await settle();
+    expect(alert.textContent).toBe(strings.loadFailed);
+    expect(box.disabled).toBe(true);
+    expect(calls("page_error")).toEqual([{ text: "refused" }]);
+  });
+});
+
+// main.ts runs when it is imported, and its listeners stay. So the first test
+// here is the only one that counts reports of events.
+describe("the start", () => {
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="app"></div>';
+    vi.resetModules();
+  });
+  afterEach(() => {
+    document.body.replaceChildren();
+    vi.doUnmock("./App.vue");
+    vi.restoreAllMocks();
+  });
+
+  function dispatch(type: string, fields: object) {
+    window.dispatchEvent(Object.assign(new Event(type), fields));
+  }
+
+  test("says that the page is ready, and reports errors", async () => {
+    let mounted = false;
+    answers.page_ready = () => {
+      mounted = document.querySelector("#app h1") !== null;
+      return null;
+    };
+    await import("./main");
+    await settle();
+    expect(calls("page_ready")).toHaveLength(1);
+    expect(mounted).toBe(true);
+    expect(calls("page_error")).toEqual([]);
+
+    const reported = async (type: string, fields: object) => {
+      const before = calls("page_error").length;
+      dispatch(type, fields);
+      await settle();
+      const added = calls("page_error").slice(before);
+      expect(added).toHaveLength(1);
+      return added[0]?.text;
+    };
+
+    const place = /^TypeError: broken \(App\.test\.ts:\d+:\d+\)$/;
+    const error = new TypeError("broken");
+    expect(await reported("error", { error, message: "unused" })).toMatch(place);
+    expect(await reported("error", { error: null, message: "only text" })).toBe("only text");
+    expect(await reported("unhandledrejection", { reason: error })).toMatch(place);
+    expect(await reported("unhandledrejection", { reason: "refused" })).toBe("refused");
+    const reason = { content: "private" };
+    expect(await reported("unhandledrejection", { reason })).toBe("not an error but: object");
+
+    const violation = (blockedURI: string) =>
+      reported("securitypolicyviolation", { effectiveDirective: "script-src-elem", blockedURI });
+    expect(await violation("inline")).toBe("content policy: script-src-elem blocked inline");
+    expect(await violation("https://example.com/private.js")).toBe(
+      "content policy: script-src-elem blocked an address",
+    );
+
+    // A report that fails isn't reported. Vitest fails on an unhandled rejection.
+    answers.page_error = refuse;
+    await reported("error", { error, message: "unused" });
+    await settle();
+    expect(calls("page_ready")).toHaveLength(1);
+  });
+
+  test("reports an error while mounting", async () => {
+    const shown = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.doMock("./App.vue", () => ({
+      default: {
+        setup() {
+          throw new Error("broken setup");
+        },
+        render: () => null,
+      },
+    }));
+    await import("./main");
+    await settle();
+    expect(shown).toHaveBeenCalled();
+    expect(calls("page_error")).toHaveLength(1);
+    expect(calls("page_error")[0]?.text).toMatch(/^Error: broken setup/);
+  });
 });

@@ -226,8 +226,11 @@ Details:
 - [ ] **Step 2:** Run the tests. Expected: FAIL.
 - [ ] **Step 3:** Implement. `page_ready` logs `page ready`.
 - [ ] **Step 4:** Run again. Expected: PASS. Then `tauri build --no-bundle`
-  and start the result. Expected: `page ready` and no `ERROR` in the log. Add an
-  inline script to the page and repeat. Expected: an `ERROR` about the policy.
+  and start the result. Expected: `page ready` and no `ERROR` in the log. Let
+  the page add an inline script while it runs, call `eval`, go to another
+  address and open a window, and start it again. Expected: errors about the
+  policy, and the page is still there. An inline script in `index.html` proves
+  nothing, because Tauri allows those by their hash when it builds.
   `make desktop-dev` can't show this, because Vite serves the page there.
 - [ ] **Step 5: Commit** `feat(desktop): commands, permissions and content policy`
 
@@ -545,8 +548,9 @@ Details:
   The bundler only warns when notarisation is skipped, so `stapler validate`
   must be there.
 - `check-config.mjs` runs before the build. After it, `find-marker.mjs` searches
-  the executables for the marker of Task 9. The job `update` runs the same script on its own build and must find it there, or a
-  broken search would look like a good release.
+  the executables for the marker of Task 9. The job `update` runs the same script
+  on its own build and must find it there, or a broken search would look like a
+  good release.
 
 - [ ] **Step 1: Write failing tests.**
   - For `publish.mjs`: `first_release_creates_stable`,

@@ -71,10 +71,6 @@ impl SettingsStore {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the commands, which come next")
-    )]
     pub(crate) fn get(&self) -> Settings {
         self.lock().settings.clone()
     }
@@ -85,10 +81,6 @@ impl SettingsStore {
     /// If the file couldn't be read before, it is read again first, and the
     /// change is made to what it says. If it still can't be read, it is kept as
     /// `settings.json.bad`. If that isn't possible either, this fails.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the commands, which come next")
-    )]
     pub(crate) fn update(&self, f: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let Some(dir) = &self.dir else {
             return Err(io::Error::new(
@@ -189,7 +181,14 @@ fn write_synced(path: &Path, content: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::log;
-    use tempfile::{TempDir, tempdir};
+    use tempfile::TempDir;
+
+    /// Every test that can log starts with this, so that the subscriber is there
+    /// before the first line. See `log::testing`.
+    fn tempdir() -> io::Result<TempDir> {
+        log::testing::install();
+        tempfile::tempdir()
+    }
 
     fn dir_with(json: &str) -> TempDir {
         let dir = tempdir().unwrap();
@@ -459,20 +458,17 @@ mod tests {
 
     #[test]
     fn warnings_have_no_path_and_no_content() {
-        let logs = tempdir().unwrap();
         let damaged = dir_with(r#"{"auto_check": "private"}"#);
         let unreadable = tempdir().unwrap();
         make_unreadable(&unreadable);
 
-        let subscriber = log::subscriber(log::LogFile::new(logs.path()));
-        tracing::subscriber::with_default(subscriber, || {
-            SettingsStore::open(damaged.path());
-            SettingsStore::open(unreadable.path())
-                .update(|_| {})
-                .unwrap();
-        });
+        log::testing::take();
+        SettingsStore::open(damaged.path());
+        SettingsStore::open(unreadable.path())
+            .update(|_| {})
+            .unwrap();
 
-        let text = read(&logs, "signxline.log");
+        let text = log::testing::take();
         assert!(text.contains("settings.json is damaged"), "{text}");
         assert!(text.contains("settings.json can't be read"), "{text}");
         assert!(text.contains("is now settings.json.bad"), "{text}");

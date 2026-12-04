@@ -26,25 +26,33 @@ pub(crate) fn init(dir: &Path) {
 }
 
 /// Writes lines with a UTC time, the level and the module, without colours.
-pub(crate) fn subscriber(file: LogFile) -> impl Subscriber + Send + Sync {
+fn subscriber<W>(writer: W) -> impl Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
     let levels = Targets::new()
         .with_default(Level::WARN)
         .with_target(env!("CARGO_CRATE_NAME"), Level::INFO);
     tracing_subscriber::registry()
         .with(levels)
-        .with(fmt::layer().with_ansi(false).with_writer(file))
+        .with(fmt::layer().with_ansi(false).with_writer(writer))
 }
 
 /// The log file. It is opened again for each line: there are few lines, and so
-/// the size is right even when a second instance writes or rotates too.
-pub(crate) struct LogFile {
+/// a second instance of the app can write and rotate too.
+///
+/// Nothing stops two instances from rotating at the same moment. Then the
+/// second one can replace the previous file with the one just begun, and the
+/// older lines are lost. The files still can't grow without limit, so that is
+/// accepted.
+struct LogFile {
     dir: PathBuf,
     /// Held for a whole line, so that threads don't rotate at the same time.
     lock: Mutex<()>,
 }
 
 impl LogFile {
-    pub(crate) fn new(dir: &Path) -> Self {
+    fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_owned(),
             lock: Mutex::new(()),
@@ -96,9 +104,54 @@ impl<'a> MakeWriter<'a> for LogFile {
     }
 }
 
+/// Lets a unit test read what it logged.
+///
+/// `tracing` remembers for each log statement whether anyone wants it, and can
+/// take the answer from a thread without a subscriber. With one subscriber per
+/// test, lines were then missing at random. So there is one for the whole
+/// process, and it keeps the lines of each thread apart.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::RefCell;
+    use std::io::{self, Write};
+    use std::sync::Once;
+
+    thread_local! {
+        static LINES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct ThreadLines;
+
+    impl Write for ThreadLines {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            LINES.with_borrow_mut(|lines| lines.extend_from_slice(line));
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Must be called before the code under test logs for the first time, also
+    /// by tests that don't read the lines.
+    pub(crate) fn install() {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(super::subscriber(|| ThreadLines)).unwrap();
+        });
+    }
+
+    /// What this thread logged since the last call.
+    pub(crate) fn take() -> String {
+        String::from_utf8(LINES.take()).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use time::format_description::well_known::Rfc3339;
     use time::{OffsetDateTime, UtcOffset};
 
@@ -231,12 +284,40 @@ mod tests {
         }
     }
 
+    /// `init` works once per process, and the other tests need their own
+    /// subscriber. So this test starts itself again in a process of its own.
     #[test]
     fn second_init_changes_nothing() {
-        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        init(first.path());
-        init(second.path());
+        const CHILD: &str = "SIGNXLINE_TEST_LOG_INIT";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "log::tests::second_init_changes_nothing"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            // With a wrong name, no test would run, and that is a success too.
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("missing").join("first");
+        let second = dir.path().join("second");
+        init(&first);
+        tracing::warn!("after the first init");
+        init(&second);
         tracing::warn!("after the second init");
-        assert!(!second.path().join(FILE).exists());
+
+        let text = fs::read_to_string(first.join(FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].ends_with("after the first init"), "{text}");
+        assert!(lines[1].ends_with("after the second init"), "{text}");
+        assert!(!second.join(FILE).exists());
     }
 }

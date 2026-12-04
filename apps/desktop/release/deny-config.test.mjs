@@ -1,7 +1,7 @@
 // The desktop app has its own deny.toml, because it is a workspace of its own.
 // It must not become weaker than the root one.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const ROOT = readFileSync(new URL("../../../deny.toml", import.meta.url), "utf8");
@@ -41,6 +41,24 @@ function changed(text, from, to) {
 
 test("desktop_policy_is_the_root_policy_plus_targets", () => {
   compare(ROOT, DESKTOP);
+});
+
+// cargo-deny also reads licence exceptions from a file of their own, in the
+// crate's folder or the nearest one above it.
+test("there_is_no_file_with_exceptions", () => {
+  const folders = ["../src-tauri/", "../", "../../", "../../../"];
+  const names = [
+    "deny.exceptions.toml",
+    ".deny.exceptions.toml",
+    ".cargo/deny.exceptions.toml",
+    ".config/deny.exceptions.toml",
+  ];
+  for (const folder of folders) {
+    for (const name of names) {
+      const path = folder + name;
+      assert.ok(!existsSync(new URL(path, import.meta.url)), `must not exist: ${path}`);
+    }
+  }
 });
 
 test("comments_and_blank_lines_do_not_count", () => {
