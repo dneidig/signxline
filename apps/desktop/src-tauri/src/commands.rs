@@ -7,6 +7,9 @@
 //! The page can call a command without end. So whatever a command logs needs a
 //! limit, or it could push everything else out of the log.
 
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::Serialize;
@@ -18,6 +21,10 @@ use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
 /// The release that always links to the current version.
 pub(crate) const DOWNLOAD_PAGE: &str =
     "https://github.com/occupysaas/signxline/releases/tag/desktop-stable";
+
+/// The licence texts of everything in the app. `tauri.package.conf.json` puts the
+/// file into every package, in Tauri's resource folder.
+const LICENCES: &str = "THIRD-PARTY.txt";
 
 /// The most characters of a page error that are logged.
 const MAX_ERROR_CHARS: usize = 500;
@@ -241,6 +248,33 @@ pub(crate) fn open_download_page<R: Runtime>(
     }
 }
 
+/// None in a build that isn't a package. That is normal, so it isn't logged.
+///
+/// Not on the window's thread, because it waits for the disk.
+#[tauri::command(async)]
+pub(crate) fn licences<R: Runtime>(
+    app: AppHandle<R>,
+    log: State<'_, PageLog>,
+) -> Result<Option<String>, &'static str> {
+    let Ok(dir) = app.path().resource_dir() else {
+        return Ok(None);
+    };
+    read_licences(&dir).map_err(|error| {
+        let kind = error.kind();
+        log.warning(&format!("the licence texts can't be read: {kind}"));
+        "the licence texts can't be read"
+    })
+}
+
+/// None if the file isn't there.
+fn read_licences(dir: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(dir.join(LICENCES)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +338,33 @@ mod tests {
         assert_eq!(one_line(&"é".repeat(499)), "é".repeat(499));
         assert_eq!(one_line(&"é".repeat(501)), "é".repeat(500));
         assert_eq!(one_line(""), "");
+    }
+
+    #[test]
+    fn licences_without_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_licences(dir.path()).unwrap(), None);
+        assert_eq!(read_licences(&dir.path().join("missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn licences_are_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "Copyright © Zoë\nAll of it.\n";
+        fs::write(dir.path().join("THIRD-PARTY.txt"), text).unwrap();
+        assert_eq!(read_licences(dir.path()).unwrap().as_deref(), Some(text));
+    }
+
+    #[test]
+    fn unreadable_licences_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("THIRD-PARTY.txt")).unwrap();
+        assert!(read_licences(dir.path()).is_err());
+
+        // Not UTF-8.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("THIRD-PARTY.txt"), [0xff, 0xfe]).unwrap();
+        let error = read_licences(dir.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 }

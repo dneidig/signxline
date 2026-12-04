@@ -80,6 +80,12 @@ export function openDownloadPage(): Promise<void> {
   return invoke("open_download_page");
 }
 
+// The licence texts of everything in the app. null means a build without the
+// file: only a package has it.
+export function licences(): Promise<string | null> {
+  return invoke("licences");
+}
+
 // Writes an error to the app's log. Never fails: an error in here would be
 // reported too, and so on without end.
 export async function logError(error: unknown): Promise<void> {

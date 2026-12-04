@@ -88,8 +88,10 @@ test("good_archive_is_accepted", () => {
     entry(`${CONTENTS}/empty`),
     entry(`${CONTENTS}/ü..a._b`, { content: "x".repeat(512) }),
     entry(`${CONTENTS}/spaces`, { content: "x", size: "0000000001 " }),
+    // How macOS's `tar` writes the mode.
+    entry(`${CONTENTS}/mode`, { content: "x", mode: "000755 \0" }),
   ];
-  assert.equal(checkArchive(pack([...GOOD, ...more])), 9);
+  assert.equal(checkArchive(pack([...GOOD, ...more])), 10);
 });
 
 test("archive_with_a_dot_folder_is_refused", () => {

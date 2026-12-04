@@ -17,12 +17,38 @@
   },
   "bundle": {
     "active": true,
+    "targets": ["deb", "app", "dmg", "nsis"],
+    "createUpdaterArtifacts": false,
+    "publisher": "signxline",
+    "copyright": "Copyright 2026 The signxline Authors",
+    "license": "Apache-2.0",
+    "homepage": "https://github.com/occupysaas/signxline",
+    "category": "Productivity",
+    "shortDescription": "Desktop app of the open-source project signxline",
+    "longDescription": "This early version starts, shows what it is and looks for updates. It can't open or sign documents yet.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "section": "utils"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "hardenedRuntime": true
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

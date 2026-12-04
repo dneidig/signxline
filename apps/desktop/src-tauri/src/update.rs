@@ -32,6 +32,10 @@ const CHECK_EVERY: time::Duration = time::Duration::hours(24);
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The most bytes of an update. An app in use refuses one that is larger than its
+/// own number, whatever the new version says. So a release may only be larger
+/// than the old number after the apps in use have the higher one. Until then they
+/// couldn't install it.
 const MAX_BYTES: u64 = 300_000_000;
 /// The most lines that the page's requests can add to the log per start.
 const MAX_PAGE_LINES: u64 = 20;

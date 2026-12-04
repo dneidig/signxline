@@ -91,16 +91,21 @@ describe("the page", () => {
     expect(box.checked).toBe(true);
     expect(alert.textContent).toBe("");
     expect(calls("set_auto_check")).toEqual([]);
+    const last = alert.previousElementSibling?.querySelector("button");
+    expect(last?.textContent?.trim()).toBe(strings.licences.button);
   });
 
   test("has the update notice from the start", async () => {
     const { root } = mount();
-    const status = root.querySelector("[role=status]");
+    const notice = root.querySelector('section[aria-labelledby="updates-heading"]')!;
+    const status = notice.querySelector("[role=status]");
     expect(status).not.toBeNull();
-    expect(root.querySelector("button")).toBeNull();
+    expect(notice.querySelector("button")).toBeNull();
     await settle();
-    expect(root.querySelector("[role=status]")).toBe(status);
-    expect(root.querySelector("button")?.textContent?.trim()).toBe(strings.updates.check);
+    // The same elements as before, or a change wouldn't be announced.
+    expect(notice.isConnected).toBe(true);
+    expect(notice.querySelector("[role=status]")).toBe(status);
+    expect(notice.querySelector("button")?.textContent?.trim()).toBe(strings.updates.check);
     expect(calls("get_update_state")).toHaveLength(1);
   });
 
@@ -108,8 +113,11 @@ describe("the page", () => {
     answers.app_info = () => ({ version: "9.8.7", platform: "linux", updates: "off" });
     const { root } = mount();
     await settle();
-    expect(root.querySelector("[role=status]")?.textContent).toBe(strings.updates.off);
-    expect(root.querySelector("input, button")).toBeNull();
+    const notice = root.querySelector('section[aria-labelledby="updates-heading"]')!;
+    expect(notice.querySelector("[role=status]")?.textContent).toBe(strings.updates.off);
+    expect(root.querySelector("input")).toBeNull();
+    const buttons = [...root.querySelectorAll("button")];
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual([strings.licences.button]);
     expect(root.textContent).toContain(strings.privacy);
     expect(calls("get_update_state")).toEqual([]);
   });

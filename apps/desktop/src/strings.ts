@@ -46,4 +46,10 @@ export const strings = {
       `The update could not be installed, and the app could not be put back in its place. Move it back, or get the new version from the download page. The app is now here: ${path}`,
     other: "The check or the update did not work. Check again, or go to the download page.",
   },
+
+  licences: {
+    button: "Licences",
+    none: "This build comes without the licence texts.",
+    failed: "The licence texts could not be loaded.",
+  },
 } as const;

@@ -33,7 +33,14 @@ const SIGN_COMMAND = {
   ],
 };
 
-// What a later file may change. `version` has a rule of its own.
+// The licence texts in each package. `notices.mjs` makes them.
+const RESOURCES = {
+  "gen/THIRD-PARTY.txt": "THIRD-PARTY.txt",
+  "gen/RUST-STANDARD-LIBRARY.html": "RUST-STANDARD-LIBRARY.html",
+};
+
+// What a later file may change. `bundle`, `plugins` and `version` have rules of their
+// own.
 const CHANGEABLE = ["$schema", "bundle", "plugins", "version"];
 
 // Tauri merges or prefers these by itself. In lower case.
@@ -64,8 +71,14 @@ function merge(target, patch) {
   return Object.fromEntries(merged);
 }
 
+// One file after the other.
 export function mergeConfigs(configs) {
   return configs.slice(1).reduce(merge, configs[0]);
+}
+
+// The later files together first, and the result into the base.
+function mergeLaterFirst(configs) {
+  return merge(configs[0], configs.slice(1).reduce(merge, {}));
 }
 
 // The paths of all nulls in a value, also in arrays.
@@ -91,6 +104,19 @@ function checkKeys(where, object, expected) {
     ...expected.filter((key) => !keys.includes(key)).map((key) => `${where} has no "${key}"`),
     ...keys.filter((key) => !expected.includes(key)).map((key) => `${where} must not have "${key}"`),
   ];
+}
+
+// `bundle` without what the later files add to it. Their values have rules of their own.
+function withoutAdditions(bundle) {
+  if (!isObject(bundle)) {
+    return bundle;
+  }
+  const { resources: _, windows, ...rest } = bundle;
+  if (!isObject(windows)) {
+    return { ...rest, windows };
+  }
+  const { signCommand: __, ...others } = windows;
+  return { ...rest, windows: others };
 }
 
 function checkPublicKey(key) {
@@ -136,13 +162,18 @@ export function checkConfigs(configs) {
   const base = configs[0];
   const config = mergeConfigs(configs);
 
-  // Tauri's command line may put the later files together before it merges them
-  // into the base. Only with a null can that give something else than here, so
-  // there must be none.
+  // A null in a later file removes something, and no file needs that.
   const broken = configs
     .slice(1)
     .flatMap((later) => findNulls(later, ""))
     .map((path) => `${path} is null, which a later file must not have`);
+  // Tauri's command line may put the later files together before it merges them
+  // into the base. That gives something else if one of them has a null, or a text
+  // where the base and another one have an object. The rules below would then be
+  // checked on something else than what is built.
+  if (!isDeepStrictEqual(config, mergeLaterFirst(configs))) {
+    broken.push("the result depends on the order in which the files are merged");
+  }
   if (Object.hasOwn(base, "plugins")) {
     broken.push(`"plugins" is in ${FILES[0]}, but only the release file sets up the updater`);
   }
@@ -155,6 +186,14 @@ export function checkConfigs(configs) {
 
   if (!isDeepStrictEqual(config.bundle?.windows?.signCommand, SIGN_COMMAND)) {
     broken.push("bundle.windows.signCommand is not the call of release/sign-windows.ps1");
+  }
+  if (!isDeepStrictEqual(config.bundle?.resources, RESOURCES)) {
+    broken.push("bundle.resources is not only the two files with the licence texts");
+  }
+  // The rest of `bundle` is the base's. Among other things it has the hardened runtime
+  // of macOS, and it could have scripts that the `.deb` runs as root.
+  if (!isDeepStrictEqual(withoutAdditions(config.bundle), withoutAdditions(base.bundle))) {
+    broken.push(`a later file changes more of "bundle" than resources and signCommand`);
   }
   // Otherwise the build would need the update key, and every build script in it
   // could read the key.

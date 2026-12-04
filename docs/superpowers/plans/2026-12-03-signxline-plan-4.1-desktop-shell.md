@@ -25,7 +25,7 @@ workflows only call them (spec §2 to §4, §7).
 
 ## Before starting
 
-- **Open questions.** Spec §9 has seven. Work goes on with the assumed answers.
+- **Open questions.** Spec §9 has eight. Work goes on with the assumed answers.
   Questions 1 (WebKitGTK) and 2 (`target-lexicon`) must be answered before the
   pull request can merge. Until question 2 is answered, `make desktop-deny`
   fails for exactly that crate, and the pull request says so.
@@ -392,16 +392,23 @@ signature of the comment, and the version in the comment is `--version`.
 ### Task 7: Packages and licence texts
 
 **Files:**
-- Create: `apps/desktop/release/notices.mjs`, `src-tauri/about.toml`,
-  `src-tauri/about.hbs`, `release/start-test.mjs`,
+- Create: `apps/desktop/release/notices.mjs`, `release/licence-texts/`,
+  `src-tauri/about.toml`, `release/clean-deb.mjs`, `release/start-test.mjs`,
   `src-tauri/tauri.package.conf.json`
-- Modify: `tauri.conf.json` (bundle section), `Makefile`
-  (`desktop-package`, `desktop-start-test`), `NOTICE`
-- Test: `release/notices.test.mjs`
+- Modify: `tauri.conf.json` (bundle section), `vite.config.ts`, `Makefile`
+  (`desktop-package`, `desktop-start-test`), `NOTICE`, `check-config.mjs`
+- Test: one `*.test.mjs` beside each script
 
 **Interfaces:**
-- `notices.mjs`: writes `THIRD-PARTY.txt` from `cargo about` and from the npm
-  packages in the built page. It fails if a text is missing.
+- `vite.config.ts`: each build of the page writes the names of its modules to
+  `src-tauri/gen/page-modules.json`
+- `notices.mjs`: writes `THIRD-PARTY.txt` from the JSON of `cargo about` and
+  from the npm packages in the built page, and copies the notices of Rust's
+  standard library to `RUST-STANDARD-LIBRARY.html`. Both are in
+  `src-tauri/gen`. It fails if a text is missing.
+- `clean-deb.mjs <file.deb>`: removes the GStreamer library that Tauri's bundler
+  puts into each `.deb`, and fails unless the package then has exactly the files
+  it should have
 - `start-test.mjs <executable>`: starts it, waits up to 60 s for `page ready`
   in the log, waits 5 s more, ends it, and fails on any line with level `ERROR`.
   It reads only what was added to the log since the start, and deletes nothing,
@@ -410,10 +417,15 @@ signature of the comment, and the version in the comment is `--version`.
 Details:
 - Bundle targets: `deb`; `app` and `dmg`; `nsis` for the current user, with
   WebView2 mode `downloadBootstrapper`. `createUpdaterArtifacts` is off.
-- `THIRD-PARTY.txt` is a bundle resource in `tauri.package.conf.json` and not in
+- Both files are bundle resources in `tauri.package.conf.json` and not in
   `tauri.conf.json`. Tauri's build script fails when a resource is missing, so
-  every plain `cargo test` would need the file. All packages are built with this
+  every plain `cargo test` would need them. All packages are built with this
   second file: Tasks 7 to 10.
+- Some crates come without their licence text. `licence-texts/` has it, and a
+  table in `notices.mjs` has the addresses. An entry that no crate needs any more
+  is an error.
+- Notices that are only in a subfolder or in a comment of the source code are
+  collected too. `cargo about` finds few of them.
 - `about.toml` leaves out build and test dependencies, which aren't in the app,
   and names the four targets.
 - macOS: `minimumSystemVersion` 12.0, hardened runtime, target
@@ -431,8 +443,8 @@ Details:
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `make desktop-package` on Linux. Expected: one `.deb`.
   `dpkg-deb -I` shows the dependencies on `libwebkit2gtk-4.1-0` and
-  `libgtk-3-0`. `dpkg-deb -c` shows no shared library. `THIRD-PARTY.txt` is in
-  it.
+  `libgtk-3-0`. `dpkg-deb -c` shows no shared library. `THIRD-PARTY.txt` and
+  `RUST-STANDARD-LIBRARY.html` are in it.
 - [ ] **Step 5:** Run `xvfb-run node release/start-test.mjs` on the built
   executable. Expected: PASS. Run it on a build whose page throws before it is
   ready, and on one that throws just after. Expected: FAIL for both.

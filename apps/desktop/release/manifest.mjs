@@ -20,7 +20,10 @@ import { isVersion } from "./lib/version.mjs";
 const SIGNED = ["app", "exe", "deb"];
 const ALL = ["dmg", ...SIGNED];
 
-// The app stops a larger download. The same number is in `update.rs`.
+// The app stops a larger download. The same number is in `update.rs`, and a test
+// compares them. Raising both lets a larger release through at once, but the apps in
+// use still have the old number and would refuse it. So release the higher number
+// first, in an app that is still small enough for the old one.
 export const MAX_BYTES = 300_000_000;
 
 // The names of the files. The bundler chooses them, except for `app`, which

@@ -159,10 +159,14 @@ fn load(dir: &Path, warnings: &Limit) -> State {
 /// one.
 fn move_aside(dir: &Path, warnings: &Limit) -> io::Result<()> {
     let result = fs::rename(dir.join(FILE), dir.join(BAD_FILE));
-    if warnings.allows() {
-        match &result {
-            Ok(()) => tracing::warn!("the old {FILE} is now {BAD_FILE}"),
-            Err(error) => tracing::warn!("{FILE} can't be renamed: {}", error.kind()),
+    match &result {
+        // Without the limit, because this is how a user finds the old file. It
+        // can't repeat without end: the file that the app can't use is gone.
+        Ok(()) => tracing::warn!("the old {FILE} is now {BAD_FILE}"),
+        Err(error) => {
+            if warnings.allows() {
+                tracing::warn!("{FILE} can't be renamed: {}", error.kind());
+            }
         }
     }
     result
@@ -445,6 +449,34 @@ mod tests {
         store.update(|settings| *settings = example()).unwrap();
         assert_eq!(SettingsStore::open(dir.path()).get(), example());
         assert_eq!(read(&dir, BAD_FILE), "damaged");
+    }
+
+    #[test]
+    fn kept_file_is_logged_once_also_after_the_limit() {
+        let damaged = dir_with("damaged");
+        let unreadable = tempdir().unwrap();
+        make_unreadable(&unreadable);
+        // The first is renamed when it is read, the second before the new file
+        // takes its place.
+        for dir in [&damaged, &unreadable] {
+            let in_the_way = dir.path().join(BAD_FILE);
+            fs::create_dir(&in_the_way).unwrap();
+            fs::write(in_the_way.join("content"), "").unwrap();
+            let store = SettingsStore::open(dir.path());
+            for _ in 0..50 {
+                assert!(store.update(|s| s.auto_check = false).is_err());
+            }
+            fs::remove_dir_all(&in_the_way).unwrap();
+
+            log::testing::take();
+            for _ in 0..3 {
+                store.update(|s| s.auto_check = false).unwrap();
+            }
+            let text = log::testing::take();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            let end = "the old settings.json is now settings.json.bad\n";
+            assert!(text.contains(" WARN ") && text.ends_with(end), "{text}");
+        }
     }
 
     #[test]

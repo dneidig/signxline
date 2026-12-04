@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "get_settings",
     "get_update_state",
     "install_update",
+    "licences",
     "open_download_page",
     "page_error",
     "page_ready",

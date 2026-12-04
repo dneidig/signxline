@@ -32,50 +32,96 @@ function releaseWithKey(key) {
 }
 
 const BASE = readConfig("tauri.conf.json");
+const PACKAGE = readConfig("tauri.package.conf.json");
 const KEY = makeSigner().newKey("test");
-const GOOD = [BASE, releaseWithKey(KEY)];
+const RELEASE_WITH_KEY = releaseWithKey(KEY);
+const GOOD = [BASE, PACKAGE, RELEASE_WITH_KEY];
 
 const EMPTY_KEY = "the public key is empty; the maintainer fills it in";
+const ORDER = "the result depends on the order in which the files are merged";
+const SIGN_COMMAND = "bundle.windows.signCommand is not the call of release/sign-windows.ps1";
+const RESOURCES = "bundle.resources is not only the two files with the licence texts";
+const MORE = 'a later file changes more of "bundle" than resources and signCommand';
 
 test("real_configuration_with_a_key_follows_the_rules", () => {
   assert.deepEqual(checkConfigs(GOOD), []);
 });
 
-test("empty_key_is_refused", () => {
-  assert.deepEqual(checkConfigs([BASE, releaseWithKey("")]), [EMPTY_KEY]);
+test("all_real_files_with_a_key_follow_the_rules", () => {
+  assert.deepEqual(checkConfigs(GOOD), []);
+  assert.deepEqual(mergeConfigs(GOOD).bundle.resources, {
+    "gen/THIRD-PARTY.txt": "THIRD-PARTY.txt",
+    "gen/RUST-STANDARD-LIBRARY.html": "RUST-STANDARD-LIBRARY.html",
+  });
+  // In the base, every `cargo test` would need the two files.
+  assert.ok(!Object.hasOwn(BASE.bundle, "resources"));
+  assert.equal(BASE.bundle.createUpdaterArtifacts, false);
 });
 
-test("later_file_may_change_the_rest", () => {
+test("empty_key_is_refused", () => {
+  assert.deepEqual(checkConfigs([BASE, PACKAGE, releaseWithKey("")]), [EMPTY_KEY]);
+});
+
+test("later_file_may_change_only_a_little", () => {
+  // The same value again is no change.
   const later = {
     $schema: "other",
+    identifier: BASE.identifier,
     bundle: {
-      targets: ["deb"],
+      targets: BASE.bundle.targets,
       createUpdaterArtifacts: false,
-      resources: { "../THIRD-PARTY.txt": "THIRD-PARTY.txt" },
+      resources: { "gen/THIRD-PARTY.txt": "THIRD-PARTY.txt" },
+      macOS: { hardenedRuntime: true },
       windows: { nsis: { installMode: "currentUser" } },
     },
   };
-  assert.deepEqual(checkConfigs([BASE, later, releaseWithKey(KEY)]), []);
+  assert.deepEqual(checkConfigs([BASE, later, PACKAGE, RELEASE_WITH_KEY]), []);
   assert.deepEqual(checkConfigs([...GOOD, later]), []);
-  // The same value again is no change.
-  assert.deepEqual(checkConfigs([...GOOD, { identifier: BASE.identifier }]), []);
+
+  const list = Object.keys(PACKAGE.bundle.resources);
+  for (const [bundle, rule] of [
+    [{ targets: ["deb"] }, MORE],
+    [{ active: false }, MORE],
+    [{ externalBin: ["other"] }, MORE],
+    [{ macOS: { hardenedRuntime: false } }, MORE],
+    [{ macOS: { entitlements: "other.plist" } }, MORE],
+    [{ windows: { nsis: { installMode: "perMachine" } } }, MORE],
+    [{ windows: { nsis: { installerHooks: "other.nsh" } } }, MORE],
+    // Scripts in a `.deb` run as root.
+    [{ linux: { deb: { postInstallScript: "other.sh" } } }, MORE],
+    [{ linux: { deb: { files: { "/etc/other": "other" } } } }, MORE],
+
+    [{ resources: { "gen/THIRD-PARTY.txt": "other.txt" } }, RESOURCES],
+    [{ resources: { "../THIRD-PARTY.txt": "THIRD-PARTY.txt" } }, RESOURCES],
+    [{ resources: { "other.txt": "other.txt" } }, RESOURCES],
+    // Tauri takes a list too, but puts the files into other folders.
+    [{ resources: list }, RESOURCES],
+    [{ resources: [] }, RESOURCES],
+  ]) {
+    assert.deepEqual(checkConfigs([...GOOD, { bundle }]), [rule], JSON.stringify(bundle));
+  }
+
+  // The licence texts are missing.
+  assert.deepEqual(checkConfigs([BASE, RELEASE_WITH_KEY]), [RESOURCES]);
+  assert.deepEqual(checkConfigs([BASE, {}, RELEASE_WITH_KEY]), [RESOURCES]);
+  const { [list[0]]: _, ...single } = PACKAGE.bundle.resources;
+  const one = { bundle: { resources: single } };
+  assert.deepEqual(checkConfigs([BASE, one, RELEASE_WITH_KEY]), [RESOURCES]);
 });
 
 test("config_rules", () => {
   const updater = (change) => ({ plugins: { updater: change } });
   const windows = (change) => ({ bundle: { windows: change } });
-  const endpoints = `plugins.updater.endpoints is not only ${
-    releaseWithKey(KEY).plugins.updater.endpoints[0]
-  }`;
+  const realEndpoints = RELEASE_WITH_KEY.plugins.updater.endpoints;
+  const endpoints = `plugins.updater.endpoints is not only ${realEndpoints[0]}`;
   const signed = "plugins.updater.requireSignedVersion is not true";
   const passive = 'plugins.updater.windows is not only the installMode "passive"';
-  const signCommand = "bundle.windows.signCommand is not the call of release/sign-windows.ps1";
   const artifacts = "bundle.createUpdaterArtifacts is not off";
   const version = "there is a version, but the one in Cargo.toml counts";
   const notBase = (key) => `"${key}" is not what tauri.conf.json says`;
 
-  // A later file with one change, and the one rule that it breaks.
-  for (const [later, rule] of [
+  // A later file with one change, and exactly the rules that it breaks.
+  for (const [later, ...rules] of [
     [{ plugins: { shell: {} } }, 'plugins must not have "shell"'],
     [JSON.parse('{"plugins":{"__proto__":{}}}'), 'plugins must not have "__proto__"'],
     [{ plugins: [] }, 'plugins has no "updater"'],
@@ -92,8 +138,8 @@ test("config_rules", () => {
 
     [updater({ endpoints: [] }), endpoints],
     [updater({ endpoints: ["https://example.com/latest.json"] }), endpoints],
-    [updater({ endpoints: [...GOOD[1].plugins.updater.endpoints, "https://a.b"] }), endpoints],
-    [updater({ endpoints: GOOD[1].plugins.updater.endpoints[0] }), endpoints],
+    [updater({ endpoints: [...realEndpoints, "https://a.b"] }), endpoints],
+    [updater({ endpoints: realEndpoints[0] }), endpoints],
 
     [updater({ requireSignedVersion: false }), signed],
     [updater({ requireSignedVersion: "true" }), signed],
@@ -113,13 +159,13 @@ test("config_rules", () => {
     ],
     [updater({ pubkey: 5 }), "plugins.updater.pubkey: not a public key: it is not plain base64"],
 
-    [{ bundle: "x" }, signCommand],
-    [windows({ signCommand: "signtool %1" }), signCommand],
-    [windows({ signCommand: { args: ["%1"] } }), signCommand],
-    [windows({ signCommand: { other: 1 } }), signCommand],
+    [{ bundle: "x" }, SIGN_COMMAND, RESOURCES, MORE],
+    [windows({ signCommand: "signtool %1" }), SIGN_COMMAND],
+    [windows({ signCommand: { args: ["%1"] } }), SIGN_COMMAND],
+    [windows({ signCommand: { other: 1 } }), SIGN_COMMAND],
 
-    [{ bundle: { createUpdaterArtifacts: true } }, artifacts],
-    [{ bundle: { createUpdaterArtifacts: "v1Compatible" } }, artifacts],
+    [{ bundle: { createUpdaterArtifacts: true } }, MORE, artifacts],
+    [{ bundle: { createUpdaterArtifacts: "v1Compatible" } }, MORE, artifacts],
 
     [{ version: "0.1.0" }, version],
 
@@ -130,7 +176,7 @@ test("config_rules", () => {
     [{ build: { beforeBuildCommand: "x" } }, notBase("build")],
     [{ mainBinaryName: "other" }, notBase("mainBinaryName")],
   ]) {
-    assert.deepEqual(checkConfigs([...GOOD, later]), [rule], JSON.stringify(later));
+    assert.deepEqual(checkConfigs([...GOOD, later]), rules, JSON.stringify(later));
   }
 
   // A release file without one of its keys.
@@ -141,23 +187,24 @@ test("config_rules", () => {
       (config) => delete config.plugins.updater[key],
       `plugins.updater has no "${key}"`,
     ]),
-    [(config) => delete config.bundle, signCommand],
-    [(config) => delete config.bundle.windows, signCommand],
-    [(config) => delete config.bundle.windows.signCommand, signCommand],
+    [(config) => delete config.bundle, SIGN_COMMAND],
+    [(config) => delete config.bundle.windows, SIGN_COMMAND],
+    [(config) => delete config.bundle.windows.signCommand, SIGN_COMMAND],
   ]) {
     const config = releaseWithKey(KEY);
     remove(config);
-    assert.deepEqual(checkConfigs([BASE, config]), [rule], String(remove));
+    assert.deepEqual(checkConfigs([BASE, PACKAGE, config]), [rule], String(remove));
   }
 
   // In the base itself.
-  assert.deepEqual(checkConfigs([{ ...BASE, version: "0.1.0" }, GOOD[1]]), [version]);
+  const withBase = (change) => [{ ...BASE, ...change }, PACKAGE, RELEASE_WITH_KEY];
+  assert.deepEqual(checkConfigs(withBase({ version: "0.1.0" })), [version]);
   const inBase =
     '"plugins" is in tauri.conf.json, but only the release file sets up the updater';
-  for (const plugins of [{}, { updater: {} }, GOOD[1].plugins, null]) {
-    assert.deepEqual(checkConfigs([{ ...BASE, plugins }, GOOD[1]]), [inBase]);
+  for (const plugins of [{}, { updater: {} }, RELEASE_WITH_KEY.plugins, null]) {
+    assert.deepEqual(checkConfigs(withBase({ plugins })), [inBase]);
   }
-  assert.deepEqual(checkConfigs([{ ...BASE, plugins: { shell: {} } }, GOOD[1]]), [
+  assert.deepEqual(checkConfigs(withBase({ plugins: { shell: {} } })), [
     inBase,
     'plugins must not have "shell"',
   ]);
@@ -167,18 +214,39 @@ test("config_rules", () => {
   assert.deepEqual(checkConfigs([...GOOD, two]), [EMPTY_KEY, version]);
 });
 
+test("order_of_merging_must_not_matter", () => {
+  // Merged in turn, this removes what the base has there. If the later files are put
+  // together first, the release file replaces it, and the base keeps everything.
+  for (const between of [{ bundle: "x" }, { bundle: [] }, { bundle: { windows: 5 } }]) {
+    assert.deepEqual(
+      checkConfigs([BASE, between, PACKAGE, RELEASE_WITH_KEY]),
+      [ORDER, MORE],
+      JSON.stringify(between),
+    );
+  }
+  assert.deepEqual(checkConfigs([...GOOD, { app: "x" }, { app: {} }]), [
+    ORDER,
+    '"app" is not what tauri.conf.json says',
+  ]);
+});
+
 test("null_in_a_later_file_is_refused", () => {
   const isNull = (path) => `${path} is null, which a later file must not have`;
-  for (const [later, path] of [
-    [{ $schema: null }, "$schema"],
+  // With what else is broken if the file is the last one, and if it is the first one
+  // after the base. The order matters only if the null removes something of the base.
+  for (const [later, path, last = [], first = []] of [
+    [{ $schema: null }, "$schema", [ORDER]],
     [{ other: null }, "other"],
-    [{ bundle: { resources: null } }, "bundle.resources"],
-    [{ bundle: { windows: { nsis: null } } }, "bundle.windows.nsis"],
-    [{ bundle: { targets: ["deb", null] } }, "bundle.targets[1]"],
-    [{ bundle: { targets: [["deb"], [{ a: null }]] } }, "bundle.targets[1][0].a"],
+    [{ bundle: { resources: null } }, "bundle.resources", [RESOURCES]],
+    [{ bundle: { windows: { nsis: null } } }, "bundle.windows.nsis", [ORDER, MORE], [ORDER, MORE]],
+    [{ bundle: { targets: ["deb", null] } }, "bundle.targets[1]", [MORE], [MORE]],
+    [{ bundle: { targets: [["deb"], [{ a: null }]] } }, "bundle.targets[1][0].a", [MORE], [MORE]],
   ]) {
-    assert.deepEqual(checkConfigs([...GOOD, later]), [isNull(path)]);
-    assert.deepEqual(checkConfigs([BASE, later, GOOD[1]]), [isNull(path)]);
+    assert.deepEqual(checkConfigs([...GOOD, later]), [isNull(path), ...last]);
+    assert.deepEqual(checkConfigs([BASE, later, PACKAGE, RELEASE_WITH_KEY]), [
+      isNull(path),
+      ...first,
+    ]);
   }
 
   // Each of them is named, beside what else it breaks.
@@ -186,25 +254,32 @@ test("null_in_a_later_file_is_refused", () => {
   assert.deepEqual(checkConfigs([...GOOD, later]), [
     isNull("identifier"),
     isNull("plugins.updater.requireSignedVersion"),
+    ORDER,
     'plugins.updater has no "requireSignedVersion"',
     '"identifier" is not what tauri.conf.json says',
   ]);
 
   // The base is read as it is.
   const base = { ...BASE, bundle: { ...BASE.bundle, copyright: null } };
-  assert.deepEqual(checkConfigs([base, GOOD[1]]), []);
+  assert.deepEqual(checkConfigs([base, PACKAGE, RELEASE_WITH_KEY]), []);
 });
 
 test("config_that_is_not_an_object_is_refused", () => {
   const rule = "not every configuration is an object";
-  for (const configs of [[], [null], [BASE, null], [BASE, []], ["x", GOOD[1]], [BASE, undefined]]) {
+  for (const configs of [
+    [],
+    [null],
+    [BASE, null],
+    [BASE, []],
+    ["x", PACKAGE, RELEASE_WITH_KEY],
+    [BASE, "x", RELEASE_WITH_KEY],
+    [BASE, PACKAGE, null],
+    [BASE, undefined],
+  ]) {
     assert.deepEqual(checkConfigs(configs), [rule]);
   }
   // Nothing is in there, and it isn't a crash.
-  assert.deepEqual(checkConfigs([{}]), [
-    'plugins has no "updater"',
-    "bundle.windows.signCommand is not the call of release/sign-windows.ps1",
-  ]);
+  assert.deepEqual(checkConfigs([{}]), ['plugins has no "updater"', SIGN_COMMAND, RESOURCES]);
 });
 
 test("merge_is_that_of_rfc_7396", () => {
@@ -286,17 +361,19 @@ test("command_sets_the_exit_code", (t) => {
   };
 
   write("tauri.conf.json", JSON.stringify(BASE));
-  write("tauri.release.conf.json", JSON.stringify(GOOD[1]));
+  write("tauri.release.conf.json", JSON.stringify(RELEASE_WITH_KEY));
   assertBroken("tauri.package.conf.json: ENOENT");
-
   write("tauri.package.conf.json", "{}");
+  assertBroken(RESOURCES);
+
+  write("tauri.package.conf.json", JSON.stringify(PACKAGE));
   const good = run();
   assert.equal(good.stderr, "");
   assert.equal(good.stdout, "release configuration ok\n");
   assert.equal(good.status, 0);
 
   // Each of the three files is read.
-  write("tauri.package.conf.json", '{ "version": "0.1.0" }');
+  write("tauri.package.conf.json", JSON.stringify({ ...PACKAGE, version: "0.1.0" }));
   write("tauri.release.conf.json", JSON.stringify(releaseWithKey("")));
   write("tauri.linux.conf.json", "{}");
   assertBroken("tauri.linux.conf.json must not be there", EMPTY_KEY, "there is a version");

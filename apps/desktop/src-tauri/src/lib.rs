@@ -43,6 +43,7 @@ pub fn configure<R: Runtime>(
             commands::get_settings,
             commands::get_update_state,
             commands::install_update,
+            commands::licences,
             commands::open_download_page,
             commands::page_error,
             commands::page_ready,

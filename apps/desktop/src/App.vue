@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { appInfo, getSettings, logError, setAutoCheck, type AppInfo } from "./api";
+import Licences from "./Licences.vue";
 import { strings } from "./strings";
 import UpdateNotice from "./UpdateNotice.vue";
 
@@ -61,6 +62,7 @@ async function saveAutoCheck() {
         {{ strings.autoCheck }}
       </label>
     </p>
+    <Licences />
     <!-- Always there, because a screen reader only announces a change in it. -->
     <p role="alert">{{ error }}</p>
   </main>

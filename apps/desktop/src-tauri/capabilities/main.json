@@ -10,6 +10,7 @@
     "allow-get-settings",
     "allow-get-update-state",
     "allow-install-update",
+    "allow-licences",
     "allow-open-download-page",
     "allow-page-error",
     "allow-page-ready",

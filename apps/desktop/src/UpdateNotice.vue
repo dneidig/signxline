@@ -48,6 +48,10 @@ const busy = computed(
 
 const message = computed(() => {
   if (props.updates === "off") return strings.updates.off;
+  // The state can still be the one before the check. If the check then fails in
+  // the same way again, the text wouldn't change, and a screen reader would say
+  // nothing.
+  if (checking.value) return strings.updates.checking;
   const now = state.value;
   switch (now.state) {
     case "idle":
@@ -61,6 +65,13 @@ const message = computed(() => {
     default:
       return strings.updates[now.state];
   }
+});
+
+// It was about the button below an earlier message. Each kind of state, each
+// error and each version has its own text, and a poll that brings the same state
+// doesn't change it.
+watch(message, () => {
+  openPageFailed.value = false;
 });
 
 const notes = computed(() => {
@@ -234,6 +245,10 @@ function focusPressed(event: MouseEvent) {
       <div class="notes" role="region" aria-labelledby="notes-heading" tabindex="0">{{ notes }}</div>
     </template>
     <div v-if="active" class="buttons">
+      <!-- First, so that "Install" never appears under a pointer that was about
+           to press "Check". Not `disabled`, so that it keeps the focus during a
+           check. -->
+      <button type="button" :aria-disabled="busy" @click="check">{{ checkLabel }}</button>
       <button
         v-if="offersInstall"
         type="button"
@@ -246,8 +261,6 @@ function focusPressed(event: MouseEvent) {
       <button v-if="offersPage" type="button" @click="openPage">
         {{ strings.updates.openPage }}
       </button>
-      <!-- Not `disabled`, so that it keeps the focus during a check. -->
-      <button type="button" :aria-disabled="busy" @click="check">{{ checkLabel }}</button>
     </div>
   </section>
 </template>

@@ -118,7 +118,7 @@ describe("each state", () => {
     mode.value = "inPlace";
     await settle();
     expect(status.textContent).toBe(texts.available("1.3.0"));
-    expect(labels()).toEqual([texts.install, texts.check]);
+    expect(labels()).toEqual([texts.check, texts.install]);
   });
 
   test("idle", async () => {
@@ -139,7 +139,7 @@ describe("each state", () => {
     const answer = later<null>();
     answers.check_for_update = () => answer.promise;
     await press(texts.check);
-    expect(status.textContent).toBe("");
+    expect(status.textContent).toBe(texts.checking);
     answer.resolve(null);
     await settle();
     expect(status.textContent).toBe(texts.newest);
@@ -167,7 +167,7 @@ describe("each state", () => {
     const { root, status, labels, press } = await mount("inPlace");
     expect(status.textContent).toBe(texts.available("1.3.0"));
     expect(root.querySelector(".notes")?.textContent).toBe("What changed");
-    expect(labels()).toEqual([texts.install, texts.check]);
+    expect(labels()).toEqual([texts.check, texts.install]);
     expect(count("install_update")).toBe(0);
     await press(texts.install);
     expect(count("install_update")).toBe(1);
@@ -177,7 +177,7 @@ describe("each state", () => {
     app = available;
     const { status, labels, press } = await mount("notice");
     expect(status.textContent).toBe(texts.available("1.3.0"));
-    expect(labels()).toEqual([texts.openPage, texts.check]);
+    expect(labels()).toEqual([texts.check, texts.openPage]);
     await press(texts.openPage);
     expect(count("open_download_page")).toBe(1);
     expect(count("install_update")).toBe(0);
@@ -225,7 +225,7 @@ describe("each state", () => {
     const { status, labels, press } = await mount("inPlace");
     expect(text).not.toBe("");
     expect(status.textContent).toBe(text);
-    expect(labels()).toEqual(page ? [texts.openPage, texts.checkAgain] : [texts.checkAgain]);
+    expect(labels()).toEqual(page ? [texts.checkAgain, texts.openPage] : [texts.checkAgain]);
     await press(texts.checkAgain);
     expect(count("check_for_update")).toBe(1);
   });
@@ -242,7 +242,7 @@ describe("each state", () => {
     app = { state: "unfinished" };
     const { status, labels, press } = await mount("inPlace");
     expect(status.textContent).toBe(texts.unfinished);
-    expect(labels()).toEqual([texts.openPage, texts.checkAgain]);
+    expect(labels()).toEqual([texts.checkAgain, texts.openPage]);
     await press(texts.openPage);
     expect(count("open_download_page")).toBe(1);
   });
@@ -394,6 +394,47 @@ describe("errors of the commands", () => {
     answers.open_download_page = () => null;
     await press(texts.openPage);
     expect(status.textContent).toBe(texts.available("1.3.0"));
+  });
+
+  test("a download page that didn't open is shown until the state is another", async () => {
+    app = available;
+    const { status, press, show } = await mount("notice");
+    answers.open_download_page = () => {
+      throw "refused";
+    };
+    await press(texts.openPage);
+    expect(status.textContent).toContain(texts.openPageFailed);
+    // A new object each time, as from the app.
+    await show({ ...available });
+    expect(status.textContent).toContain(texts.openPageFailed);
+
+    // Each of these offers the page too, so the text isn't only hidden.
+    const others: [UpdateState, string][] = [
+      [newer, texts.available("1.4.0")],
+      [{ state: "failed", error: { kind: "other" } }, strings.updateErrors.other],
+      [{ state: "failed", error: { kind: "tooLarge" } }, strings.updateErrors.tooLarge],
+      [{ state: "unfinished" }, texts.unfinished],
+    ];
+    for (const [state, text] of others) {
+      await show(state);
+      expect(status.textContent).toBe(text);
+      await press(texts.openPage);
+      expect(status.textContent).toContain(texts.openPageFailed);
+    }
+  });
+
+  test("the same failure again is announced again", async () => {
+    app = { state: "failed", error: { kind: "offline" } };
+    const { status, press } = await mount("inPlace");
+    expect(status.textContent).toBe(strings.updateErrors.offline);
+    const answer = later<null>();
+    answers.check_for_update = () => answer.promise;
+    await press(texts.checkAgain);
+    // A change of the text, also if the page never sees another state.
+    expect(status.textContent).toBe(texts.checking);
+    answer.reject({ kind: "offline" });
+    await settle();
+    expect(status.textContent).toBe(strings.updateErrors.offline);
   });
 });
 
@@ -623,7 +664,7 @@ describe("strings_are_in_one_file", () => {
 
   test("finds the files", () => {
     expect(Object.keys(files)).toEqual(
-      expect.arrayContaining(["./App.vue", "./UpdateNotice.vue"]),
+      expect.arrayContaining(["./App.vue", "./Licences.vue", "./UpdateNotice.vue"]),
     );
   });
 

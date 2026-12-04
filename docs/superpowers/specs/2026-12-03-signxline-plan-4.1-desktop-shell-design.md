@@ -213,6 +213,11 @@ signing app shouldn't train people to type their password into such a window,
 and the plugin has no switch for that step. An AppImage can update itself
 without it, but contains copies of WebKitGTK and GTK (§9, question 1).
 
+**No library in the `.deb`.** Tauri's bundler downloads a library that lets
+GStreamer play audio and video from the app, and puts it into each `.deb`. There
+is no setting for it. The app has neither, and the library would come without a
+licence text, so a script of ours takes it out (`release/clean-deb.mjs`).
+
 **macOS can ask for an administrator's password** when the app is in a folder
 that the user can't change. That is the system's own dialog, and the app
 doesn't see the password.
@@ -283,8 +288,13 @@ or agent ever sees it.
   Vue itself.
 - **Notices:** MIT and BSD ask for their texts to go with the binary. The
   release build collects them with `cargo-about` (Apache-2.0 OR MIT, a tool)
-  for Rust and a script for the npm packages that are in the page. The app
-  ships the result, and a missing text fails the build.
+  for Rust and a script for the npm packages that are in the page. The script
+  adds the notices in subfolders and in comments with a copyright line. Some
+  packages leave their text out, so it is in `release/licence-texts`. Rust's
+  standard library is in the app too, and its notices come from the toolchain,
+  as a file of their own. The app ships the result. A package without a text
+  for its licence fails the build. A notice without a copyright line can still
+  be overlooked.
 
 ## 7. Packaging and release
 
@@ -445,8 +455,10 @@ answered before this can merge.
    LGPL-2.1 or later. `CLEAN_ROOM.md` says that copyleft code is never linked
    into signxline binaries, and the app would link to them dynamically, as
    every Tauri app on Linux does. *Assumed: yes, as system libraries that we
-   don't ship, like the C library.* This is why there is a `.deb`, which
-   depends on the system's copies, and no AppImage, which would contain them.
+   don't ship, like the C library.* The same goes for libdbus (AFL-2.1 or
+   GPL-2.0 or later), which the app links to as well. This is why there is a
+   `.deb`, which depends on the system's copies, and no AppImage, which would
+   contain them.
    If no: no Linux app with Tauri. The choices are to leave Linux out or to
    look at Electron, which has LGPL parts of its own (FFmpeg).
 2. **May `target-lexicon` be used?** Apache-2.0 WITH LLVM-exception isn't in
@@ -467,6 +479,13 @@ answered before this can merge.
    off.*
 7. **May `apps/desktop` be a workspace of its own** (§3), although the brief
    and the roadmap expect one workspace? *Assumed: yes.*
+8. **Does the `CLEAN_ROOM.md` list count for a package as a whole?** Two
+   packages under listed licences contain a piece of somebody else's code with a
+   text that isn't in the list: `@tauri-apps/api` has a copy of `tslib` (0BSD,
+   no conditions), and `tao` has names of keys from a W3C specification (W3C
+   Software License). *Assumed: yes, the package's own licence counts. Both
+   texts are in the notices.* If no: the page can do without the first. Without
+   the second there is no Tauri.
 
 ## 10. Sources
 
