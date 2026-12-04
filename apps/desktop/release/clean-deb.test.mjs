@@ -42,7 +42,7 @@ const CONTENT = {
   [`${ICONS}/32x32/apps/signxline-desktop.png`]: "3",
 };
 
-const DEPENDS = "Depends: libwebkit2gtk-4.1-0, libgtk-3-0";
+const DEPENDS = "Depends: libdbus-1-3, libwebkit2gtk-4.1-0, libgtk-3-0";
 const FIELDS = [
   "Package",
   "Version",
@@ -169,7 +169,7 @@ test("library_is_removed", onLinux, (t) => {
   assert.equal(check.status, 0, check.stderr);
   assert.equal(check.stdout.trimEnd().split("\n").length, Object.keys(expected).length);
   assert.equal(dpkgDeb("--field", file, "Installed-Size"), "800\n");
-  assert.equal(dpkgDeb("--field", file, "Depends"), "libwebkit2gtk-4.1-0, libgtk-3-0\n");
+  assert.equal(dpkgDeb("--field", file, "Depends"), "libdbus-1-3, libwebkit2gtk-4.1-0, libgtk-3-0\n");
   assert.equal(readFileSync(join(dir, "DEBIAN/control"), "utf8"), controlText(800));
   assert.deepEqual(readdirSync(join(dir, "DEBIAN")).sort(), ["control", "md5sums"]);
 });

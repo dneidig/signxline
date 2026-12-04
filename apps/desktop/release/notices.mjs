@@ -12,6 +12,7 @@
 // it.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   mkdirSync,
   mkdtempSync,
@@ -43,6 +44,7 @@ const ABOUT_VERSION = "0.9.3";
 const INSTALL = `cargo install --locked cargo-about --version ${ABOUT_VERSION} --features cli`;
 
 const OWN_CRATE = "signxline-desktop";
+const CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index";
 
 // The texts in `licence-texts`, for crates that come without one. `source` is where
 // the text was copied from. The page of objc2 only names the licence, and the file
@@ -75,9 +77,10 @@ export const COPIED_TEXTS = [
   },
   {
     // Microsoft's `WebView2LoaderStatic.lib`, which is linked into the app on Windows.
+    // The version is that of `CORE_WEBVIEW_TARGET_PRODUCT_VERSION` in the crate.
     crates: ["webview2-com-sys"],
     file: "webview2-loader.txt",
-    source: "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3650.58/License",
+    source: "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License",
     isAddition: true,
   },
 ];
@@ -85,14 +88,31 @@ export const COPIED_TEXTS = [
 // Folders of crates that aren't built for the app. libdbus-sys has a copy of D-Bus for
 // its feature `vendored`. The app doesn't use that, and a test looks at the lock file.
 export const NOT_BUILT = new Map([["libdbus-sys", ["vendor"]]]);
+// Texts about code of others that isn't in the app. Each was read, and the hash of its
+// text makes sure that a changed one is read again.
+export const LEFT_OUT = [
+  {
+    // By its README, for a file in `examples` and some in `tests`.
+    crate: "crossbeam-channel",
+    file: "LICENSE-THIRD-PARTY",
+    sha256: "d10fa7c720bcb4daad01d60873373dc82a099cb71dde5d143e8d7f6b99325e2e",
+  },
+  {
+    // For comments that were adapted from Apple's documentation.
+    crate: "security-framework",
+    file: "THIRD_PARTY",
+    sha256: "3eadd590fd36d95b96525afc34b2622d5a64fd519106db7e541744c608527260",
+  },
+];
+
 // These are never in a library.
 const NEVER_BUILT = ["benches", "examples", "tests"];
 
 // Not `.spdx`, which names a licence without its text. Not source code, like the
-// `copying.rs` of objc2-foundation.
-const LICENCE_FILE = /^(licen[cs]e|copying)(?!.*\.(spdx|rs)$)/i;
-const NOTICE_FILE = /^(notice|copyright)(?!.*\.(spdx|rs)$)/i;
-const SOURCE_FILE = /\.(asm|c|cc|cpp|h|hpp|inc|js|m|mm|rs|s|swift|ts)$/i;
+// `copying.rs` of objc2-foundation. The texts for code of others aren't the crate's own.
+const LICENCE_FILE = /^(licen[cs]e|copying)(?!.*(third[-_ ]?party|\.(spdx|rs)$))/i;
+const NOTICE_FILE = /^(notice|copyright)(?!.*\.(spdx|rs)$)|third[-_ ]?party(?!.*\.rs$)/i;
+const SOURCE_FILE = /\.(asm|c|cc|cpp|h|hpp|inc|inl|js|m|mm|rs|s|swift|ts)$/i;
 
 // A sentence of each licence whose standard text is a template. Others have it too, but
 // a text without it isn't this licence.
@@ -152,13 +172,27 @@ function listFiles(folder, isLeftOut, prefix = "") {
   });
 }
 
+// Neighbouring lines are one comment, also with empty ones or a line of slashes between
+// them. Lines of documentation are one of their own, or all of it would come with the
+// notice above it.
+const COMMENT =
+  /\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/(?:(?![/!])|\/+[ \t]*$).*\n?(?:[ \t]*\n)*)+|(?:^[ \t]*\/\/[/!].*\n?)+/gm;
+// Not each "(c)", which can be the third item of a list: with a year, or with a name at
+// the start of a line.
+const COPYRIGHT = /\bcopyright\b|(\(c\)|©) ?\d{4}|@license/i;
+const COPYRIGHT_NAME = /^[ \t/*!]*(\([cC]\)|©) \p{Lu}\p{Ll}/mu;
+
 // Comments with a copyright line. Packages contain code of others, whose notice is
 // often only there.
 function noticesInCode(code) {
-  const comments = cleanText(code).match(/\/\*[\s\S]*?\*\/|(?:^[ \t]*\/\/.*(?:\n|$))+/gm) ?? [];
+  const comments = cleanText(code).match(COMMENT) ?? [];
   return comments
-    .filter((comment) => /\bcopyright\b|(\(c\)|©) ?\d{4}|@license/i.test(comment))
+    .filter((comment) => COPYRIGHT.test(comment) || COPYRIGHT_NAME.test(comment))
     .map((comment) => cleanText(comment.replace(/^[ \t]+/gm, (space) => space.slice(0, 1))));
+}
+
+function sha256(text) {
+  return createHash("sha256").update(text).digest("hex");
 }
 
 // What a crate has beside the licence files in its folder itself: those in subfolders,
@@ -202,6 +236,10 @@ function readCrates(problems, about) {
   const crates = new Map();
   for (const { package: crate, license: licence } of about.crates) {
     if (crate.name !== OWN_CRATE) {
+      // The notices say that the source is there.
+      if (crate.source !== CRATES_IO) {
+        problems.push(`${nameOf(crate)}: it isn't from crates.io`);
+      }
       const folder = dirname(crate.manifest_path);
       const { name, version } = crate;
       crates.set(nameOf(crate), {
@@ -244,8 +282,9 @@ function hasLicence(texts, id, expression) {
 }
 
 // Takes the JSON of cargo-about, a table like `COPIED_TEXTS` and the folder with its
-// files. Returns the crates with their texts, without our own one.
-export function rustPackages(problems, about, { table, folder }) {
+// files, and a list like `LEFT_OUT`. Returns the crates with their texts, without our own
+// one.
+export function rustPackages(problems, about, { table, folder, leftOut = [] }) {
   if (!isObject(about) || !Array.isArray(about.crates) || !Array.isArray(about.licenses)) {
     problems.push("cargo about: its output is not a list of crates and licences");
     return [];
@@ -283,7 +322,14 @@ export function rustPackages(problems, about, { table, folder }) {
       }
       const added = copiedTexts(crate.name, true);
       const { files, comments } = readInnerTexts(crate);
-      const whole = [...crate.texts, ...found, ...added, ...files];
+      const isLeftOut = (text) => {
+        const rows = leftOut.filter((row) => row.crate === crate.name);
+        const row = rows.find((row) => row.sha256 === sha256(text));
+        used.add(row);
+        return row !== undefined;
+      };
+      const inner = files.filter((text) => !isLeftOut(text));
+      const whole = [...crate.texts, ...found, ...added, ...inner];
       for (const text of whole) {
         checkText(text);
       }
@@ -297,6 +343,9 @@ export function rustPackages(problems, about, { table, folder }) {
     for (const name of names.filter((name) => !used.has(`${file} ${name}`))) {
       problems.push(`licence-texts/${file}: the table names it for ${name}, which doesn't need it`);
     }
+  }
+  for (const row of leftOut.filter((row) => !used.has(row))) {
+    problems.push(`${row.crate}: ${row.file} isn't the text that was left out; read it again`);
   }
   const files = table.map(({ file }) => file);
   for (const name of readdirSync(folder).sort()) {
@@ -513,7 +562,7 @@ function runCargoAbout() {
 // problem.
 function collect(problems) {
   const rustc = process.env.RUSTC || "rustc";
-  const table = { table: COPIED_TEXTS, folder: COPIED };
+  const table = { table: COPIED_TEXTS, folder: COPIED, leftOut: LEFT_OUT };
   const crates = attempt(problems, "cargo about", () =>
     rustPackages(problems, runCargoAbout(), table),
   );

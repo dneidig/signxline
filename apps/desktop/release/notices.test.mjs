@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   cpSync,
@@ -20,6 +21,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   COPIED_TEXTS,
+  LEFT_OUT,
   makeNotices,
   NOT_BUILT,
   npmPackages,
@@ -51,9 +53,13 @@ function folder(t, files = {}) {
   return dir;
 }
 
+const CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index";
+
 // A crate in the JSON of cargo-about, with the folder that its files are in.
 function crate(dir, name, { version = "1.0.0", license = "MIT" } = {}) {
-  return { license, package: { name, version, license, manifest_path: join(dir, "Cargo.toml") } };
+  const source = name === "signxline-desktop" ? null : CRATES_IO;
+  const manifest = join(dir, "Cargo.toml");
+  return { license, package: { name, version, license, source, manifest_path: manifest } };
 }
 
 // A text in the JSON of cargo-about. Without a source it is a standard text.
@@ -67,9 +73,9 @@ function about(crates, licenses) {
 }
 
 // Without a table, there is an empty folder for it.
-function rust(t, json, { table = [], texts = {} } = {}) {
+function rust(t, json, { table = [], texts = {}, leftOut } = {}) {
   const problems = [];
-  const packages = rustPackages(problems, json, { table, folder: folder(t, texts) });
+  const packages = rustPackages(problems, json, { table, folder: folder(t, texts), leftOut });
   return { packages, problems };
 }
 
@@ -407,12 +413,67 @@ test("real_table_names_the_real_files", () => {
   assert.deepEqual(additions.flatMap((row) => row.crates), ["webview2-com-sys"]);
 });
 
+// The entries of a crate in the real lock file.
+function locked(name) {
+  const lock = readFileSync(join(APP, "src-tauri", "Cargo.lock"), "utf8").replaceAll("\r\n", "\n");
+  return lock.split("\n[[package]]\n").filter((text) => text.startsWith(`name = "${name}"\n`));
+}
+
+test("added_text_is_for_the_version_that_is_used", () => {
+  // Another version can have another WebView2 SDK. Then look at its licence again, and
+  // change the address in the table and this number.
+  const packages = locked("webview2-com-sys");
+  assert.equal(packages.length, 1);
+  assert.match(packages[0], /^version = "0\.39\.1"$/m);
+});
+
+test("texts_for_code_of_others_are_added", (t) => {
+  const names = ["LICENSE-THIRD-PARTY", "THIRD_PARTY", "THIRDPARTYNOTICES", "src/third-party.txt"];
+  for (const name of names) {
+    const a = crate(folder(t, { [name]: "Of others" }), "a");
+    const { packages, problems } = rust(t, about([a], [licence("Text", [a])]));
+    assert.deepEqual(problems, []);
+    assert.deepEqual(packages[0].texts, ["Text", "Of others"], name);
+
+    // It isn't the licence of the crate itself.
+    const alone = crate(folder(t, { [name]: MIT }), "a");
+    const template = licence(TEMPLATE, [alone], { source: null });
+    const missing = ["a 1.0.0: there is no licence text"];
+    assert.deepEqual(rust(t, about([alone], [template])).problems, missing, name);
+  }
+});
+
+test("only_the_text_that_was_read_is_left_out", (t) => {
+  const sha256 = createHash("sha256").update("Of others").digest("hex");
+  const leftOut = [{ crate: "a", file: "THIRD_PARTY", sha256 }];
+  const find = (name, text) => {
+    const user = crate(folder(t, { THIRD_PARTY: text }), name);
+    const found = rust(t, about([user], [licence("Text", [user])]), { leftOut });
+    return [found.packages[0].texts, found.problems];
+  };
+  const again = ["a: THIRD_PARTY isn't the text that was left out; read it again"];
+  assert.deepEqual(find("a", "Of others\r\n"), [["Text"], []]);
+  assert.deepEqual(find("a", "Of somebody else"), [["Text", "Of somebody else"], again]);
+  // Another crate with the same text.
+  assert.deepEqual(find("b", "Of others"), [["Text", "Of others"], again]);
+  for (const row of LEFT_OUT) {
+    assert.equal(locked(row.crate).length, 1);
+    assert.match(row.sha256, /^[0-9a-f]{64}$/);
+  }
+});
+
+test("crate_from_another_place_is_an_error", (t) => {
+  const a = crate(folder(t), "a");
+  for (const source of [null, undefined, "git+https://github.com/a/a#1", `${CRATES_IO}x`]) {
+    a.package.source = source;
+    const { problems } = rust(t, about([a], [licence("Text", [a])]));
+    assert.deepEqual(problems, ["a 1.0.0: it isn't from crates.io"]);
+  }
+});
+
 test("folder_that_is_not_built_is_really_not_built", () => {
   assert.deepEqual([...NOT_BUILT], [["libdbus-sys", ["vendor"]]]);
-  const lock = readFileSync(join(APP, "src-tauri", "Cargo.lock"), "utf8").replaceAll("\r\n", "\n");
-  const packages = lock
-    .split("\n[[package]]\n")
-    .filter((text) => text.startsWith('name = "libdbus-sys"\n'));
+  const packages = locked("libdbus-sys");
   assert.equal(packages.length, 1);
   // The feature `vendored` would build the copy of D-Bus, and needs `cc` for that.
   const dependencies = /^dependencies = \[\n([^\]]*)\]$/m.exec(packages[0])?.[1];
@@ -700,9 +761,13 @@ test("notices_in_the_code_are_found", (t) => {
     ].join("\n"),
     "b.js": "/*! Copyright A */",
     "not-in-the-page.js": "/* Copyright C */",
+    "c.js": "/* (C) Bob\n * more */",
   };
   const root = folder(t, npmFiles("a", { files }));
-  const { packages, problems } = npm(["node_modules/a/a.js", "node_modules/a/b.js"], root);
+  const { packages, problems } = npm(
+    ["node_modules/a/a.js", "node_modules/a/b.js", "node_modules/a/c.js"],
+    root,
+  );
   assert.deepEqual(problems, []);
   assert.deepEqual(packages[0].texts, [
     "Text",
@@ -710,6 +775,7 @@ test("notices_in_the_code_are_found", (t) => {
     "/* (C) 2020 B\n * more */",
     "// Copyright in a line",
     "/** @LICENSE MIT */",
+    "/* (C) Bob\n * more */",
   ]);
 });
 
@@ -721,7 +787,10 @@ const CODE = [
   "//",
   "// Neighbouring lines are one text.",
   "",
-  "// After an empty line there is another comment.",
+  "// Also with an empty line between them.",
+  "//////////",
+  "// And with a line of slashes.",
+  "/// Documentation is another comment.",
   "fn a() {}",
   "    // (c) 2020 B",
   "fn b() {}",
@@ -734,15 +803,22 @@ const CODE = [
   " * (a) it reads, (b) it counts,",
   " * (c) it writes 2020 lines. */",
   "// (c) is the third one.",
+  "fn d() {}",
+  "//! (C) Frank, without a year",
+  "fn e() {}",
+  "// © Frank, without a year",
   'const F: &str = "Copyright 2020 F";',
   "",
 ].join("\n");
 const NOTICES_IN_CODE = [
-  "// Copyright 2020 A\n//\n// Neighbouring lines are one text.",
+  "// Copyright 2020 A\n//\n// Neighbouring lines are one text.\n\n" +
+    "// Also with an empty line between them.\n//////////\n// And with a line of slashes.",
   "// (c) 2020 B",
   "/*\n * © 2020 C\n */",
   "/* ©2020 D */",
   "/* @license E */",
+  "//! (C) Frank, without a year",
+  "// © Frank, without a year",
 ];
 
 test("notices_in_the_code_of_crates_are_found", (t) => {
@@ -753,6 +829,7 @@ test("notices_in_the_code_of_crates_are_found", (t) => {
     "build.rs": "// Copyright 2020 in the folder itself",
     "vendor/a.c": "/* Copyright 2020 in C */",
     "vendor/include/a.H": "/* Copyright 2020 in a header */",
+    "src/part.inl": "/* Copyright 2020 in a part */",
     "src/tests/a.rs": "// Copyright 2020 in a module for tests",
     // It is code, and not a licence file.
     "src/copying.rs": "// Copyright 2020 in copying.rs\nfn copying() {}",
@@ -769,6 +846,7 @@ test("notices_in_the_code_of_crates_are_found", (t) => {
     "// Copyright 2020 in the folder itself",
     "// Copyright 2020 in a module for tests",
     "// Copyright 2020 in copying.rs",
+    "/* Copyright 2020 in a part */",
   ];
   for (const [name, expected] of [
     ["a", [...others, ...inVendor]],
@@ -1000,6 +1078,18 @@ function makeApp(t) {
     cpSync(join(RELEASE, name), join(release, name), { recursive: true });
   }
 
+  // The crates of the list `LEFT_OUT`. The real texts are long, so the copy of the script
+  // gets the hashes of short ones.
+  const script = join(release, "notices.mjs");
+  const leftOut = LEFT_OUT.map(({ crate: name, file, sha256 }) => {
+    const dir = join(root, "crates", name);
+    mkdirSync(dir);
+    writeFileSync(join(dir, file), `Left out of ${name}`);
+    const hash = createHash("sha256").update(`Left out of ${name}`).digest("hex");
+    writeFileSync(script, readFileSync(script, "utf8").replace(sha256, hash));
+    return crate(dir, name);
+  });
+
   // The crates of the real table, because the script compares the two. Their licences
   // are the real ones too, because the texts must fit.
   const bare = TABLE_CRATES.map((name) =>
@@ -1017,8 +1107,9 @@ function makeApp(t) {
   const a = crate(join(root, "crates/a"), "a");
   const own = crate(join(root, "apps/desktop/src-tauri"), "signxline-desktop");
   const json = about(
-    [a, own, ...bare],
+    [a, own, ...bare, ...leftOut],
     [
+      ...leftOut.map((user) => licence(`Text of ${user.package.name}`, [user])),
       licence("Text of a\r\n", [a], { source: join(root, "crates/a/LICENSE") }),
       ...templates,
     ],
@@ -1056,9 +1147,10 @@ test("command_writes_both_files", onWindows, (t) => {
   writeFileSync(app.notices, "old");
   const result = app.run();
   assert.equal(result.stderr, "");
-  // The texts are our own one, two of `a`, one of Vue, and those in `licence-texts`.
-  const crates = 1 + TABLE_CRATES.length;
-  const texts = 4 + COPIED_TEXTS.length;
+  // The texts are our own one, two of `a`, one of Vue, those in `licence-texts`, and one of
+  // each crate that has another one left out.
+  const crates = 1 + TABLE_CRATES.length + LEFT_OUT.length;
+  const texts = 4 + COPIED_TEXTS.length + LEFT_OUT.length;
   assert.equal(
     result.stdout,
     `licence texts written: ${crates} crates, 1 npm packages, ${texts} texts\n`,
@@ -1094,6 +1186,7 @@ test("command_writes_both_files", onWindows, (t) => {
   }
   assert.ok(text.includes("Copyright (c) 2021 Bill Avery"));
   assert.ok(!text.includes("<year>"));
+  assert.ok(!text.includes("Left out of"));
 
   // The same on every computer and every day.
   assert.ok(!text.includes("\r"));

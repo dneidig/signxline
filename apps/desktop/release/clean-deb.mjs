@@ -44,8 +44,8 @@ const FILES = [
   "usr/share/icons/hicolor/32x32/apps/signxline-desktop.png",
 ];
 
-// What a package needs. Tauri writes this line.
-const DEPENDS = "Depends: libwebkit2gtk-4.1-0, libgtk-3-0";
+// What a package needs. The first one is from our configuration, and Tauri adds the rest.
+const DEPENDS = "Depends: libdbus-1-3, libwebkit2gtk-4.1-0, libgtk-3-0";
 // The only other lines of the control file. Not `Pre-Depends`, `Conflicts` and others,
 // which change what happens to the user's system.
 const FIELDS = [

@@ -405,7 +405,7 @@ signature of the comment, and the version in the comment is `--version`.
 - `notices.mjs`: writes `THIRD-PARTY.txt` from the JSON of `cargo about` and
   from the npm packages in the built page, and copies the notices of Rust's
   standard library to `RUST-STANDARD-LIBRARY.html`. Both are in
-  `src-tauri/gen`. It fails if a text is missing.
+  `src-tauri/gen`. It fails if a package has no text for its licence.
 - `clean-deb.mjs <file.deb>`: removes the GStreamer library that Tauri's bundler
   puts into each `.deb`, and fails unless the package then has exactly the files
   it should have
@@ -442,8 +442,8 @@ Details:
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `make desktop-package` on Linux. Expected: one `.deb`.
-  `dpkg-deb -I` shows the dependencies on `libwebkit2gtk-4.1-0` and
-  `libgtk-3-0`. `dpkg-deb -c` shows no shared library. `THIRD-PARTY.txt` and
+  `dpkg-deb -I` shows the dependencies on `libdbus-1-3`, `libwebkit2gtk-4.1-0`
+  and `libgtk-3-0`. `dpkg-deb -c` shows no shared library. `THIRD-PARTY.txt` and
   `RUST-STANDARD-LIBRARY.html` are in it.
 - [ ] **Step 5:** Run `xvfb-run node release/start-test.mjs` on the built
   executable. Expected: PASS. Run it on a build whose page throws before it is
@@ -453,7 +453,9 @@ Details:
 ### Task 8: CI on three platforms
 
 **Files:**
-- Create: `.github/workflows/desktop.yml`
+- Create: `.github/workflows/desktop.yml`,
+  `apps/desktop/release/check-node.mjs` with its test,
+  `src-tauri/tauri.ad-hoc.conf.json`
 
 | Job | Runner | Does |
 |---|---|---|
@@ -466,12 +468,14 @@ Details:
   is uploaded.
 - Actions: `actions/checkout@v4` only. The job fails with a clear message if
   the runner's Node is older than `engines` says.
-- The tests with the mock runtime run on Linux only. On Windows, Tauri's
-  manifest is linked into the app but not into test programs, which may then not
-  start. If the unit tests fail there for this reason, the code they test moves
-  into a module that doesn't link to Tauri's window code. They aren't skipped.
+- `tests/security.rs` runs on Linux only. The unit tests run on all three, also
+  those with the mock runtime. Tauri's manifest isn't linked into test programs,
+  but they start on Windows without it.
+- Every job checks the lock file before anything could change it.
+- The licence texts must be in the installed app. The start test doesn't read
+  them.
 - `cargo-deny` and `cargo-about` are installed with `cargo install --locked`
-  and a fixed version.
+  and a fixed version. `cargo-about` needs `--features cli`.
 - macOS is signed ad hoc (`signingIdentity` `-`), through a configuration file
   that only this workflow uses. Apple Silicon doesn't start unsigned apps.
 - The start test runs on the app from the package: installed on Linux and

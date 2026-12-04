@@ -1,5 +1,5 @@
 .PHONY: dev test test-pg lint deny desktop-lint desktop-test desktop-deny desktop-dev \
-	desktop-package desktop-start-test
+	desktop-page desktop-package desktop-start-test
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -53,6 +53,9 @@ $(DESKTOP_PAGE): $(DESKTOP_NPM) $(DESKTOP_PAGE_SOURCES)
 $(DESKTOP_MODULES): $(DESKTOP_PAGE)
 	test -f $@ || (cd $(DESKTOP) && npm run build)
 	touch $@
+
+# What `cargo test` and `cargo clippy` in src-tauri need.
+desktop-page: $(DESKTOP_MODULES)
 
 desktop-lint: $(DESKTOP_NPM) $(DESKTOP_PAGE)
 	cd $(DESKTOP)/src-tauri && cargo fmt --check
