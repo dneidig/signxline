@@ -131,3 +131,24 @@ jobs:
           test -s "$app/THIRD-PARTY.txt"
           test -s "$app/RUST-STANDARD-LIBRARY.html"
           make desktop-start-test DESKTOP_EXECUTABLE="$app/signxline-desktop.exe"
+
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Install the system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: make desktop-update-test

@@ -1,5 +1,5 @@
 .PHONY: dev test test-pg lint deny desktop-lint desktop-test desktop-deny desktop-dev \
-	desktop-page desktop-package desktop-start-test
+	desktop-page desktop-notices desktop-package desktop-start-test desktop-update-test
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -84,16 +84,19 @@ DESKTOP_PACKAGE_ARGS ?=
 # Emptied before each build, so that there is one package in it and no older one.
 DESKTOP_DEB := $(DESKTOP)/src-tauri/target/release/bundle/deb
 
-# Make the packages of this platform, with the licence texts in them. cargo-about
-# works offline, so all crates must be there before. That includes the crates of the
-# other platforms. The path after --config is relative to the folder of the command.
+# Collect the licence texts that come with each package. cargo-about works offline, so
+# all crates must be there before, also those of the other platforms.
 #
 # The page is always built first. `tauri build` builds it again from the same files, so
-# the licence texts are those of the page in the package.
-desktop-package: $(DESKTOP_NPM)
+# the texts are those of the page in the package.
+desktop-notices: $(DESKTOP_NPM)
 	cd $(DESKTOP) && npm run build
 	cd $(DESKTOP)/src-tauri && cargo fetch --locked
 	cd $(DESKTOP) && node release/notices.mjs
+
+# Make the packages of this platform. The path after --config is relative to the folder
+# of the command.
+desktop-package: desktop-notices
 	rm -rf $(DESKTOP_DEB)
 	cd $(DESKTOP) && npm run tauri -- build --config src-tauri/tauri.package.conf.json $(DESKTOP_PACKAGE_ARGS)
 ifeq ($(shell uname -s),Linux)
@@ -113,3 +116,9 @@ endif
 # Start the built app and check that its page works.
 desktop-start-test:
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/start-test.mjs "$(DESKTOP_EXECUTABLE)"
+
+# Build the app twice, install the first one, and let it update itself. On Linux it only
+# has to find the new version. On Windows this installs signxline for the current user
+# and removes it again, so it refuses to run if there is one.
+desktop-update-test: desktop-notices
+	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/update-test.mjs

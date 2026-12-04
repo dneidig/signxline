@@ -253,6 +253,20 @@ impl TestApp {
                 "requireSignedVersion": true,
             });
             config.plugins.0.insert("updater".to_owned(), updater);
+
+            // With this feature, the app looks for updates at once and not after some
+            // seconds. A test that asks for a check meanwhile would be told that one
+            // is running.
+            if cfg!(feature = "update-test") {
+                let Some(AppDirectoriesOverride::Directories(dirs)) =
+                    &config.app.app_directories_override
+                else {
+                    unreachable!("`start_with` sets it");
+                };
+                let dir = dirs.config.as_ref().unwrap();
+                fs::create_dir_all(dir).unwrap();
+                fs::write(dir.join("settings.json"), r#"{ "auto_check": false }"#).unwrap();
+            }
         })
     }
 

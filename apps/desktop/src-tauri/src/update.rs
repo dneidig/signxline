@@ -41,6 +41,10 @@ const MAX_BYTES: u64 = 300_000_000;
 const MAX_PAGE_LINES: u64 = 20;
 /// The most characters of a version from the server that are logged.
 const MAX_VERSION_CHARS: usize = 64;
+/// Shows in the log and in the executable that this build is only for
+/// `release/update-test.mjs`. A release must not have it.
+#[cfg(feature = "update-test")]
+const MARKER: &str = "signxline-update-test-mode";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,8 +167,8 @@ impl Failure {
 }
 
 /// Every error of the plugin goes through here. So this is the one place where
-/// the `update-test` feature can add its debug form, which must never be in the
-/// log of a normal build: it can have addresses and paths in it.
+/// the `update-test` feature adds its debug form, which must never be in the log
+/// of a normal build: it can have addresses and paths in it.
 impl From<PluginError> for Failure {
     fn from(error: PluginError) -> Self {
         let kind = match &error {
@@ -180,7 +184,11 @@ impl From<PluginError> for Failure {
             PluginError::PreviousAppNotRestored(path) => UpdateError::AppMoved(path.clone()),
             _ => UpdateError::Other,
         };
-        Self::new(kind, cause(&error))
+        let cause = cause(&error);
+        // Only this form has the names that the update test looks for.
+        #[cfg(feature = "update-test")]
+        let cause = format!("{cause}; {error:?}");
+        Self::new(kind, cause)
     }
 }
 
@@ -250,7 +258,8 @@ impl<R: Runtime> Options<R> {
     fn new(mode: UpdateMode) -> Self {
         Self {
             mode,
-            https_only: true,
+            // The update test has its server on the same computer, without TLS.
+            https_only: !cfg!(feature = "update-test"),
             check_timeout: CHECK_TIMEOUT,
             download_timeout: DOWNLOAD_TIMEOUT,
             max_bytes: MAX_BYTES,
@@ -561,19 +570,40 @@ pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let state = first_state(&app.state::<SettingsStore>(), &app.package_info().version);
     let updates = Updates::new(app, Options::new(mode), state);
     app.manage(updates.clone());
+    #[cfg(feature = "update-test")]
+    tracing::info!("{MARKER} {}", app.package_info().version);
     if mode != UpdateMode::Off {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let settings = app.state::<SettingsStore>();
             let check = || async {
                 // The log and the state have the result.
+                #[cfg(not(feature = "update-test"))]
                 let _ = updates.check(false).await;
+                #[cfg(feature = "update-test")]
+                check_and_install(&updates).await;
             };
             let clock = OffsetDateTime::now_utc;
-            auto_check_loop(clock, FIRST_LOOK, LOOK_EVERY, &settings, check).await;
+            let first = if cfg!(feature = "update-test") {
+                Duration::ZERO
+            } else {
+                FIRST_LOOK
+            };
+            auto_check_loop(clock, first, LOOK_EVERY, &settings, check).await;
         });
     }
     Ok(())
+}
+
+/// The automatic check, and then what the button does. Nobody is there to press
+/// it in the update test.
+#[cfg(feature = "update-test")]
+async fn check_and_install<R: Runtime>(updates: &Updates<R>) {
+    let found = updates.check(false).await;
+    if matches!(found, Ok(Some(_))) && updates.mode() == UpdateMode::InPlace {
+        // The log has the result.
+        let _ = updates.install().await;
+    }
 }
 
 /// How this build updates itself. Only the release configuration has a key, so
@@ -911,6 +941,22 @@ mod tests {
 
     // The app
 
+    /// The app's real configuration, which has no updater.
+    fn mock_context() -> Context<MockRuntime> {
+        let mut context: Context<MockRuntime> = tauri::generate_context!(test = true);
+        context.package_info_mut().version = version(RUNNING);
+        context
+    }
+
+    /// Whether the log ends with this line, which gives a reason in parentheses.
+    /// With the `update-test` feature, the plugin's own error can follow the reason.
+    fn ends_with_reason(text: &str, end: &str) -> bool {
+        let start = end.strip_suffix(")\n").unwrap();
+        let last = text.lines().next_back().unwrap_or_default();
+        text.ends_with(end)
+            || (cfg!(feature = "update-test") && last.contains(&format!("{start}; ")))
+    }
+
     #[derive(Debug, PartialEq)]
     struct Installed {
         bytes: Vec<u8>,
@@ -935,8 +981,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let config_dir = dir.path().join("config");
 
-            let mut context: Context<MockRuntime> = tauri::generate_context!(test = true);
-            context.package_info_mut().version = version(RUNNING);
+            let mut context = mock_context();
             let updater = json!({
                 "pubkey": SIGNED.public_key,
                 "endpoints": [format!("{address}/latest.json")],
@@ -1008,7 +1053,7 @@ mod tests {
             assert_eq!(self.install(), Err(error.clone()));
             let text = log::testing::take();
             let end = format!("the update failed: {error} ({cause})\n");
-            assert!(text.ends_with(&end), "{text}");
+            assert!(ends_with_reason(&text, &end), "{text}");
             assert_eq!(self.updates.state(), failed_installation(error));
             self.assert_not_installed();
         }
@@ -1303,7 +1348,8 @@ mod tests {
     #[test]
     fn app_uses_the_strict_options() {
         let options: Options<MockRuntime> = Options::new(UpdateMode::InPlace);
-        assert!(options.https_only);
+        // Off in the build for the update test, and in no other.
+        assert_eq!(options.https_only, !cfg!(feature = "update-test"));
         assert_eq!(options.check_timeout.as_secs(), 30);
         assert_eq!(options.download_timeout.as_secs(), 1800);
         assert_eq!(options.max_bytes, 300_000_000);
@@ -1428,7 +1474,11 @@ mod tests {
         assert_eq!(test.updates.state(), UpdateState::Idle);
         let text = log::testing::take();
         let end = "the check for updates failed: Offline (Reqwest, not connected)\n";
-        assert!(text.contains(" WARN ") && text.ends_with(end), "{text}");
+        assert!(text.contains(" WARN "), "{text}");
+        assert!(ends_with_reason(&text, end), "{text}");
+        // The plugin's own error has the address in it. So only a build for the
+        // update test may log that one.
+        #[cfg(not(feature = "update-test"))]
         assert!(!text.contains("127.0.0.1"), "{text}");
     }
 
@@ -1571,7 +1621,8 @@ mod tests {
         let test = Test::new(&server.address, |options| options.https_only = true);
         assert_eq!(test.check(), Err(UpdateError::Insecure));
         let text = log::testing::take();
-        assert!(text.ends_with("Insecure (Reqwest, not HTTPS)\n"), "{text}");
+        let end = "Insecure (Reqwest, not HTTPS)\n";
+        assert!(ends_with_reason(&text, end), "{text}");
         assert!(server.requests().is_empty());
 
         // Without the rule, the same server is asked.
@@ -1589,7 +1640,8 @@ mod tests {
             let test = Test::new(&server.address, |_| {});
             assert_eq!(test.check(), Err(UpdateError::Other));
             let text = log::testing::take();
-            assert!(text.ends_with(&format!("Other ({cause})\n")), "{text}");
+            let end = format!("Other ({cause})\n");
+            assert!(ends_with_reason(&text, &end), "{text}");
         }
     }
 
@@ -1601,7 +1653,8 @@ mod tests {
         let test = Test::new(&server.address, |options| options.check_timeout = short);
         assert_eq!(test.check(), Err(UpdateError::Offline));
         let text = log::testing::take();
-        assert!(text.ends_with("Offline (Reqwest, timed out)\n"), "{text}");
+        let end = "Offline (Reqwest, timed out)\n";
+        assert!(ends_with_reason(&text, end), "{text}");
         assert_eq!(server.requests(), ["/latest.json"]);
 
         // The download has its own limit.
@@ -1864,7 +1917,8 @@ mod tests {
             options.install =
                 Box::new(move |_, _| Err(PluginError::PreviousAppNotRestored(path.into())));
         });
-        // This compares the whole line, so the path isn't in the log.
+        // In a normal build, this compares the whole end of the line, so the path
+        // isn't in the log.
         let error = UpdateError::AppMoved("/private/signxline.app".into());
         test.assert_refused(error, "PreviousAppNotRestored");
     }
@@ -1964,5 +2018,94 @@ mod tests {
         let result = block_on(test.updates.check(false));
         assert_eq!(result, Err(UpdateError::Offline));
         assert_eq!(log::testing::take().lines().count(), 1);
+    }
+
+    // The build for the update test
+
+    /// The release workflow searches the app for the marker in the same way.
+    #[test]
+    fn marker_only_with_the_feature() {
+        // Put together while the test runs. Otherwise this would be the place where
+        // the executable has it.
+        let marker = "signxline_update_test_mode".replace('_', "-");
+
+        // Runs the real start, so that its code is in this executable.
+        log::testing::install();
+        let dir = tempfile::tempdir().unwrap();
+        let app = mock_builder().build(mock_context()).unwrap();
+        app.manage(SettingsStore::open(dir.path()));
+        log::testing::take();
+        start(app.handle()).unwrap();
+        let text = log::testing::take();
+
+        let executable = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let in_executable = executable
+            .windows(marker.len())
+            .any(|bytes| bytes == marker.as_bytes());
+        if cfg!(feature = "update-test") {
+            let end = format!(" INFO signxline_desktop_lib::update: {marker} {RUNNING}\n");
+            assert!(text.ends_with(&end), "{text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(in_executable);
+        } else {
+            assert_eq!(text, "");
+            assert!(!in_executable);
+        }
+    }
+
+    #[cfg(feature = "update-test")]
+    #[test]
+    fn found_update_is_installed_without_a_click() {
+        let server = Server::good();
+        let test = Test::new(&server.address, |_| {});
+        block_on(check_and_install(&test.updates));
+        assert_eq!(server.requests(), ["/latest.json", "/file"]);
+        assert_eq!(test.installed.lock().unwrap().len(), 1);
+        assert_eq!(test.restarts.load(Ordering::Relaxed), 1);
+
+        // As on Linux.
+        let server = Server::good();
+        let test = Test::new(&server.address, |options| options.mode = UpdateMode::Notice);
+        block_on(check_and_install(&test.updates));
+        assert_eq!(test.updates.state(), UpdateState::Available(info()));
+        assert_eq!(server.requests(), ["/latest.json"]);
+        test.assert_not_installed();
+    }
+
+    /// `release/update-test.mjs` looks for exactly these lines.
+    #[cfg(feature = "update-test")]
+    #[test]
+    fn refusals_are_logged_with_the_names_of_the_plugin() {
+        let mut changed = FILE.to_vec();
+        changed[0] ^= 1;
+        let versions = format!("{{ signed: {OLD:?}, announced: {NEW:?} }}");
+        let mismatch = format!("SignedVersionMismatch; SignedVersionMismatch {versions}");
+        for (file, signature, reason) in [
+            (
+                changed.as_slice(),
+                &SIGNED.new,
+                "Minisign; Minisign(InvalidSignature)",
+            ),
+            (FILE, &SIGNED.old, mismatch.as_str()),
+            (
+                FILE,
+                &SIGNED.without_version,
+                "MissingSignedVersion; MissingSignedVersion",
+            ),
+            (
+                FILE,
+                &SIGNED.other_key,
+                "Minisign; Minisign(UnexpectedKeyId)",
+            ),
+        ] {
+            let server = Server::offer(NEW, signature, Answer::File(file.to_vec()));
+            let test = Test::new(&server.address, |_| {});
+            block_on(check_and_install(&test.updates));
+            let text = log::testing::take();
+            let start = " WARN signxline_desktop_lib::update: the update failed: ";
+            let end = format!("{start}BadSignature ({reason})\n");
+            assert!(text.ends_with(&end), "{text}");
+            test.assert_not_installed();
+        }
     }
 }
