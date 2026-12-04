@@ -60,19 +60,23 @@ desktop-page: $(DESKTOP_MODULES)
 desktop-lint: $(DESKTOP_NPM) $(DESKTOP_PAGE)
 	cd $(DESKTOP)/src-tauri && cargo fmt --check
 	cd $(DESKTOP)/src-tauri && cargo clippy --all-targets -- -D warnings
+	cd $(DESKTOP)/src-tauri && cargo clippy --all-targets --features update-test -- -D warnings
 	cd $(DESKTOP) && npm run check
 
-# A test of the licence texts reads the list of the modules.
+# A test of the licence texts reads the list of the modules. With the feature, the Rust
+# tests show that the log has what `update-test.mjs` looks for.
 desktop-test: $(DESKTOP_NPM) $(DESKTOP_MODULES)
 	cd $(DESKTOP)/src-tauri && cargo test
+	cd $(DESKTOP)/src-tauri && cargo test --features update-test
 	cd $(DESKTOP) && npm run test
 	cd $(DESKTOP) && node --test release/*.test.mjs
 
-# Both checks always run, so that one failure doesn't hide the other.
+# All checks always run, so that one failure doesn't hide another.
 desktop-deny:
 	@status=0; \
 	(cd $(DESKTOP)/src-tauri && cargo deny check) || status=1; \
 	(cd $(DESKTOP) && node release/npm-licences.mjs package-lock.json) || status=1; \
+	(cd $(DESKTOP) && node release/npm-licences.mjs release/signer/package-lock.json) || status=1; \
 	exit $$status
 
 # Run the desktop app with live reload of the page.

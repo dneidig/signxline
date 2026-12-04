@@ -543,14 +543,17 @@ with the scripts of Task 6; then run each case in a fresh installation of
 - Create: `.github/workflows/desktop-release.yml`,
   `.github/workflows/desktop-publish.yml`,
   `apps/desktop/release/publish.mjs`, `release/sign-windows.ps1`,
-  `release/check-secrets.mjs`, `release/find-marker.mjs`,
-  `release/signer/package.json` and its lock file
-- Test: `release/publish.test.mjs`, `release/workflows.test.mjs`
+  `release/check-secrets.mjs`, `release/check-files.mjs`,
+  `release/find-marker.mjs`, `release/signer/package.json` and its lock file
+- Modify: `release/manifest.mjs` (the kind of each file)
+- Test: `release/workflows.test.mjs`, and one `*.test.mjs` beside each script
 
 **Interfaces:**
 - `publish.mjs <tag>`: everything in spec §7.3. It calls `gh` through one
   function, which the tests replace with a pretend GitHub in memory.
 - `check-secrets.mjs <NAME>...`: fails and names the empty ones, never a value
+- `check-files.mjs <folder> <name> <sha256> [...]`: the folder has exactly these
+  files, with these hashes
 - `sign-windows.ps1 <file>`: fails with "no signing provider is configured"
   (spec §7.1)
 

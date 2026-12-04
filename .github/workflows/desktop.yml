@@ -7,14 +7,16 @@ on:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
-      - .github/workflows/desktop.yml
+      # With the release workflows, because a test reads them.
+      - .github/workflows/desktop*.yml
   push:
     branches: [main]
     paths:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
-      - .github/workflows/desktop.yml
+      # With the release workflows, because a test reads them.
+      - .github/workflows/desktop*.yml
 
 permissions:
   contents: read
@@ -32,6 +34,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version of Node
         run: node apps/desktop/release/check-node.mjs
       - name: Install the system packages
@@ -50,6 +54,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version of Node
         run: node apps/desktop/release/check-node.mjs
       - run: rustup show
@@ -69,6 +75,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version of Node
         run: node apps/desktop/release/check-node.mjs
       - name: Install the system packages
@@ -140,6 +148,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Check the version of Node
         run: node apps/desktop/release/check-node.mjs
       - name: Install the system packages

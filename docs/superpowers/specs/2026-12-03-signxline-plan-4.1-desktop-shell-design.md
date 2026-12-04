@@ -356,12 +356,21 @@ what it needs:
 - The environments need the maintainer's approval for each run and accept
   only `desktop-v*` tags. The check that the commit is on `main` is in the
   tagged commit's own workflow, so it catches mistakes and not attacks.
+- **All three environments must be made, with a reviewer and the tag rule,
+  before the first tag is pushed.** GitHub makes a missing one by itself,
+  without protection. The secrets are in the environments only. GitHub also
+  finds those of the repository and the organisation, and then nobody is asked.
 - Files go from job to job with GitHub's `actions/upload-artifact` and
   `actions/download-artifact`. Through a draft release, every job would need
   write access. The build's files can be downloaded from the run by anyone
   signed in to GitHub, so this workflow too waits for the trademark search.
+- Any job of a run can upload files under any name. So each job gives the
+  SHA-256 of its files as outputs, and the next jobs compare them
+  (`release/check-files.mjs`). This doesn't protect from code that changes the
+  files of its own job.
 - Other than these and `actions/checkout`, only the runners' own tools are
-  used: `rustup`, `node` and `gh`.
+  used: `rustup`, `node` and `gh`. The release workflows name the three actions
+  by their commits.
 
 **`latest.json`** has the version, the notes, the date and four entries. Each
 has the file's permanent address under the tag, and its signature.
@@ -400,6 +409,15 @@ Every step can be repeated, so a run that failed halfway is started again.
 - **Desktop releases and `desktop-stable` are prereleases** in GitHub's sense,
   which can't become the repository's "latest". The workflow refuses a desktop
   release that isn't one.
+- **GitHub's setting "immutable releases" must be off,** or `desktop-stable`
+  could never be changed again. The workflow stops, before it changes anything,
+  unless GitHub says that the new release and `desktop-stable` aren't immutable.
+- **The git tag of `desktop-stable`** shows that it was live, also when the
+  release was deleted or made a draft again. Then a missing file or release
+  stops the run too.
+- **The workflow file itself comes from the release's tag,** and only the
+  scripts come from `main`. So whoever approves a release must look whether the
+  tag's commit is on `main`.
 
 Replacing `latest.json` is the moment when installed apps see the update. To
 withdraw a bad version, publish a newer one. Nothing goes back.

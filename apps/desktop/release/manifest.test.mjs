@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +19,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { makeSigner } from "./lib/test-signer.mjs";
-import { MAX_BYTES, releaseFiles } from "./manifest.mjs";
+import { checkSums, MAX_BYTES, releaseFiles } from "./manifest.mjs";
 
 const SCRIPT = fileURLToPath(new URL("manifest.mjs", import.meta.url));
 const VERSION = "0.1.0";
@@ -43,8 +45,28 @@ const SIGNATURES = (() => {
   }
 })();
 
+// What a disk image has in its last 512 bytes.
+function imageEnd() {
+  const end = Buffer.alloc(512);
+  end.write("koly");
+  return end;
+}
+
+// Made up, except for what shows the kind of the file.
 function contentOf(kind) {
-  return `the content of the ${kind}`;
+  const text = Buffer.from(`the content of the ${kind}`);
+  switch (kind) {
+    case "dmg":
+      return Buffer.concat([text, imageEnd()]);
+    case "app":
+      return Buffer.concat([Buffer.from([0x1f, 0x8b, 0x08, 0x00]), text]);
+    case "exe":
+      return Buffer.concat([Buffer.from("MZ"), text]);
+    case "deb":
+      return Buffer.concat([Buffer.from("!<arch>\ndebian-binary   "), text]);
+    default:
+      throw new Error(`no such kind: ${kind}`);
+  }
 }
 
 // The folder of a whole release, and the file with its notes.
@@ -384,13 +406,89 @@ test("file_that_the_app_would_stop_is_refused", (t) => {
     assert.equal(checked.status, 1);
 
     // The app never downloads the `.dmg`, so that one isn't in the list.
-    truncateSync(join(files.dir, FILES.dmg), MAX_BYTES + 1);
+    const image = join(files.dir, FILES.dmg);
+    truncateSync(image, MAX_BYTES + 1);
+    appendFileSync(image, imageEnd());
     rmSync(files.manifest);
     const made = make(files);
     assert.equal(made.stderr, tooLarge(kind));
     assert.equal(made.status, 1);
     assertNothingWritten(files);
   }
+});
+
+const WRONG_KIND = {
+  dmg: "the content is not that of a disk image",
+  app: "the content is not that of a gzip file",
+  exe: "the content is not that of a program for Windows",
+  deb: "the content is not that of a Debian package",
+};
+
+test("file_of_another_kind_is_refused", (t) => {
+  for (const kind of Object.keys(FILES)) {
+    const others = Object.keys(FILES).filter((other) => other !== kind);
+    const good = contentOf(kind);
+    const broken = Buffer.from(good);
+    broken[kind === "dmg" ? good.length - 512 : 0] ^= 1;
+    const cutOff = kind === "dmg" ? good.subarray(-511) : good.subarray(0, 1);
+    for (const content of [...others.map(contentOf), broken, cutOff]) {
+      const files = release(t);
+      assertWorks(make(files));
+      rmSync(files.sums);
+      writeFileSync(join(files.dir, FILES[kind]), content);
+      const checked = check(files);
+      if (kind === "dmg") {
+        // The app never downloads it.
+        assertWorks(checked);
+      } else {
+        assert.equal(checked.stderr, `${FILES[kind]}: ${WRONG_KIND[kind]}\n`);
+        assert.equal(checked.status, 1);
+      }
+
+      rmSync(files.manifest);
+      const made = make(files);
+      assert.equal(made.stderr, `${FILES[kind]}: ${WRONG_KIND[kind]}\n`);
+      assert.equal(made.status, 1);
+      assertNothingWritten(files);
+    }
+  }
+});
+
+// The signature is good for this file and version, so nothing else could find it.
+test("package_under_the_name_of_the_installer_is_refused", (t) => {
+  const files = release(t);
+  for (const end of ["", ".sig"]) {
+    copyFileSync(join(files.dir, `${FILES.deb}${end}`), join(files.dir, `${FILES.exe}${end}`));
+  }
+  const result = make(files);
+  assert.equal(result.stderr, `${FILES.exe}: ${WRONG_KIND.exe}\n`);
+  assert.equal(result.status, 1);
+  assertNothingWritten(files);
+});
+
+test("sums_are_compared_with_all_files", (t) => {
+  const files = release(t);
+  assertWorks(make(files));
+  const compare = () => checkSums({ version: VERSION, dir: files.dir });
+  assert.deepEqual(compare(), []);
+
+  const good = readFileSync(files.sums, "utf8");
+  for (const [index, name] of Object.values(FILES).entries()) {
+    const path = join(files.dir, name);
+    const content = readFileSync(path);
+    writeFileSync(path, "x");
+    const problems = compare();
+    assert.equal(problems.length, 1);
+    const expected = `SHA256SUMS: line ${index + 1} is ${good.split("\n")[index]}, expected `;
+    assert.ok(problems[0].startsWith(expected), problems[0]);
+    writeFileSync(path, content);
+  }
+  for (const text of ["", good.trimEnd(), `${good}x\n`, good.split("\n").slice(1).join("\n")]) {
+    writeFileSync(files.sums, text);
+    assert.equal(compare().length, 1, text);
+  }
+  rmSync(files.sums);
+  assert.match(compare()[0], /^SHA256SUMS: ENOENT/);
 });
 
 test("wrong_arguments_are_refused", (t) => {

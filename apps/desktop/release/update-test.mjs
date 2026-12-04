@@ -41,6 +41,7 @@ import { basename, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { cleanDeb } from "./clean-deb.mjs";
+import { hasMarker, MARKER } from "./find-marker.mjs";
 import { end, launch, LOG, stopOnSignals, TIME, waitFor, xdgFolders } from "./lib/app.mjs";
 import { attempt, isMain, oneLine, report } from "./lib/cli.mjs";
 import { decodeUtf8 } from "./lib/data.mjs";
@@ -57,6 +58,7 @@ const TARGET = join(SOURCE, "target", "update-test");
 const BUNDLES = join(TARGET, "release", "bundle");
 const PACKAGE_CONFIG = "tauri.package.conf.json";
 
+export { MARKER };
 export const OLD = "0.1.0";
 export const NEW = "0.1.1";
 
@@ -86,7 +88,6 @@ const TIMES = {
 // error and then the plugin's, which only the feature adds. `update.rs` has a test for them.
 const CRATE = "signxline_desktop_lib";
 const UPDATE = `${CRATE}::update:`;
-export const MARKER = "signxline-update-test-mode";
 const STARTED = new RegExp(`^INFO ${CRATE}: signxline (\\S+) started$`);
 const READY = `INFO ${CRATE}::commands: page ready`;
 const AVAILABLE = `INFO ${UPDATE} version ${NEW} is available`;
@@ -613,6 +614,11 @@ function windows({ root, temp }) {
   const executable = join(folder, `${PROGRAM}.exe`);
   // For the installer and the uninstaller too, which leave files there.
   const env = { ...process.env, TEMP: temp, TMP: temp };
+  // Whether what is in the folder comes from this run, whether this run has installed
+  // anything, and whether the registry had the product's key before it.
+  let isOurs = false;
+  let hasInstalled = false;
+  let hadKey = true;
   const platform = {
     kind: "exe",
     bundles: "nsis",
@@ -620,18 +626,21 @@ function windows({ root, temp }) {
     cases: CASES,
     executable,
     env,
-    folders: [folder, root],
+    // Someone can install signxline while the test builds. That one must not be ended.
+    get folders() {
+      return isOurs ? [folder, root] : [root];
+    },
     listProcesses: () =>
       powershell(
         "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } |" +
           " ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ExecutablePath }",
       ),
   };
-  // Whether what is in the folder comes from this run, whether this run has installed
-  // anything, and whether the registry had the product's key before it.
-  let isOurs = false;
-  let hasInstalled = false;
-  let hadKey = true;
+  const readRegistry = () => {
+    const registry = JSON.parse(powershell(READ_REGISTRY));
+    checkRegistry(registry, folder);
+    return registry;
+  };
 
   const uninstall = async () => {
     if (!isOurs) {
@@ -660,9 +669,7 @@ function windows({ root, temp }) {
         throw new Error("LOCALAPPDATA is not set");
       }
       checkNoInstallation(folder);
-      const registry = JSON.parse(powershell(READ_REGISTRY));
-      checkRegistry(registry, folder);
-      hadKey = registry.hasKey;
+      hadKey = readRegistry().hasKey;
     },
     pack(version, dir) {
       const name = releaseFiles(version).exe;
@@ -674,6 +681,7 @@ function windows({ root, temp }) {
       await uninstall();
       // The build takes long enough for someone to install the app meanwhile.
       checkNoInstallation(folder);
+      readRegistry();
       isOurs = true;
       hasInstalled = true;
       await run("the installer", join(root, OLD, releaseFiles(OLD).exe), ["/S"], { env });
@@ -844,6 +852,11 @@ async function runCase({ platform, offers, home, temp, data, server, stop }, exp
     if (before.version !== null && before.version !== OLD) {
       throw new Error(`the fresh installation is version ${before.version}`);
     }
+    // The release workflow looks for it in the same way and must not find it. If the search
+    // didn't work, every build would look like a good release.
+    if (!hasMarker(executable)) {
+      throw new Error("find-marker.mjs doesn't find the marker in this build");
+    }
 
     const early = server.serve(filesOf(offer));
     problems.push(...early.map((request) => `request before the start: ${request}`));
@@ -953,6 +966,8 @@ async function main(args) {
   for (const step of [
     () => platform.finish(),
     () => server?.close(),
+    // They have the names of a release.
+    () => remove(BUNDLES),
     () => (isKept ? console.error(`kept: ${oneLine(root)}`) : remove(root)),
   ]) {
     try {

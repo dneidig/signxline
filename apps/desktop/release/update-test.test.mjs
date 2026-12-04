@@ -153,8 +153,17 @@ test("marker_is_that_of_the_app", () => {
 test("manifest_is_that_of_a_release", (t) => {
   const dir = folder(t);
   const files = releaseFiles(NEW);
-  for (const name of Object.values(files)) {
-    writeFileSync(join(dir, name), DATA[NEW]);
+  // `manifest.mjs` looks at what each kind of file begins or ends with.
+  const imageEnd = Buffer.alloc(512);
+  imageEnd.write("koly");
+  const contents = {
+    dmg: imageEnd,
+    app: Buffer.from([0x1f, 0x8b, 0x08]),
+    exe: "MZ",
+    deb: "!<arch>\ndebian-binary",
+  };
+  for (const [kind, name] of Object.entries(files)) {
+    writeFileSync(join(dir, name), contents[kind]);
     writeFileSync(join(dir, `${name}.sig`), SIGNED.signatures.good);
   }
   const notes = join(dir, "notes.md");
