@@ -67,6 +67,7 @@ apps/desktop/
     Cargo.lock
     deny.toml             the root policy, limited to the shipped platforms
     tauri.conf.json       everything that is the same in every build
+    tauri.package.conf.json  added for every package: the licence texts
     tauri.release.conf.json  for releases only: update address, public key,
                           Windows signing command (§5.4, §7.1)
     capabilities/main.json
@@ -110,7 +111,8 @@ maintainer may replace.
 
 One window with the product name, the version, the sentence that nothing
 leaves this computer except the check for updates, a switch for automatic
-checks, a "Check for updates" button, and the update notice (§5.2).
+checks, a "Check for updates" button, the update notice (§5.2), and a link to
+the licence texts.
 
 All strings are in one message file, English only, as in SP1 design §9.3. The
 page meets WCAG 2.2 AA: it works with the keyboard alone, the notice is a
@@ -131,11 +133,14 @@ live region, and it follows the system's light or dark theme.
 | Command | Result |
 |---|---|
 | `page_ready()` | Logs `page ready`; the start test waits for it |
+| `page_error(text)` | Logs an error of the page or a breach of the content policy, shortened and limited in number; the start test fails on one |
 | `app_info()` | Version, platform, and how updates work in this build |
 | `get_settings()` / `set_auto_check(bool)` | The one setting |
 | `check_for_update()` | None, or the version and notes of an update |
+| `get_update_state()` | What the update notice shows. The page asks once a second, because receiving events would need a plugin permission |
 | `install_update()` | Installs the update that the last check found; takes no argument |
 | `open_download_page()` | Opens the `desktop-stable` release page (§7.3) in the browser; takes no argument |
+| `licences()` | The licence texts that come with the app (§6) |
 
 Release notes are shown as plain text.
 
@@ -254,7 +259,8 @@ or agent ever sees it.
 | `tauri` 2.13, `tauri-build` 2.8 | Apache-2.0 OR MIT | Shell |
 | `tauri-plugin-updater` 2.14 | Apache-2.0 OR MIT | Updates |
 | `tauri-plugin-opener` 2 | Apache-2.0 OR MIT | Opening the download page |
-| `serde`, `serde_json`, `thiserror`, `time`, `tracing`, `tracing-subscriber`, `tempfile` (tests) | as in the root workspace | Settings, errors, log |
+| `serde`, `serde_json`, `thiserror`, `time`, `tokio`, `tracing`, `tracing-subscriber`, `tempfile` (tests) | as in the root workspace | Settings, errors, timers, log |
+| `semver` 1, `url` 2; `minisign-verify` 0.3 (tests) | MIT OR Apache-2.0; MIT | Versions, addresses; comparing our signature check with the plugin's. The updater already needs all three |
 | `vue` 3.5 | MIT | Page |
 | `@tauri-apps/api`, `@tauri-apps/cli` 2.13 | Apache-2.0 OR MIT | Commands; build tool |
 | `vite` 8, `@vitejs/plugin-vue` 6, `vue-tsc` 3, `vitest` 5, `happy-dom` 21 | MIT | Build and tests only |
