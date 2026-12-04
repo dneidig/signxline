@@ -776,10 +776,8 @@ rule("checkout_leaves_no_token_behind", ({ DESKTOP, RELEASE, PUBLISH }) => {
 // The jobs word for word
 //
 // The other rules say what matters, but a script can do harm in more ways than they know. So
-// this is the whole text, without the comments, of
-// - each job that has the update key or may write
-// - the job that decides whether there is a release
-// - the two builds with certificates, from the step that gets them to the end
+// this is the whole text, without the comments, of every job that makes a release or lets the
+// apps find it.
 
 const START = `
   - uses: ${CHECKOUT}
@@ -1018,8 +1016,89 @@ steps:
     run: node apps/desktop/release/publish.mjs "$TAG"
 `;
 
-const MACOS_STEPS = `
-steps:
+const TOOLCHAIN = `
+  - run: rustup show
+  - name: Check the lock file
+    run: cd apps/desktop/src-tauri && cargo fetch --locked`;
+
+const NOTICES = `
+  - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+  - name: Collect the licence texts
+    run: make desktop-notices`;
+
+const LINUX_JOB = `
+needs: check
+runs-on: ubuntu-22.04
+permissions:
+  contents: read
+outputs:
+  deb: \${{ steps.hashes.outputs.deb }}
+env:
+  VERSION: \${{ needs.check.outputs.version }}
+  BUNDLE: apps/desktop/src-tauri/target/release/bundle
+steps:${START}
+  - name: Install the system packages
+    run: |
+      sudo apt-get update
+      sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+${TOOLCHAIN}${NOTICES}
+  - name: Build the app
+    run: cd apps/desktop && npm run tauri -- build --no-bundle $CONFIGS
+  - name: Package the app
+    run: cd apps/desktop && npm run tauri -- bundle $CONFIGS
+  - name: Take out what doesn't belong into the package
+    run: |
+      node apps/desktop/release/clean-deb.mjs "$BUNDLE/deb/signxline_\${VERSION}_amd64.deb"
+  - name: Install the app
+    run: sudo apt-get install -y "./$BUNDLE/deb/signxline_\${VERSION}_amd64.deb"
+  - name: Check that it is not a build for the update test
+    run: |
+      node apps/desktop/release/find-marker.mjs --expect absent /usr/bin/signxline-desktop
+  - name: Start the installed app
+    run: make desktop-start-test DESKTOP_EXECUTABLE=/usr/bin/signxline-desktop
+  - name: Collect the files
+    run: |
+      mkdir "$RUNNER_TEMP/files"
+      mv "$BUNDLE/deb/signxline_\${VERSION}_amd64.deb" "$RUNNER_TEMP/files"
+  - name: Give the hashes to the next jobs
+    id: hashes
+    run: |
+      cd "$RUNNER_TEMP/files"
+      deb=$(sha256sum < "signxline_\${VERSION}_amd64.deb" | cut -d " " -f 1)
+      echo "deb=$deb" >> "$GITHUB_OUTPUT"${uploadOf("files-linux", "files")}
+`;
+
+const MACOS_JOB = `
+needs: check
+runs-on: macos-latest
+environment: desktop-macos
+permissions:
+  contents: read
+outputs:
+  app: \${{ steps.hashes.outputs.app }}
+  dmg: \${{ steps.hashes.outputs.dmg }}
+env:
+  VERSION: \${{ needs.check.outputs.version }}
+  BUNDLE: apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle
+steps:${START}
+  - name: Check that all secrets are there
+    env:
+      APPLE_CERTIFICATE: \${{ secrets.APPLE_CERTIFICATE && 'set' }}
+      APPLE_CERTIFICATE_PASSWORD: \${{ secrets.APPLE_CERTIFICATE_PASSWORD && 'set' }}
+      APPLE_SIGNING_IDENTITY: \${{ secrets.APPLE_SIGNING_IDENTITY && 'set' }}
+      APPLE_API_ISSUER: \${{ secrets.APPLE_API_ISSUER && 'set' }}
+      APPLE_API_KEY: \${{ secrets.APPLE_API_KEY && 'set' }}
+      APPLE_API_KEY_P8: \${{ secrets.APPLE_API_KEY_P8 && 'set' }}
+    run: |
+      node apps/desktop/release/check-secrets.mjs \\
+        APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \\
+        APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8${TOOLCHAIN}
+  - name: Add the other processor of macOS
+    run: rustup target add aarch64-apple-darwin x86_64-apple-darwin${NOTICES}
+  - name: Build the app
+    run: |
+      cd apps/desktop
+      npm run tauri -- build --no-bundle --target universal-apple-darwin $CONFIGS
   - name: Sign and package the app
     env:
       APPLE_CERTIFICATE: \${{ secrets.APPLE_CERTIFICATE }}
@@ -1103,8 +1182,27 @@ steps:
       echo "dmg=$dmg" >> "$GITHUB_OUTPUT"${uploadOf("files-macos", "files")}
 `;
 
-const WINDOWS_STEPS = `
-steps:
+const WINDOWS_JOB = `
+needs: check
+runs-on: windows-latest
+environment: desktop-windows
+permissions:
+  contents: read
+outputs:
+  exe: \${{ steps.hashes.outputs.exe }}
+env:
+  VERSION: \${{ needs.check.outputs.version }}
+  BUNDLE: apps/desktop/src-tauri/target/release/bundle
+steps:${START}
+  - name: Check that all secrets are there
+    env:
+      WINDOWS_SIGNING_CERTIFICATE: \${{ secrets.WINDOWS_SIGNING_CERTIFICATE && 'set' }}
+      WINDOWS_SIGNING_TOKEN: \${{ secrets.WINDOWS_SIGNING_TOKEN && 'set' }}
+    run: |
+      node apps/desktop/release/check-secrets.mjs \\
+        WINDOWS_SIGNING_CERTIFICATE WINDOWS_SIGNING_TOKEN${TOOLCHAIN}${NOTICES}
+  - name: Build the app
+    run: cd apps/desktop && npm run tauri -- build --no-bundle $CONFIGS
   - name: Sign and package the app
     env:
       WINDOWS_SIGNING_CERTIFICATE: \${{ secrets.WINDOWS_SIGNING_CERTIFICATE }}
@@ -1150,23 +1248,18 @@ steps:
 
 for (const [name, job, text] of [
   ["job_check_is_word_for_word", ({ RELEASE }) => RELEASE.jobs.check, CHECK_JOB],
+  ["job_build_linux_is_word_for_word", ({ RELEASE }) => RELEASE.jobs["build-linux"], LINUX_JOB],
+  ["job_build_macos_is_word_for_word", ({ RELEASE }) => RELEASE.jobs["build-macos"], MACOS_JOB],
+  [
+    "job_build_windows_is_word_for_word",
+    ({ RELEASE }) => RELEASE.jobs["build-windows"],
+    WINDOWS_JOB,
+  ],
   ["job_sign_updates_is_word_for_word", ({ RELEASE }) => RELEASE.jobs["sign-updates"], SIGN_JOB],
   ["job_draft_is_word_for_word", ({ RELEASE }) => RELEASE.jobs.draft, DRAFT_JOB],
   ["job_publish_is_word_for_word", ({ PUBLISH }) => PUBLISH.jobs.publish, PUBLISH_JOB],
 ]) {
   rule(name, (workflows) => assert.deepEqual(job(workflows), parseYaml(text)));
-}
-
-for (const [name, jobName, text] of [
-  ["signing_for_macos_is_word_for_word", "build-macos", MACOS_STEPS],
-  ["signing_for_windows_is_word_for_word", "build-windows", WINDOWS_STEPS],
-]) {
-  rule(name, ({ RELEASE }) => {
-    const { steps } = RELEASE.jobs[jobName];
-    const first = steps.findIndex((step) => step.name === "Sign and package the app");
-    assert.notEqual(first, -1);
-    assert.deepEqual({ steps: steps.slice(first) }, parseYaml(text));
-  });
 }
 
 // The order of the steps
@@ -1489,6 +1582,9 @@ const CODESIGN = 'codesign --verify --deep --strict --verbose=2 "$app"\n';
 const SIGN_WORDS = "job_sign_updates_is_word_for_word";
 const CHECK_WORDS = "job_check_is_word_for_word";
 const DRAFT_WORDS = "job_draft_is_word_for_word";
+const LINUX_WORDS = "job_build_linux_is_word_for_word";
+const MACOS_WORDS = "job_build_macos_is_word_for_word";
+const WINDOWS_WORDS = "job_build_windows_is_word_for_word";
 
 // Each with the rule that must notice it. Others may do so too.
 const CHANGES = {
@@ -1530,7 +1626,7 @@ const CHANGES = {
   ],
   "an ignored error in macOS": [
     replace(CODESIGN, CODESIGN.replace("\n", " || true\n")),
-    "signing_for_macos_is_word_for_word",
+    MACOS_WORDS,
   ],
   "an ignored error in Linux": [
     replace(
@@ -1541,7 +1637,34 @@ const CHANGES = {
   ],
   "an ignored timestamp": [
     cut("      - name: Check the signature of the installer\n", "      - name: Install the app\n"),
-    "signing_for_windows_is_word_for_word",
+    WINDOWS_WORDS,
+  ],
+  "a search for the marker in another program": [
+    replace("--expect absent /usr/bin/signxline-desktop\n", "--expect absent /bin/true\n"),
+    LINUX_WORDS,
+  ],
+  "another version of Tauri's command line": [
+    insertBefore(
+      // Only this one has more than one line.
+      "      - name: Build the app\n        run: |\n",
+      "      - run: cd apps/desktop && npm install @tauri-apps/cli@latest\n",
+    ),
+    MACOS_WORDS,
+  ],
+  "a package that is replaced after its test": [
+    insertAfter(
+      "        run: make desktop-start-test DESKTOP_EXECUTABLE=/usr/bin/signxline-desktop\n",
+      '      - run: cp other.deb "$BUNDLE/deb/signxline_${VERSION}_amd64.deb"\n',
+    ),
+    LINUX_WORDS,
+  ],
+  // The shell doesn't end at such a command, whatever its exit code is.
+  "a check that may fail": [
+    replace(
+      "          node apps/desktop/release/clean-deb.mjs ",
+      "          ! node apps/desktop/release/clean-deb.mjs ",
+    ),
+    LINUX_WORDS,
   ],
   "another computer for the update key": [
     replace(`${SIGN_HEAD}    runs-on: ubuntu-22.04\n`, `${SIGN_HEAD}    runs-on: self-hosted\n`),

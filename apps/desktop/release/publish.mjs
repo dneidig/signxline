@@ -136,6 +136,8 @@ function checkRelease({ releases, tag, version, publicKey, gh, dir }) {
   // GitHub makes a release immutable when it is published, if the setting is on then. With
   // it, the first `desktop-stable` could never be changed, and its address is in every app.
   // So the newest release shows whether that would happen. An unknown answer counts as yes.
+  // It only shows how the setting was when that release was published. A later change of the
+  // setting isn't seen here.
   if (found.isImmutable !== false) {
     return [
       'GitHub doesn\'t say that this release can be changed. Switch "immutable releases" off for' +
