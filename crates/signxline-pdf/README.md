@@ -60,8 +60,10 @@ document, so they can be logged.
 
 Run this crate in a separate process with limits on memory and time when the
 files aren't trusted. A panic in a dependency is returned as an error. A
-stack overflow, an endless loop or running out of memory can't be caught, and
-the limits above bound the results, not the work.
+stack overflow, an endless loop or running out of memory can't be caught. The
+limits above bound the results, not the work or the memory: a compressed stream
+is decoded in full before its size is counted, so a small file can need far more
+memory than any limit.
 
 Rust's panic hook runs before a panic is caught, and its message can quote the
 document. A program that keeps its stderr should set a hook that prints no

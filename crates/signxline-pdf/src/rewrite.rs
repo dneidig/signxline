@@ -41,7 +41,8 @@ const TOLERANCE: f64 = 0.5;
 const MAX_ADDED: usize = 1_000_000;
 
 /// How many bytes the decoded content of one page may have. A page can list the
-/// same stream any number of times.
+/// same stream any number of times. This bounds what is searched, not the
+/// memory: each stream is decoded in full before its size is known.
 const MAX_PAGE_CONTENT: usize = 256 * 1024 * 1024;
 /// The same for all pages together, which can all list that stream.
 const MAX_CONTENT: usize = 1024 * 1024 * 1024;

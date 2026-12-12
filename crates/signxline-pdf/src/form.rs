@@ -140,7 +140,9 @@ impl fmt::Debug for ChoiceOption {
     }
 }
 
-/// What may be read from the form of one document.
+/// What may be read from the form of one document. The limits don't bound the
+/// memory: a stream is decoded in full before its text is counted, and a small
+/// one can decode to far more than a limit.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) widgets: usize,
@@ -536,7 +538,8 @@ impl<'a> Reader<'a> {
             Some(Object::String(text)) => self.decode(&text).map(Some),
             Some(Object::Stream(stream)) => {
                 // Also when it can't be decoded, or it could be tried again for
-                // each widget.
+                // each widget. hayro can't stop at a size, so the decoded text
+                // is counted only once all of it is in memory.
                 self.charge(stream.raw_data().len())?;
                 match stream.decoded_data() {
                     Ok(text) => self.decode(&text).map(Some),
