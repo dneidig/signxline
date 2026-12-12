@@ -200,8 +200,11 @@ fn hayro_id((number, generation): ObjectId) -> ObjectIdentifier {
 /// encryption would refuse a file that still has one.
 fn delete_encryption_dicts(file: &mut lopdf::Document) {
     file.objects.retain(|_, object| {
-        let dict = object.as_dict();
-        !dict.is_ok_and(is_encryption_dict)
+        let dict = match object {
+            Object::Stream(stream) => Some(&stream.dict),
+            _ => object.as_dict().ok(),
+        };
+        !dict.is_some_and(is_encryption_dict)
     });
 }
 

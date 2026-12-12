@@ -419,6 +419,21 @@ fn empty_password_file_is_stamped_unencrypted() {
     }
 }
 
+/// With the older dictionary in it, our own file would not open.
+#[test]
+fn older_encryption_dict_of_a_stream_is_deleted() {
+    let mut doc = common::document(&[Page::default()]);
+    common::encrypt(&mut doc, "owner", "");
+    let id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference);
+    let dict = doc.get_dictionary(id.expect("a reference"));
+    let dict = dict.expect("the dictionary").clone();
+    doc.add_object(Stream::new(dict, vec![b'x'; 16]));
+    let doc = Document::open(common::save_classic(doc)).expect("the file must open");
+    let stamped = doc.stamp_all_pages(STAMP).expect("a stamped file");
+    assert!(!contains(&stamped, "/Standard"));
+    assert_eq!(texts(&reopen(stamped)), [format!("Hello{STAMP}")]);
+}
+
 /// lopdf would keep the encrypted data of an object that it can't decrypt.
 #[test]
 fn object_that_cannot_be_decrypted_is_refused() {

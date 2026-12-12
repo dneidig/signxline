@@ -23,6 +23,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .rposition(|window| window == needle)
 }
 
+/// Replaces a name that is in the file once.
+#[track_caller]
+fn replace_name(bytes: &mut Vec<u8>, name: &[u8], new: &[u8]) {
+    let at = find(bytes, name).expect("the name");
+    bytes.splice(at..at + name.len(), new.iter().copied());
+    assert!(find(bytes, name).is_none(), "the name is still there");
+}
+
 #[test]
 fn opens_a_minimal_pdf() {
     let bytes = common::save_classic(common::document(&[Page::default()]));
@@ -108,11 +116,35 @@ fn encrypted_file_without_a_trailer_is_refused() {
     }
 }
 
+/// hayro decodes `#61` to `a`, so this is the same encryption dictionary.
+#[test]
+fn escaped_encryption_dict_without_a_trailer_is_refused() {
+    for user_password in ["x", ""] {
+        let mut doc = common::document(&[Page::default()]);
+        common::encrypt(&mut doc, "owner", user_password);
+        let mut bytes = common::save_classic(doc);
+        bytes.truncate(find(&bytes, b"\nxref\n").expect("table"));
+        assert!(find(&bytes, b"/Encrypt").is_none(), "the trailer is there");
+        replace_name(&mut bytes, b"/Standard", b"/Stand#61rd");
+        assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+    }
+}
+
 #[test]
 fn encrypt_entry_that_leads_nowhere_is_refused() {
     let mut doc = common::document(&[Page::default()]);
     doc.trailer.set("Encrypt", Object::Reference((999, 0)));
     let bytes = common::save_classic(doc);
+    assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+}
+
+/// The trailer is after the table, so the offsets stay right.
+#[test]
+fn escaped_encrypt_entry_that_leads_nowhere_is_refused() {
+    let mut doc = common::document(&[Page::default()]);
+    doc.trailer.set("Encrypt", Object::Reference((999, 0)));
+    let mut bytes = common::save_classic(doc);
+    replace_name(&mut bytes, b"/Encrypt", b"/Encr#79pt");
     assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
 }
 
@@ -165,6 +197,43 @@ fn aes_encryption_opens_only_with_a_known_filter() {
     let dict = doc.get_dictionary_mut(id).expect("the dictionary");
     dict.set("StmF", "Missing");
     let bytes = common::save_classic(doc);
+    assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+}
+
+/// hayro uses the dictionary of a stream as the encryption dictionary.
+#[test]
+fn encryption_dict_of_a_stream_is_checked() {
+    let mut doc = common::document(&[Page::default()]);
+    common::encrypt_aes(&mut doc);
+    let id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference);
+    let id = id.expect("a reference");
+    let mut dict = doc.get_dictionary(id).expect("the dictionary").clone();
+    let mut save = |dict: lopdf::Dictionary| {
+        // `/Length` is the size of the stream and of the key, which has 128 bits.
+        doc.set_object(id, lopdf::Stream::new(dict, vec![b'x'; 128]));
+        common::save_classic(doc.clone())
+    };
+    let known = save(dict.clone());
+    assert_opens(known.clone(), 1);
+
+    let table = find(&known, b"\nxref\n").expect("table");
+    assert_eq!(open_error(&known[..table]), PdfError::UnsupportedEncryption);
+
+    dict.set("StmF", "Missing");
+    assert_eq!(open_error(save(dict)), PdfError::UnsupportedEncryption);
+}
+
+/// The method `Abc` makes the dictionary as much shorter as the escape makes it
+/// longer, and the trailer is after the table, so the offsets stay right.
+#[test]
+fn escaped_names_do_not_hide_an_unknown_filter() {
+    let mut doc = common::document(&[Page::default()]);
+    common::encrypt_aes(&mut doc);
+    let mut bytes = common::save_classic(doc);
+    replace_name(&mut bytes, b"/AESV2", b"/Abc");
+    replace_name(&mut bytes, b"/Standard", b"/Stand#61rd");
+    // Not `/EncryptMetadata`.
+    replace_name(&mut bytes, b"/Encrypt ", b"/Encr#79pt ");
     assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
 }
 

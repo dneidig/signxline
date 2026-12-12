@@ -176,9 +176,12 @@ fn check_encryption(pdf: &Pdf) -> Result<(), PdfError> {
         .objects()
         .into_iter()
         .filter_map(|object| match object {
-            Object::Dict(dict) if is_encryption_dict(&dict) => Some(dict),
+            Object::Dict(dict) => Some(dict),
+            // hayro also uses the dictionary of a stream.
+            Object::Stream(stream) => Some(stream.dict().clone()),
             _ => None,
         })
+        .filter(is_encryption_dict)
         .collect();
     if !has_entry && dicts.is_empty() {
         return Ok(());
@@ -225,14 +228,44 @@ fn is_decrypted(pdf: &Pdf) -> bool {
     Pdf::new_with_password(pdf.data().clone(), WRONG_PASSWORD).is_err()
 }
 
-/// Whether the bytes contain this name, and not only a longer one.
+/// Whether the bytes contain this name. One that goes on with a letter or a digit
+/// is another name. One that goes on with anything else counts, though it can be
+/// another name too. Any character of a name can be written as `#` and two hex
+/// digits. hayro decodes that, so a search for the plain spelling alone would miss
+/// names that hayro reads.
 pub(crate) fn has_name(bytes: &[u8], name: &[u8]) -> bool {
-    bytes.windows(name.len()).enumerate().any(|(at, window)| {
-        window == name
-            && !bytes
-                .get(at + name.len())
-                .is_some_and(|next| next.is_ascii_alphanumeric())
+    let name = name.strip_prefix(b"/").unwrap_or(name);
+    bytes.iter().enumerate().any(|(at, byte)| {
+        *byte == b'/'
+            && skip_name(&bytes[at + 1..], name)
+                .is_some_and(|rest| !rest.first().is_some_and(u8::is_ascii_alphanumeric))
     })
+}
+
+/// What follows the name, if the bytes start with it. Both are without the `/`.
+/// A `#` without two hex digits stands for itself, as in hayro.
+fn skip_name<'a>(mut bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    for expected in name {
+        let escaped = match bytes {
+            [b'#', high, low, rest @ ..] => digit(*high)
+                .zip(digit(*low))
+                .map(|(high, low)| (high * 16 + low, rest)),
+            _ => None,
+        };
+        let (found, rest) = match escaped {
+            Some(escaped) => escaped,
+            None => {
+                let (first, rest) = bytes.split_first()?;
+                (u32::from(*first), rest)
+            }
+        };
+        if found != u32::from(*expected) {
+            return None;
+        }
+        bytes = rest;
+    }
+    Some(bytes)
 }
 
 fn load_error(error: LoadPdfError) -> PdfError {
@@ -272,5 +305,29 @@ mod tests {
             guarded(|| Err::<(), _>(PdfError::NoPages)),
             Err(PdfError::NoPages)
         );
+    }
+
+    #[test]
+    fn names_are_found_with_escapes() {
+        let found = [
+            "/Encrypt 5 0 R",
+            "/Encr#79pt 5 0 R",
+            "/#45#6e#63#72#79#70#74<<",
+            "/#45#6E#63rypt",
+        ];
+        for text in found {
+            assert!(has_name(text.as_bytes(), b"/Encrypt"), "{text}");
+        }
+        let not_found = [
+            "/Encrypted",
+            "/Encr#79pted",
+            "/Encr#7",
+            "/Encr#7apt",
+            "Encrypt",
+            "",
+        ];
+        for text in not_found {
+            assert!(!has_name(text.as_bytes(), b"/Encrypt"), "{text}");
+        }
     }
 }

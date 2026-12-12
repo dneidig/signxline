@@ -204,9 +204,10 @@ worker too.
     it were plain. So a file with an `/Encrypt` entry or an encryption
     dictionary is opened a second time with a made-up password. If that
     works, nothing was decrypted, and the result is `UnsupportedEncryption`.
-    This also refuses the rare plain file that still holds an old encryption
-    dictionary, or the name `/Encrypt` in uncompressed text. Our own rewritten
-    files must not hold such a dictionary (§9).
+    Names that are written with `#` escapes count too. This also refuses the
+    rare plain file that still holds an old encryption dictionary, or the name
+    `/Encrypt` in uncompressed text. Our own rewritten files must not hold such
+    a dictionary (§9).
 - hayro reads data as plain when its crypt filter is missing or of an unknown
   method. So the filters for strings and streams must be `Identity`, or use
   the method `V2`, `AESV2` or `AESV3`. Otherwise the result is
@@ -218,8 +219,10 @@ worker too.
   - a file without its trailer that uses another vendor's security handler
   - an unknown crypt filter in an encryption dictionary that is written inside
     the trailer instead of as an object
-  - a lost trailer or an unknown crypt filter, in a file that spells the
-    names we look for with `#` escapes
+  - a file without its trailer whose encryption dictionary is only inside a
+    compressed object stream
+  - a lost trailer or an unknown crypt filter, when the encryption dictionary
+    is written as a damaged stream
 - Embedded JavaScript is never run. The library has no interpreter for it.
 
 ## 5. Coordinates
