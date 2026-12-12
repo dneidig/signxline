@@ -201,10 +201,10 @@ origin follows from the table in spec §5:
 
 ### Task 4: Font ascent
 
-This task proves the approach of spec §6.2, which so far has only been read
-from hayro's source. **If it can't be made to work, stop after Step 4:** every
-glyph keeps its ink top, the spec and D-0140 are changed to say so, and that
-is the commit.
+When this plan was written, the approach of spec §6.2 had only been read from
+hayro's source. This task proves it. **If it can't be made to work, stop after
+Step 4:** every glyph keeps its ink top, the spec and D-0140 are changed to say
+so, and that is the commit.
 
 **Files:**
 - Create: `src/ascent.rs`; modify `src/text.rs`
@@ -398,7 +398,7 @@ is the commit.
 
 ### Task 8: Stamping and removing fields
 
-**Needs the maintainer's answers** to questions 4 and 5 of spec §15.
+**Needs the maintainer's answers** to questions 5 and 6 of spec §15.
 
 **Files:**
 - Create: `src/rewrite.rs`
@@ -465,7 +465,7 @@ is the commit.
 
 ### Task 9: Corpus
 
-**Needs the maintainer's answers** to questions 1 and 3 of spec §15.
+**Needs the maintainer's answers** to questions 3 and 4 of spec §15.
 
 **Files:**
 - Create: `crates/signxline-pdf/corpus/manifest.tsv`,
@@ -507,7 +507,7 @@ is the commit.
 
 ### Task 10: Fuzzing
 
-**Goes ahead as a proposal:** questions 2 and 3 of spec §15 are open, and the
+**Goes ahead as a proposal:** questions 2 and 4 of spec §15 are open, and the
 maintainer decides them when merging.
 
 **Files:**

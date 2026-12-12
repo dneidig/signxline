@@ -233,10 +233,11 @@ origin top-left, y down, in points.
 
 The public documentation confirms the unit (1/72 inch) and the origin. It
 doesn't mention rotated pages or crop boxes, so that half of D-0002 stays
-our decision. D-0140 records this. For a degenerate box, the frame is the
-one hayro renders with: A4 for a box with no area, and sides of at least 1
-point. A `/Rotate` that isn't a multiple of 90 counts as 0. If a box has a
-corner or size that isn't finite, the whole file is `Malformed`.
+our decision. D-0140 records this, and D-0144 the cases below. For a
+degenerate box, the frame is the one hayro renders with: A4 for a box with no
+area, and sides of at least 1 point. A `/Rotate` that isn't a multiple of 90
+counts as 0. If a box has a corner or size that isn't finite, the whole file
+is `Malformed`.
 
 For a visible box `(llx, lly, urx, ury)` of width `w` and height `h`, a
 user-space point `(px, py)` maps to:
@@ -550,8 +551,8 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
   used again, or such a reference would lead to the stamp. The appearances of
   widgets, which show the values, are deleted too, unless the page or another
   annotation draws them.
-- Signatures in fields are deleted too. Usage-rights signatures, which aren't
-  in a field, stay, and the rewrite breaks them.
+- Signatures in fields are deleted too (D-0144). Usage-rights signatures,
+  which aren't in a field, stay, and the rewrite breaks them.
 - Other annotations stay. What the pages draw is never deleted, even if a
   damaged field refers to it. If a part of the form is also drawn, the result
   is `CannotRewrite`.
@@ -682,6 +683,9 @@ workspace of its own like `spikes/`:
 - SP1 design §2.3 doesn't list `anchorAllowWhiteSpaceInCharacters` or
   `anchorHorizontalAlignment`. The library supports both. 1.4b decides
   whether the API accepts them.
+- 1.4b decides when to call `remove_form_fields`: after the fields have become
+  tabs. It deletes signatures, so ask `has_signatures` first (§9). It can fail
+  with `CannotRewrite`.
 - `transformPdfFields` uses `FormField`. The name rules are documented on
   the public "pdf-transform" page (§14).
 
@@ -710,31 +714,36 @@ Logged in [`decisions.md`](../../compat/decisions.md):
 - **D-0141:** anchor matching where the docs are silent
 - **D-0142:** encrypted and damaged PDFs
 - **D-0143:** the look of the envelope-ID stamp
-
-D-0144 is free.
+- **D-0144:** unusual page boxes, and removing signed fields
 
 **Questions for the maintainer.** The spec takes the first answer in each
-case, and the work goes ahead on it as a proposal. The maintainer decides
-when merging. The fuzz targets and each CI job are easy to take out again:
+case, and the work goes ahead on it as a proposal. The numbers are those of
+the comment on issue #5. The maintainer decides when merging. The fuzz targets
+and each CI job are easy to take out again:
 
-1. Third-party corpus files are fetched by pinned commit and never
-   committed (§10). Is that enough, or do you want files in the repository?
-   *(corpus task)*
-2. Is `libfuzzer-sys`, with its NCSA part, acceptable as a development tool
-   outside the main workspace? If not, the targets become time-limited
-   random tests on the stable toolchain, which are weaker because they
-   aren't guided by coverage. *(fuzzing task)*
-3. Are a corpus job and a fuzzing job with a nightly toolchain acceptable in
-   CI? *(corpus and fuzzing tasks)*
-4. Removing form fields is in 1.4a (§2), although its brief doesn't name it.
-   Is that right? *(rewriting task)*
-5. May a PDF that opens without a password, but restricts editing, be
-   stamped and saved unencrypted (D-0142)? *(rewriting task)*
-6. hayro embeds colour profiles under CC0-1.0, a public-domain dedication,
+1. hayro embeds colour profiles under CC0-1.0, a public-domain dedication,
    and font widths from Adobe's AFM files under Adobe's own permissive terms.
    Neither is in the `CLEAN_ROOM.md` list (§12). Is that acceptable? If not,
    hayro can't be used as it is published. *(merging; the spec goes ahead on
    the assumption that it is)*
+2. Is `libfuzzer-sys`, with its NCSA part, acceptable as a development tool
+   outside the main workspace? If not, the targets become time-limited
+   random tests on the stable toolchain, which are weaker because they
+   aren't guided by coverage. *(fuzzing task)*
+3. Third-party corpus files are fetched by pinned commit and never
+   committed (§10). Is that enough, or do you want files in the repository?
+   *(corpus task)*
+4. Are a corpus job and a fuzzing job with a nightly toolchain acceptable in
+   CI? *(corpus and fuzzing tasks)*
+5. Removing form fields is in 1.4a (§2), although its brief doesn't name it.
+   Is that right? *(rewriting task)*
+6. May a PDF that opens without a password, but restricts editing, be
+   stamped and saved unencrypted (D-0142)? *(rewriting task)*
+
+If the answer to question 1 is no, reading and rendering need another
+library, and that needs a new spec. PDFium has a BSD licence, but it is C++
+and hasn't been tried here. No hayro type is public (§3.3), so the callers
+could stay as they are.
 
 ## 16. Risks
 

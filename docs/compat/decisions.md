@@ -157,9 +157,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   character of the anchor string. They don't mention rotated pages, crop
   boxes or the vertical reference point, so D-0002 stands for those: the
   displayed page frame, and the font's `/Ascent` above the baseline. An
-  `/Ascent` outside 1 to 2000 thousandths of an em counts as missing. Then,
-  or when the font that drew the glyph can't be told apart from another
-  with a different `/Ascent`, the top of the glyph's ink is used.
+  `/Ascent` that isn't above 0, or is above 2000 thousandths of an em, counts
+  as missing. Then, or when the font that drew the glyph can't be told apart
+  from another with a different `/Ascent`, the top of the glyph's ink is used.
 - **Rationale:** The ascent keeps the position the same whichever letter the
   anchor starts with. The choice is in one function, so a correction is
   small.
@@ -179,7 +179,18 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - Whole-word matching is off by default. The property's description says
     so, although one of its examples calls `true` the default.
   - An anchor doesn't match across a line break, or across a gap wider than
-    3 em, such as between table columns.
+    3 em, such as between table columns. A move of more than 0.5 em backwards
+    or across the writing direction counts as a line break.
+  - A gap wider than 0.2 em counts as one space, unless there is whitespace
+    beside it.
+  - Extra whitespace is allowed by default: one whitespace character between
+    two characters of the anchor, and any number where the anchor has some.
+  - Matching isn't case-sensitive by default. Each character is lower-cased by
+    itself.
+  - For a whole word, the characters beside the match must not be letters or
+    digits.
+  - Matches don't overlap. Matches of a one-character anchor with nothing
+    between them count as one.
   - Whitespace at either end of an anchor is ignored. All whitespace
     characters are equal.
   - Text in annotations and form-field values isn't searched.
@@ -206,7 +217,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   if it restricts editing. Files we write from it aren't encrypted. A PDF
   that needs a password, or uses unknown encryption, is refused. A damaged
   file is accepted if the parser can rebuild it and the file can also be
-  rewritten, because stamping and sealing need that.
+  rewritten, because stamping and sealing need that. Opening a file checks
+  only the first. Plan 1.4b has to check the second when it prepares the
+  file, by trying a stamp (Plan 1.4 design §13).
 - **Rationale:** Such a PDF can be read by anyone who has it, and the sender
   has chosen to send it for signature. A stamped or sealed file can't keep
   the old encryption without its owner's key.
@@ -225,3 +238,25 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   upright as displayed. The caller supplies the wording, which is our own.
 - **Rationale:** The design asks for small text at the top-left. 18 and 12
   points stay inside most printers' margins.
+
+## D-0144: Unusual page boxes, and removing signed fields
+
+- **Status:** Proposed.
+- **Context:** The public docs read for Plan 1.4 don't say how pages with
+  unusual entries are measured, or what happens to a signature in a form field
+  that becomes a tab. Each choice changes where a tab goes, which files are
+  refused or what is lost.
+- **Sources:** ISO 32000-2, page boxes and rotation, interactive forms;
+  hayro-syntax 0.9.0 `src/page.rs`; Plan 1.4 design §5 and §9.
+- **Decision:**
+  - `/UserUnit` is ignored, for the page size and for positions.
+  - A page whose visible box has no area is A4. Sides are at least 1 point.
+  - A box with a corner or size that isn't finite makes the whole file
+    malformed, and it is refused.
+  - A `/Rotate` that isn't a multiple of 90 counts as 0.
+  - Removing the form fields also deletes the signatures in them. The caller
+    can ask beforehand whether the file has signatures.
+- **Rationale:** Positions must fit the page image. hayro renders with these
+  boxes and rotations and doesn't apply `/UserUnit`, so any other rule would
+  put tabs off the image. Rewriting a file breaks its signatures anyway, and a
+  signature that is left in it would look valid to a reader who doesn't check.
