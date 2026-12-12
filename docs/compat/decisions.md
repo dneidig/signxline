@@ -215,7 +215,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   1.4 design §4.
 - **Decision:** A PDF that opens with the empty password is accepted, even
   if it restricts editing. Files we write from it aren't encrypted. A PDF
-  that needs a password, or uses unknown encryption, is refused. A damaged
+  that needs a password, or uses unknown encryption, is refused. So is a file
+  that can't be shown to be plain or decrypted: one with an encryption
+  dictionary among its objects that its trailer doesn't name, or with the name
+  `/Encrypt` before anything that a reader could take for its value, even in
+  the text of a page. The name alone doesn't make a file encrypted. A damaged
   file is accepted if the parser can rebuild it and the file can also be
   rewritten, because stamping and sealing need that. Opening a file checks
   only the first. It is refused if its page tree shows that a page is

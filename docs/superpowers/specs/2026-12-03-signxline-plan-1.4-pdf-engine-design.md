@@ -212,10 +212,16 @@ worker too.
     it were plain. So a file with an `/Encrypt` entry or an encryption
     dictionary is opened a second time with a made-up password. If that
     works, nothing was decrypted, and the result is `UnsupportedEncryption`.
-    Names that are written with `#` escapes count too. This also refuses the
-    rare plain file that still holds an old encryption dictionary, or the name
-    `/Encrypt` in uncompressed text. Our own rewritten files must not hold such
-    a dictionary (§9).
+    Names that are written with `#` escapes count too.
+  - An older trailer can name an encryption that the newest one doesn't. So
+    every `/Encrypt` in the bytes of the file counts as an entry, unless what
+    follows it can't be a value. Other readers take more bytes for white space
+    than hayro, and can pass over a stray bracket, so a value after those counts
+    too. A page with the uncompressed text `(/Encrypt) Tj` opens.
+  - This also refuses the rare plain file that still holds an old encryption
+    dictionary, or has uncompressed text like `/Encrypt 5 0 R`, or a number
+    after the text, as in `[(/Encrypt)-250(x)] TJ`. Our own rewritten files must
+    not hold such a dictionary (§9).
 - hayro reads data as plain when its crypt filter is missing or of an unknown
   method. So the filters for strings and streams must be `Identity`, or use
   the method `V2`, `AESV2` or `AESV3`. Otherwise the result is

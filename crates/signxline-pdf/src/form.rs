@@ -379,7 +379,7 @@ fn stream_after(mut bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// How many bytes of white space the bytes start with.
-fn white_space(bytes: &[u8]) -> usize {
+pub(crate) fn white_space(bytes: &[u8]) -> usize {
     let is_other = |byte: &u8| !matches!(byte, b'\0' | b'\t' | b'\n' | 0x0C | b'\r' | b' ');
     bytes.iter().position(is_other).unwrap_or(bytes.len())
 }

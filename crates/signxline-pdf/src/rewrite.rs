@@ -151,8 +151,9 @@ fn rewrite(
     let original: &[u8] = data.as_ref();
     let before = Watched::open(original)?;
     let mut file = lopdf::Document::load_mem(original).map_err(damaged)?;
-    // A plain file with this name doesn't open, so this one is encrypted, even
-    // if lopdf missed that.
+    // A file with this name counts as encrypted, even if lopdf missed that. For a
+    // plain one, this changes nothing: one with an encryption dictionary among its
+    // objects doesn't open, and its signatures are stored as they are read.
     let is_encrypted = file.was_encrypted() || has_name(original, b"/Encrypt");
     if is_encrypted {
         delete_encryption_dicts(&mut file);

@@ -5,6 +5,7 @@ use hayro_syntax::object::{Dict, Name, Object};
 use hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 
 use crate::ascent::FontIndex;
+use crate::form::white_space;
 use crate::geometry::Frame;
 use crate::text::{self, Limits};
 use crate::{
@@ -174,7 +175,7 @@ impl fmt::Debug for Document {
 /// Refuses a file that hayro would read without decrypting it.
 fn check_encryption(pdf: &Pdf) -> Result<(), PdfError> {
     let bytes: &[u8] = pdf.data().as_ref();
-    let has_entry = has_name(bytes, b"/Encrypt");
+    let has_entry = may_name_encryption(bytes);
     // Reading every object is slow, so look for the names first.
     if !has_entry && !has_name(bytes, b"/Standard") && !has_name(bytes, b"/Recipients") {
         return Ok(());
@@ -243,11 +244,44 @@ fn is_decrypted(pdf: &Pdf) -> bool {
 /// digits. hayro decodes that, so a search for the plain spelling alone would miss
 /// names that hayro reads.
 pub(crate) fn has_name(bytes: &[u8], name: &[u8]) -> bool {
+    after_name(bytes, name).next().is_some()
+}
+
+/// What follows the name at each place where `has_name` finds it.
+fn after_name<'a>(bytes: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     let name = name.strip_prefix(b"/").unwrap_or(name);
-    bytes.iter().enumerate().any(|(at, byte)| {
-        *byte == b'/'
-            && skip_name(&bytes[at + 1..], name)
-                .is_some_and(|rest| !rest.first().is_some_and(u8::is_ascii_alphanumeric))
+    let starts = bytes.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+    starts
+        .filter_map(move |(at, _)| skip_name(&bytes[at + 1..], name))
+        .filter(|rest| !rest.first().is_some_and(u8::is_ascii_alphanumeric))
+}
+
+/// Whether a trailer of the file can have an `/Encrypt` entry. Trailers are never
+/// compressed. hayro doesn't show which one it uses, and an older one can name an
+/// encryption that the newest doesn't. So this doesn't look for trailers: the name
+/// counts anywhere in the file, unless what follows it can't be the value of an
+/// entry, as in the text `(/Encrypt)` of a page. A value is a reference or a
+/// dictionary, but anything that isn't clearly neither counts too. Other readers
+/// take more bytes for white space than hayro, and can pass over a stray bracket.
+fn may_name_encryption(bytes: &[u8]) -> bool {
+    let is_closing = |byte: &u8| matches!(byte, b')' | b']' | b'}');
+    after_name(bytes, b"/Encrypt").any(|rest| {
+        let rest = &rest[white_space(rest)..];
+        let Some(next) = rest.first() else {
+            return true;
+        };
+        if !is_closing(next) {
+            return next.is_ascii_digit()
+                || !next.is_ascii_graphic()
+                || b"+-.#%/<>([".contains(next);
+        }
+        let value = rest
+            .iter()
+            .position(|byte| byte.is_ascii_graphic() && !is_closing(byte));
+        value.is_some_and(|at| {
+            let value = &rest[at..];
+            value[0].is_ascii_digit() || b"+-%".contains(&value[0]) || value.starts_with(b"<<")
+        })
     })
 }
 
@@ -314,6 +348,48 @@ mod tests {
             guarded(|| Err::<(), _>(PdfError::NoPages)),
             Err(PdfError::NoPages)
         );
+    }
+
+    #[test]
+    fn encrypt_entries_are_told_from_text() {
+        let entries = [
+            "/Encrypt 5 0 R",
+            "/Encrypt\0\t\n\x0C\r 5 0 R",
+            "/Encr#79pt<</Filter/Standard>>",
+            "/Encrypt%comment\n5 0 R",
+            "/Encrypt +5 0 R",
+            "/Encrypt/Name",
+            "/Encrypt>>",
+            "/Encrypt ",
+            "/Encrypt",
+            "(/Encrypt) /Encrypt 5 0 R",
+            "/Encrypt) 5 0 R",
+            "/Encrypt)%comment\n5 0 R",
+            "/Encrypt ]\x7F}<</Filter/Standard>>",
+        ];
+        for text in entries {
+            assert!(may_name_encryption(text.as_bytes()), "{text}");
+        }
+        // White space in other readers, or nothing that can be in text.
+        for byte in *b"\x80\xFF\x0B\x7F" {
+            let text = [b"/Encrypt".as_slice(), &[byte], b" 5 0 R"].concat();
+            assert!(may_name_encryption(&text), "{byte}");
+        }
+        let others = [
+            "(/Encrypt)",
+            "(/Encrypt entry)",
+            "(/Encrypt, or another)",
+            "[/Encrypt]",
+            "(/Encrypt)]TJ",
+            "<</V(/Encrypt)/T(a)>>",
+            "[(/Encrypt)<41>]",
+            "<</V(/Encrypt)>>",
+            "/Encrypted 5 0 R",
+            "",
+        ];
+        for text in others {
+            assert!(!may_name_encryption(text.as_bytes()), "{text}");
+        }
     }
 
     #[test]

@@ -419,6 +419,20 @@ fn empty_password_file_is_stamped_unencrypted() {
     }
 }
 
+/// The name in the text doesn't make the file an encrypted one.
+#[test]
+fn plain_file_with_the_name_encrypt_is_rewritten() {
+    let doc = common::document(&[page("BT /F1 12 Tf 72 720 Td (/Encrypt) Tj ET")]);
+    for bytes in [common::save_classic(doc.clone()), common::save_modern(doc)] {
+        assert!(contains(&bytes, "(/Encrypt)"), "no name");
+        let doc = reopen(bytes);
+        let stamped = doc.stamp_all_pages(STAMP).expect("a stamped file");
+        assert_eq!(texts(&reopen(stamped)), [format!("/Encrypt{STAMP}")]);
+        let removed = doc.remove_form_fields().expect("a file without fields");
+        assert_eq!(texts(&reopen(removed)), ["/Encrypt"]);
+    }
+}
+
 /// With the older dictionary in it, our own file would not open.
 #[test]
 fn older_encryption_dict_of_a_stream_is_deleted() {

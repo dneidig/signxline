@@ -336,6 +336,150 @@ fn escaped_encryption_dict_without_a_trailer_is_refused() {
     }
 }
 
+/// Adds an update with a new object and a trailer without `/Encrypt`.
+fn add_plain_update(bytes: &mut Vec<u8>) {
+    let previous = last_table(bytes);
+    let root = find(bytes, b"/Root ").expect("the root") + b"/Root ".len();
+    let end = bytes[root..].iter().position(|byte| *byte == b'R');
+    let root = String::from_utf8_lossy(&bytes[root..=root + end.expect("a reference")]);
+    let mut update = String::from("\n900 0 obj\nnull\nendobj\n");
+    let object = bytes.len() + 1;
+    let table = bytes.len() + update.len();
+    update += &format!(
+        "xref\n900 1\n{object:010} 00000 n \ntrailer\n\
+         <</Size 901/Root {root}/Prev {previous}>>\nstartxref\n{table}\n%%EOF\n"
+    );
+    bytes.extend_from_slice(update.as_bytes());
+}
+
+/// The number after the last `startxref`.
+fn last_table(bytes: &[u8]) -> usize {
+    let number = find(bytes, b"startxref").expect("startxref") + b"startxref".len();
+    let number = String::from_utf8_lossy(&bytes[number..]);
+    let number = number.split_whitespace().next().expect("a number");
+    number.parse().expect("a number")
+}
+
+/// A contract can write about encryption.
+#[test]
+fn plain_file_with_the_name_encrypt_opens() {
+    for text in ["/Encrypt", "The /Encrypt entry", "/Encr#79pt, for example"] {
+        let page = Page {
+            content: format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET").into(),
+            ..Page::default()
+        };
+        let mut doc = common::document(&[page]);
+        doc.add_object(Object::string_literal(text));
+        let classic = common::save_classic(doc.clone());
+        let mut updated = classic.clone();
+        add_plain_update(&mut updated);
+        for bytes in [classic, updated, common::save_modern(doc)] {
+            assert!(find(&bytes, text.as_bytes()).is_some(), "no name");
+            assert_opens(bytes, 1);
+        }
+    }
+}
+
+/// From outside, this can't be told from an entry of a trailer.
+#[test]
+fn name_encrypt_before_a_value_is_refused() {
+    for text in ["/Encrypt 5 0 R", "/Encrypt<<", "/Encrypt\n%"] {
+        let mut doc = common::document(&[Page::default()]);
+        doc.add_object(Object::string_literal(text));
+        let bytes = common::save_classic(doc);
+        assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+    }
+}
+
+#[test]
+fn plain_trailer_beside_an_encryption_dict_is_refused() {
+    let mut doc = common::document(&[Page::default()]);
+    common::encrypt(&mut doc, "owner", "");
+    doc.trailer.remove(b"Encrypt");
+    doc.add_object(Object::string_literal("(/Encrypt)"));
+    let bytes = common::save_classic(doc);
+    assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+}
+
+/// hayro uses the newest trailer only, and would read the encrypted content as
+/// plain. Without the name in the older one, two of these files open: their
+/// encryption dictionary isn't found among the objects.
+#[test]
+fn encrypted_file_with_a_plain_update_is_refused() {
+    let mut referred = common::document(&[Page::default()]);
+    common::encrypt(&mut referred, "owner", "");
+    let mut direct = referred.clone();
+    let id = direct
+        .trailer
+        .get(b"Encrypt")
+        .and_then(Object::as_reference);
+    let dict = direct.delete_object(id.expect("a reference"));
+    direct.trailer.set("Encrypt", dict.expect("the dictionary"));
+    let mut other = common::document(&[Page::default()]);
+    let dict = other.add_object(dictionary! { "Filter" => "Vendor" });
+    other.trailer.set("Encrypt", dict);
+
+    let files = [
+        (referred, true, false),
+        (direct, true, true),
+        (other, false, true),
+    ];
+    for (doc, is_known, opens_without) in files {
+        let mut bytes = common::save_classic(doc);
+        let older = last_table(&bytes);
+        add_plain_update(&mut bytes);
+        assert_eq!(open_error(bytes.clone()), PdfError::UnsupportedEncryption);
+
+        // As long as the name, so that all offsets stay.
+        let mut without = bytes.clone();
+        let name = find(&without, b"/Encrypt").expect("the entry");
+        without[name..name + 8].copy_from_slice(b"/Removed");
+        assert_eq!(Document::open(without).is_ok(), opens_without);
+
+        // A second `startxref` that leads to the older trailer.
+        bytes.extend_from_slice(format!("startxref\n{older}\n%%EOF\n").as_bytes());
+        if is_known {
+            let doc = Document::open(bytes).expect("hayro decrypts it");
+            let text = doc.text().expect("the text");
+            let text: String = text[0].glyphs.iter().map(|glyph| &*glyph.text).collect();
+            assert_eq!(text, "Hello");
+        } else {
+            assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+        }
+    }
+}
+
+/// Other readers can take these bytes for white space, or pass over them. hayro
+/// doesn't find the entry, and the dictionary isn't among the objects.
+#[test]
+fn encrypt_entry_for_other_readers_is_refused() {
+    let mut doc = common::document(&[Page::default()]);
+    common::encrypt(&mut doc, "owner", "");
+    let id = doc.trailer.get(b"Encrypt").and_then(Object::as_reference);
+    let dict = doc.delete_object(id.expect("a reference"));
+    doc.trailer.set("Encrypt", dict.expect("the dictionary"));
+    let whole = common::save_classic(doc);
+    assert_opens(whole.clone(), 1);
+    for byte in *b"\x80\xFF)" {
+        let mut bytes = whole.clone();
+        let end = find(&bytes, b"/Encrypt").expect("the entry") + b"/Encrypt".len();
+        bytes.insert(end, byte);
+        assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption, "{byte}");
+    }
+}
+
+/// The last `startxref` leads to the plain trailer before an encrypted one.
+#[test]
+fn encrypted_trailer_that_is_not_used_is_refused() {
+    let mut bytes = common::save_classic(common::document(&[Page::default()]));
+    let older = last_table(&bytes);
+    add_plain_update(&mut bytes);
+    let trailer = find(&bytes, b"/Prev").expect("the trailer");
+    bytes.splice(trailer..trailer, b"/Encrypt 900 0 R".iter().copied());
+    bytes.extend_from_slice(format!("startxref\n{older}\n%%EOF\n").as_bytes());
+    assert_eq!(open_error(bytes), PdfError::UnsupportedEncryption);
+}
+
 #[test]
 fn encrypt_entry_that_leads_nowhere_is_refused() {
     let mut doc = common::document(&[Page::default()]);
