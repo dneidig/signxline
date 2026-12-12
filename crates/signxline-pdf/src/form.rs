@@ -146,6 +146,9 @@ pub(crate) struct Limits {
     pub(crate) widgets: usize,
     /// All text in UTF-8. Text that several fields inherit counts for each.
     pub(crate) text_bytes: usize,
+    /// The bytes of the lists that are read, as they are in the file. A list
+    /// that is read several times counts each time.
+    pub(crate) list_bytes: usize,
 }
 
 impl Default for Limits {
@@ -153,6 +156,7 @@ impl Default for Limits {
         Limits {
             widgets: 100_000,
             text_bytes: 16 * 1024 * 1024,
+            list_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -167,10 +171,11 @@ pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError
     };
     let mut fields = Vec::new();
     for (number, page) in (1..).zip(pdf.pages().iter()) {
-        let Some(annotations) = page.raw().get::<Array<'_>>("Annots") else {
+        let Some(annotations) = annotations(reader.tree.xref, page.raw())? else {
             continue;
         };
-        check_complete(&annotations)?;
+        // Before the walk, which also passes over what isn't a widget.
+        reader.check_list(&annotations)?;
         let frame = Frame::new(page)?;
         for item in annotations.raw_iter() {
             let Some((id, widget)) = reader.tree.widget(item) else {
@@ -183,6 +188,27 @@ pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError
         }
     }
     Ok(fields)
+}
+
+/// The annotations of a page. No entry, `null` and a reference to an object
+/// that doesn't exist or is `null` mean none (ISO 32000-2, 7.3.10). Anything
+/// else that isn't an array is an error, or the fields of the page would be
+/// lost without one. A reference to an object that can't be read means none
+/// too: hayro returns the same for it as for a missing one.
+fn annotations<'a>(xref: &'a XRef, page: &Dict<'a>) -> Result<Option<Array<'a>>, PdfError> {
+    if !page.contains_key("Annots") {
+        return Ok(None);
+    }
+    let entry = page.get_raw::<Object<'a>>("Annots");
+    let value = match entry.ok_or(PdfError::Malformed)? {
+        MaybeRef::Ref(id) => xref.get::<Object<'a>>(id.into()),
+        MaybeRef::NotRef(object) => Some(object),
+    };
+    match value {
+        None | Some(Object::Null(_)) => Ok(None),
+        Some(Object::Array(annotations)) => Ok(Some(annotations)),
+        Some(_) => Err(PdfError::Malformed),
+    }
 }
 
 /// Whether any object of the file is a signature. The tree of fields isn't
@@ -486,7 +512,7 @@ impl<'a> Reader<'a> {
             };
             read.push(ChoiceOption { export, display });
         }
-        check_complete(&options)?;
+        self.check_list(&options)?;
         Ok(read)
     }
 
@@ -500,7 +526,7 @@ impl<'a> Reader<'a> {
             self.charge(ITEM_BYTES)?;
             lines.extend(self.text(item)?);
         }
-        check_complete(&selected)?;
+        self.check_list(&selected)?;
         Ok((!lines.is_empty()).then(|| lines.join("\n")))
     }
 
@@ -546,6 +572,14 @@ impl<'a> Reader<'a> {
         let left = self.left.text_bytes.checked_sub(bytes);
         self.left.text_bytes = left.ok_or(PdfError::TooComplex)?;
         Ok(())
+    }
+
+    /// Takes the bytes of a list from what is left of the list limit, and then
+    /// checks that the list can be read to its end, which copies it.
+    fn check_list(&mut self, list: &Array<'a>) -> Result<(), PdfError> {
+        let left = self.left.list_bytes.checked_sub(list.data().len());
+        self.left.list_bytes = left.ok_or(PdfError::TooComplex)?;
+        check_complete(list)
     }
 }
 
@@ -689,6 +723,27 @@ mod tests {
         );
     }
 
+    #[track_caller]
+    fn assert_list_bytes(pdf: &Pdf, fields: usize, list_bytes: usize) {
+        let limits = |list_bytes| Limits {
+            list_bytes,
+            ..Default::default()
+        };
+        assert_eq!(count(pdf, limits(list_bytes)), Ok(fields));
+        assert_eq!(
+            count(pdf, limits(list_bytes - 1)),
+            Err(PdfError::TooComplex)
+        );
+    }
+
+    /// The list of annotations of the first page.
+    fn first_annotations(pdf: &Pdf) -> Array<'_> {
+        let page = pdf.pages().iter().next().expect("a page");
+        page.raw()
+            .get::<Array<'_>>("Annots")
+            .expect("the annotations")
+    }
+
     #[test]
     fn field_limits_are_errors() {
         let field = dictionary! { "FT" => "Tx", "T" => string("a"), "V" => string("bcd") };
@@ -716,6 +771,50 @@ mod tests {
         let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
         // The name, and "x" for both the export value and the display text.
         assert_text_bytes(&pdf, 2, 2 * (1 + 2 + 2 * ITEM_BYTES));
+    }
+
+    #[test]
+    fn inherited_lists_count_for_each_widget() {
+        let mut doc = common::document(&[common::Page::default()]);
+        let parent = doc.add_object(dictionary! {
+            "FT" => "Ch",
+            "T" => string("c"),
+            "Opt" => vec![string("x"), string("y")],
+        });
+        for _ in 0..2 {
+            common::add_field(&mut doc, 1, dictionary! { "Parent" => parent });
+        }
+        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        let annotations = first_annotations(&pdf);
+        let widget = annotations.iter::<Dict<'_>>().next().expect("a widget");
+        let parent = widget.get::<Dict<'_>>("Parent").expect("the parent");
+        let options = parent.get::<Array<'_>>("Opt").expect("the options");
+        // The list of the page once, and the options for each widget.
+        let bytes = annotations.data().len() + 2 * options.data().len();
+        assert_list_bytes(&pdf, 2, bytes);
+    }
+
+    #[test]
+    fn selected_choices_count_as_a_list() {
+        let selected = vec![string("x"), string("y")];
+        let pdf = open(&[dictionary! { "FT" => "Ch", "V" => selected }]);
+        let annotations = first_annotations(&pdf);
+        let widget = annotations.iter::<Dict<'_>>().next().expect("a widget");
+        let selected = widget.get::<Array<'_>>("V").expect("the choices");
+        let bytes = annotations.data().len() + selected.data().len();
+        assert_list_bytes(&pdf, 1, bytes);
+    }
+
+    #[test]
+    fn annotations_that_are_not_widgets_count() {
+        let mut doc = common::document(&[common::Page::default()]);
+        for _ in 0..50 {
+            let link = dictionary! { "Type" => "Annot", "Subtype" => "Link" };
+            common::add_annotation(&mut doc, 1, link);
+        }
+        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        let bytes = first_annotations(&pdf).data().len();
+        assert_list_bytes(&pdf, 0, bytes);
     }
 
     #[test]

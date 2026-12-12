@@ -657,6 +657,50 @@ fn damaged_list_is_an_error() {
     }
 }
 
+/// The fields of the page would be lost without an error.
+#[test]
+fn annotations_of_the_wrong_type_are_an_error() {
+    // A number, a dictionary, a name, and a reference to a number.
+    let wrong: [fn(&mut lopdf::Document) -> Object; 4] = [
+        |_| Object::from(7),
+        |_| Object::Dictionary(Dictionary::new()),
+        |_| Object::from("Widget"),
+        |doc| Object::from(doc.add_object(7)),
+    ];
+    for (index, value) in wrong.into_iter().enumerate() {
+        let mut doc = one_page();
+        add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
+        let value = value(&mut doc);
+        common::page_mut(&mut doc, 1).set("Annots", value);
+        let result = open(doc).form_fields().map(|fields| fields.len());
+        assert_eq!(result, Err(PdfError::Malformed), "{index}");
+    }
+}
+
+/// A reference to an object that doesn't exist is `null` (ISO 32000-2, 7.3.10).
+#[test]
+fn annotations_that_are_null_are_none() {
+    for value in [Object::Null, Object::Reference((9999, 0))] {
+        let mut doc = one_page();
+        common::page_mut(&mut doc, 1).set("Annots", value.clone());
+        assert!(fields(doc).is_empty(), "{value:?}");
+    }
+}
+
+#[test]
+fn annotations_through_a_reference_are_read() {
+    let mut doc = one_page();
+    add_field(
+        &mut doc,
+        1,
+        dictionary! { "FT" => "Tx", "T" => string("a") },
+    );
+    let list = common::page_mut(&mut doc, 1).remove(b"Annots");
+    let list = doc.add_object(list.expect("the annotations"));
+    common::page_mut(&mut doc, 1).set("Annots", list);
+    assert_eq!(names(&fields(doc)), ["a"]);
+}
+
 #[test]
 fn unsigned_signature_field_is_not_a_signature() {
     let mut doc = one_page();
