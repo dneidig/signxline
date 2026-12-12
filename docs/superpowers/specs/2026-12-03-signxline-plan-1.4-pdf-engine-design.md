@@ -549,6 +549,8 @@ Both operations rewrite the whole file with lopdf and return the new bytes.
 - Other annotations stay. What the pages draw is never deleted, even if a
   damaged field refers to it. If a part of the form is also drawn, the result
   is `CannotRewrite`.
+- An `/Annots` that is neither an array nor `null` is `CannotRewrite` too. A
+  widget that is written there, or that is a stream, would stay in the file.
 
 1.4b calls it after it has turned the fields into tabs. Flattening, which
 draws the values first, is 1.6's.

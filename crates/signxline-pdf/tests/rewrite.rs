@@ -641,6 +641,63 @@ fn shared_lists_of_annotations_are_cleaned() {
     }
 }
 
+/// A widget that is written there, or that is a stream, would stay in the file
+/// without an error. A stamp leaves the annotations as they are.
+#[test]
+fn annotations_that_are_not_a_list_are_refused() {
+    let widget = || {
+        let value = string("SecretValue");
+        dictionary! { "Subtype" => "Widget", "FT" => "Tx", "V" => value }
+    };
+    type Value = fn(&mut lopdf::Document, Dictionary) -> Object;
+    let wrong: [(&str, Value); 7] = [
+        ("a widget", |_, widget| widget.into()),
+        ("a reference to a widget", |doc, widget| {
+            doc.add_object(widget).into()
+        }),
+        ("a reference to a stream", |doc, widget| {
+            doc.add_object(Stream::new(widget, Vec::new())).into()
+        }),
+        ("a reference to a reference", |doc, widget| {
+            let link = dictionary! { "Subtype" => "Link" };
+            let list = doc.add_object(vec![widget.into(), link.into()]);
+            doc.add_object(Object::Reference(list)).into()
+        }),
+        ("a number", |_, _| 7.into()),
+        ("a name", |_, _| "Widget".into()),
+        ("a reference to a number", |doc, _| doc.add_object(7).into()),
+    ];
+    for (name, value) in wrong {
+        let mut doc = common::document(&[Page::default(), Page::default()]);
+        let value = value(&mut doc, widget());
+        // The first page is as it should be.
+        common::add_annotation(&mut doc, 1, widget());
+        common::page_mut(&mut doc, 2).set("Annots", value);
+        let doc = open(doc);
+        let removed = doc.remove_form_fields().map(|bytes| bytes.len());
+        assert_eq!(removed, Err(PdfError::CannotRewrite), "{name}");
+        assert!(doc.stamp_all_pages(STAMP).is_ok(), "{name}");
+    }
+}
+
+/// All of these mean that the page has no annotations (ISO 32000-2, 7.3.10).
+#[test]
+fn annotations_that_are_null_are_no_obstacle() {
+    let null: [fn(&mut lopdf::Document) -> Object; 3] = [
+        |_| Object::Null,
+        |_| Object::Reference((9999, 0)),
+        |doc| doc.add_object(Object::Null).into(),
+    ];
+    for (index, value) in null.into_iter().enumerate() {
+        let mut doc = common::document(&[Page::default()]);
+        let value = value(&mut doc);
+        common::page_mut(&mut doc, 1).set("Annots", value);
+        let removed = open(doc).remove_form_fields();
+        let removed = removed.unwrap_or_else(|error| panic!("{index}: {error}"));
+        assert_eq!(texts(&reopen(removed)), ["Hello"], "{index}");
+    }
+}
+
 /// A structure element can refer to the text in an appearance, which shows the
 /// value of the field.
 #[test]

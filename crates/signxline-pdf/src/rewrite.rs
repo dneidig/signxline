@@ -813,7 +813,10 @@ fn drawn_objects(pdf: &Pdf) -> Result<HashSet<ObjectIdentifier>, PdfError> {
         let page = page.raw();
         walk.follow_entry(page, b"Contents")?;
         walk.follow_entry(page, b"Resources")?;
-        let annotations = page.get::<Array<'_>>("Annots");
+        // `remove_widgets` passes over an entry that isn't a list. A widget that is
+        // written there, or that is a stream, would stay, and the comparison would
+        // find no difference.
+        let annotations = form::annotations(xref, page).map_err(|_| PdfError::CannotRewrite)?;
         let annotations = annotations.filter(|list| lists.insert(list.data().as_ptr()));
         let Some(annotations) = annotations else {
             continue;

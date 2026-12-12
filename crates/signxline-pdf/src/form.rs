@@ -204,9 +204,13 @@ pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError
 /// The annotations of a page. No entry, `null` and a reference to an object
 /// that doesn't exist or is `null` mean none (ISO 32000-2, 7.3.10). Anything
 /// else that isn't an array is an error, or the fields of the page would be
-/// lost without one. A reference to an object that can't be read means none
-/// too: hayro returns the same for it as for a missing one.
-fn annotations<'a>(xref: &'a XRef, page: &Dict<'a>) -> Result<Option<Array<'a>>, PdfError> {
+/// lost without one, or stay in a file that is written without them. A
+/// reference to an object that can't be read means none too: hayro returns the
+/// same for it as for a missing one.
+pub(crate) fn annotations<'a>(
+    xref: &'a XRef,
+    page: &Dict<'a>,
+) -> Result<Option<Array<'a>>, PdfError> {
     if !page.contains_key("Annots") {
         return Ok(None);
     }
