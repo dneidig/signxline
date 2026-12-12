@@ -42,6 +42,17 @@ must say so.
 - Beta channels, staged roll-out, delta updates, telemetry, crash reports.
 - Publishing. It waits for the trademark search (roadmap §9.1).
 
+### 1.3 Handed to Plan 4.2
+
+Its brief doesn't list these four:
+
+- Opening files from the system's file manager. The packages of this plan
+  register no file type, so 4.2 changes them too.
+- A second start of the app: whether it goes to the first window (§4.4).
+- A real answer of `may_close()`, so that an update doesn't close the app over
+  unsaved work (§5.2).
+- Keeping document content out of the errors that the page reports (§4.4).
+
 ## 2. Choices for sub-project 4
 
 | Choice | Decision | Why |
@@ -138,7 +149,7 @@ live region, and it follows the system's light or dark theme.
 | `get_settings()` / `set_auto_check(bool)` | The one setting |
 | `check_for_update()` | None, or the version and notes of an update |
 | `get_update_state()` | What the update notice shows. The page asks once a second, because receiving events would need a plugin permission |
-| `install_update()` | Installs the update that was shown last; takes no argument |
+| `install_update(version)` | Installs the update that was found last, if it is `version`, the one the user agreed to. Any other is refused, so the page can't choose what is installed |
 | `open_download_page()` | Opens the `desktop-stable` release page (§7.3) in the browser; takes no argument |
 | `licences()` | The licence texts that come with the app (§6) |
 
@@ -155,7 +166,10 @@ Release notes are shown as plain text.
   last one wins. That is harmless here. 4.2, which opens files, decides whether
   a second start should go to the first window.
 - The log is a file in the app's log folder, limited to 1 MB plus one
-  previous file. It has no file names or document content, now or later.
+  previous file. It has no names of the user's files and no document content,
+  now or later. The text of `page_error` comes from the page, and the app can't
+  tell what is in it. The page shows no document in this plan. Before 4.2 shows
+  one, it must make sure that no such error can quote it.
 
 ## 5. Updates
 
@@ -206,8 +220,9 @@ What else can happen depends on the platform:
 | Windows 10 and 11, x86-64 | NSIS installer for the current user, no administrator rights | In place |
 | Linux x86-64, Ubuntu 22.04 and Debian 12 or later | `.deb`, built on Ubuntu 22.04 | The app reports the new version and opens the download page |
 
-**Linux doesn't install its own updates.** For a `.deb`, the updater plugin
-runs `dpkg` as root. It tries `pkexec`, and if that fails it asks for the
+**Linux doesn't install its own updates,** although the brief says
+"Auto-update" without an exception (§9, question 5). For a `.deb`, the updater
+plugin runs `dpkg` as root. It tries `pkexec`, and if that fails it asks for the
 user's password in a `zenity` or `kdialog` window and passes it to `sudo`. A
 signing app shouldn't train people to type their password into such a window,
 and the plugin has no switch for that step. An AppImage can update itself
@@ -281,11 +296,15 @@ or agent ever sees it.
   the file names the platforms.
 - **npm:** a small script reads the licence of every package from
   `package-lock.json` and fails for one that isn't in the `CLEAN_ROOM.md`
-  list, or that has none. The first task of the plan runs it. `npm ci`
-  installs exactly the lock file, with install scripts off.
+  list, or that has none. It also fails for one that isn't from the npm
+  registry or has no SHA-512 hash in that file. The first task of the plan runs
+  it. `npm ci` installs exactly the lock file, with install scripts off.
   Vue's usual test helper, `@vue/test-utils`, isn't used: it brings in packages
   under BlueOak-1.0.0, which isn't in the list. The tests mount the page with
   Vue itself.
+- **A choice of licences** ("MIT OR LGPL-2.1-or-later") passes both checks when
+  one side is in the list, because we may then use the package under that side.
+  "AND" needs both sides.
 - **Notices:** MIT and BSD ask for their texts to go with the binary. The
   release build collects them with `cargo-about` (Apache-2.0 OR MIT, a tool)
   for Rust and a script for the npm packages that are in the page. The script
@@ -460,6 +479,16 @@ The release workflow builds without features. It fails if the finished binary
 contains the mode's marker text, or if the merged configuration has a
 `dangerous…` option, `allowDowngrades`, or no `requireSignedVersion`.
 
+**Not covered by any run:**
+
+- Debian 12, macOS 12 and Windows 10. CI has Ubuntu 22.04, and the macOS and
+  Windows versions that GitHub offers at that time.
+- One of the two processors of the macOS app: CI runs on one kind of Mac.
+- A Windows computer without WebView2, where the installer has to fetch it.
+- An installation that breaks off on Windows, and an old app that macOS can't
+  put back (§5.2). Unit tests check what the app then says, not the event.
+- Real certificates, a real release, and going live (§1.1).
+
 `make` targets: `desktop-lint`, `desktop-test`, `desktop-deny`, and
 `desktop-dev` to run the app. `make lint`, `make test` and `make deny` stay as
 they are.
@@ -504,6 +533,14 @@ answered before this can merge.
    Software License). *Assumed: yes, the package's own licence counts. Both
    texts are in the notices.* If no: the page can do without the first. Without
    the second there is no Tauri.
+
+**Also needed from the maintainer.** None of this blocks the merge. The last
+three come before the first release:
+
+- A yes to Tauri 2 and Vue 3 (§2). The brief asks to confirm both here.
+- The three GitHub environments, each with a reviewer and the tag rule (§7.2).
+- The update key (§5.4).
+- The repository's setting "immutable releases" stays off (§7.3).
 
 ## 10. Sources
 

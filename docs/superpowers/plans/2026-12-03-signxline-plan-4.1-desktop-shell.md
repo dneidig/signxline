@@ -244,7 +244,7 @@ Details:
 
 **Interfaces:**
 - `check_for_update() -> Option<UpdateInfo { version, notes }>`,
-  `install_update()` and `get_update_state() -> UpdateState`
+  `install_update(version)` and `get_update_state() -> UpdateState`
 - `UpdateState`: idle, available, downloading with a percentage, failed,
   unfinished. The page asks for it once a second. It can't be an event:
   listening needs a permission for a plugin, and the page has none.
@@ -631,4 +631,5 @@ Details:
 | 5. Server checks are independent | Task 1, Step 6; the unchanged `ci.yml` |
 
 The pull request lists what was never run: signing and notarising with real
-certificates, a real release, and going live.
+certificates, a real release, going live, and the systems and events that spec
+§8 lists as not covered.
