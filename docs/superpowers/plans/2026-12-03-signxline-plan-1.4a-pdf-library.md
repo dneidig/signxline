@@ -530,7 +530,7 @@ maintainer decides them when merging.
 - [ ] **Step 3:** Write the workflow: 60 seconds per target on pull requests
   that touch `crates/signxline-pdf`, 15 minutes weekly, `permissions:
   contents: read`, and the nightly toolchain and cargo-fuzz pinned to exact versions. The input that
-  caused a crash is printed in the log as base64, which needs no new action.
+  caused a crash is not shown, because the log is public (spec §11).
 - [ ] **Step 4:** Run `make lint`, `make deny` and `make test`.
   Expected: PASS. The main workspace doesn't contain the fuzz crate.
 - [ ] **Step 5: Commit** `test(pdf): fuzz the parser and the anchor search`

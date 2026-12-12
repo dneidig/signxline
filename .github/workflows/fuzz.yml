@@ -55,25 +55,41 @@ jobs:
           else
             echo "seconds=60" >> "$GITHUB_OUTPUT"
           fi
+      - name: Build
+        working-directory: crates/signxline-pdf
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo "+$NIGHTLY" fuzz build "$TARGET"
       - name: Fuzz
+        # Anyone can read this log. An input that breaks the parser may be a
+        # security problem of a library that others use, too. So of what the
+        # run writes, only the number of runs is shown: cargo-fuzz and libFuzzer
+        # print the input, and a panic message can quote it. To search for such
+        # an input, run `make fuzz` on your own computer, if needed with
+        # FUZZ_SECONDS=900.
         working-directory: crates/signxline-pdf
         env:
           TARGET: ${{ matrix.target }}
           SECONDS_TO_RUN: ${{ steps.time.outputs.seconds }}
         run: |
           mkdir -p "fuzz/corpus/$TARGET"
+          log="$RUNNER_TEMP/fuzz.log"
+          status=0
           cargo "+$NIGHTLY" fuzz run "$TARGET" -- \
-            -max_total_time="$SECONDS_TO_RUN" -timeout=60
-      - name: Show the input that failed
-        # To get the file back: base64 --decode. It can't hold a workflow
-        # command, because base64 has no colon.
-        if: failure()
-        working-directory: crates/signxline-pdf
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          for file in "fuzz/artifacts/$TARGET"/*; do
-            [ -f "$file" ] || continue
-            echo "$file"
-            base64 "$file"
+            -max_total_time="$SECONDS_TO_RUN" -timeout=60 \
+            > "$log" 2>&1 || status=$?
+          # Only the kind: the rest of the name is a hash of the input. A slow
+          # input doesn't make the run fail.
+          for kind in crash leak oom timeout slow-unit; do
+            for file in "fuzz/artifacts/$TARGET/$kind"-*; do
+              [ -f "$file" ] || continue
+              echo "Saved an input of this kind: $kind"
+            done
           done
+          if [ "$status" -eq 0 ]; then
+            # Fails if the line isn't there, because then nothing was fuzzed.
+            grep -xE 'Done [0-9]+ runs in [0-9]+ second\(s\)' "$log"
+            exit 0
+          fi
+          echo "::error::Fuzzing $TARGET failed. The log doesn't show the input, see fuzz.yml."
+          exit "$status"

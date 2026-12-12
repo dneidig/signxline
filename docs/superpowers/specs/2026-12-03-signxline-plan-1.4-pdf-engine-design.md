@@ -640,7 +640,12 @@ workspace of its own like `spikes/`:
 - cargo-fuzz aborts on any panic, so `catch_unwind` can't hide one.
 - CI runs each target for 60 seconds on pull requests that touch the crate,
   and for 15 minutes once a week. It needs a pinned nightly toolchain, in
-  that job only. The input of a crash is printed in the job's log as base64.
+  that job only. Its log is public, and a crash may be a security problem of
+  a library that others use, too. So the log says only that a target failed
+  and, if an input was saved, its kind: a crash, a leak, a time-out or too
+  much memory. It also says when a slow input was saved, which isn't a
+  failure. Such an input can be searched for with `make fuzz` on one's own
+  computer.
 
 ## 12. Dependencies
 
