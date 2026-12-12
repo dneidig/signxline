@@ -134,7 +134,7 @@ Page numbers start at 1. `PdfError` has these variants:
 |---|---|
 | `PasswordRequired` | It can't be opened with the empty password |
 | `UnsupportedEncryption` | Its encryption is invalid or of an unknown kind |
-| `Malformed` | It can't be parsed, even after repair |
+| `Malformed` | It can't be parsed, even after repair, or pages or fields would be missing |
 | `NoPages` | It parses but has no pages |
 | `PageOutOfRange { page, pages }` | No such page |
 | `InvalidSize` | A requested width of 0, or a scale that isn't a positive finite number |
@@ -179,6 +179,7 @@ are bounded, per document:
 | Decoded form-field text, with 16 bytes more for each choice option and selected choice | 16 MiB |
 | Operators and stream references written around page content | 1,000,000 |
 | Decoded content when stamping | 256 MiB for a page, 1 GiB for all |
+| Objects read for the form fields, or for the page tree when opening | about 128 MiB |
 | Rendered image | §7 |
 
 Reaching a limit gives `TooComplex`, never a shortened result, because a
@@ -194,6 +195,13 @@ worker too.
 
 - hayro repairs a broken cross-reference table when it can. A repaired file
   opens like any other.
+- hayro passes over a page that it can't find because of a wrong offset. So
+  the page tree is walked a second time, in a way that makes hayro notice such
+  an offset. If the pages or their order differ, or the tree holds anything
+  that can't be a page, the result is `Malformed`. This can't show everything:
+  an object that can't be read at all looks like a missing one, and a list that
+  is damaged in the middle can end early. Without a readable page tree, hayro
+  searches the file for pages, and nothing shows whether it found the right ones.
 - A file that opens with the empty password is accepted, as SP1 design §7
   refuses only PDFs that *need* a password. Stamping such a file writes it
   without encryption. See D-0142.

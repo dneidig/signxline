@@ -10,7 +10,8 @@ pub enum PdfError {
     /// The file's encryption is invalid or of an unknown kind.
     #[error("the PDF's encryption is invalid or not supported")]
     UnsupportedEncryption,
-    /// The file can't be parsed, even after repair.
+    /// The file can't be parsed, even after repair, or pages or fields would be
+    /// missing.
     #[error("the file is not a readable PDF")]
     Malformed,
     /// The file parses but has no pages.

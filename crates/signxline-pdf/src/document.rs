@@ -9,7 +9,7 @@ use crate::geometry::Frame;
 use crate::text::{self, Limits};
 use crate::{
     AnchorMatch, AnchorQuery, FormField, Glyph, PageImage, PageInfo, PageText, PdfError,
-    RenderSize, anchor, form, render, rewrite,
+    RenderSize, anchor, form, page_tree, render, rewrite,
 };
 
 /// An open PDF with at least one page.
@@ -20,7 +20,10 @@ pub struct Document {
 
 impl Document {
     /// Opens a PDF. A broken cross-reference table is repaired when possible,
-    /// and an encrypted file is accepted when the empty password opens it.
+    /// and an encrypted file is accepted when the empty password opens it. One whose
+    /// page tree has a page that can't be opened with the others, or is damaged in
+    /// another way that could hide pages, is `Malformed`. A page tree that is too
+    /// large is `TooComplex`.
     pub fn open(bytes: Vec<u8>) -> Result<Document, PdfError> {
         guarded(|| {
             let pdf = Pdf::new(bytes).map_err(load_error)?;
@@ -36,10 +39,14 @@ impl Document {
             if pdf.pages().is_empty() {
                 return Err(PdfError::NoPages);
             }
-            Ok(Document {
+            let document = Document {
                 data: pdf.data().clone(),
                 pages: infos?,
-            })
+            };
+            // It can repair the list of objects, so it has a `Pdf` of its own. That
+            // one has the same pages.
+            page_tree::check(&document.read()?, form::Limits::default())?;
+            Ok(document)
         })
     }
 

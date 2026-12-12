@@ -140,7 +140,8 @@ impl fmt::Debug for ChoiceOption {
     }
 }
 
-/// What may be read from the form of one document. The limits don't bound the
+/// What may be read from the form of one document, or from its page tree, which
+/// uses only the last two. The limits don't bound the
 /// memory: a stream is decoded in full before its text is counted, and a small
 /// one can decode to far more than a limit.
 #[derive(Debug, Clone, Copy)]
@@ -152,7 +153,8 @@ pub(crate) struct Limits {
     /// that is read several times counts each time.
     pub(crate) list_bytes: usize,
     /// About how many bytes are parsed for the objects that are read: the
-    /// annotations, their parents, their entries and what list items refer to.
+    /// annotations, their parents, their entries and what list items refer to, or
+    /// the pages, the nodes above them and their lists.
     /// hayro parses an object again for each use, so one that many widgets or
     /// lists refer to counts each time. Only a dictionary that is referred to
     /// as a parent is kept and counts once, but its entries count for each widget.
@@ -399,8 +401,9 @@ fn searched_bytes(data: &[u8], length: Option<u32>, most: usize) -> usize {
     searched + end.unwrap_or(data.len())
 }
 
-/// Reads the objects of the form, and follows widgets to their parents.
-struct FieldTree<'a> {
+/// Reads the objects of the form and of the page tree, and follows widgets to their
+/// parents.
+pub(crate) struct FieldTree<'a> {
     xref: &'a XRef,
     file: &'a [u8],
     /// What is left of `Limits::object_bytes`.
@@ -413,7 +416,7 @@ struct FieldTree<'a> {
 }
 
 impl<'a> FieldTree<'a> {
-    fn new(pdf: &'a Pdf, limits: Limits) -> Self {
+    pub(crate) fn new(pdf: &'a Pdf, limits: Limits) -> Self {
         FieldTree {
             xref: pdf.xref(),
             file: pdf.data().as_ref(),
@@ -470,7 +473,10 @@ impl<'a> FieldTree<'a> {
 
     /// An item of an array, with `None` for a reference that leads nowhere. An
     /// item that is written in the array counts with it.
-    fn item(&mut self, item: MaybeRef<Object<'a>>) -> Result<Option<Object<'a>>, PdfError> {
+    pub(crate) fn item(
+        &mut self,
+        item: MaybeRef<Object<'a>>,
+    ) -> Result<Option<Object<'a>>, PdfError> {
         let id = match item {
             MaybeRef::Ref(id) => id,
             MaybeRef::NotRef(object) => return Ok(Some(object)),
@@ -485,7 +491,7 @@ impl<'a> FieldTree<'a> {
 
     /// The dictionary that a reference leads to. It is read as one and not as any
     /// object: hayro then also gives the dictionary of a damaged stream.
-    fn dict(&mut self, id: ObjRef) -> Result<Option<Dict<'a>>, PdfError> {
+    pub(crate) fn dict(&mut self, id: ObjRef) -> Result<Option<Dict<'a>>, PdfError> {
         let dict = self.xref.get::<Dict<'a>>(id.into());
         self.charge(dict.as_ref().map_or(0, |dict| dict.data().len()))?;
         Ok(dict)
@@ -497,7 +503,7 @@ impl<'a> FieldTree<'a> {
     /// objects, when it reads any type of object. Later reads use the repaired list
     /// too, as after any other repair. It can hold an older version of an object
     /// that was updated in a stream.
-    fn dict_or_other(&mut self, id: ObjRef) -> Result<Option<Object<'a>>, PdfError> {
+    pub(crate) fn dict_or_other(&mut self, id: ObjRef) -> Result<Option<Object<'a>>, PdfError> {
         match self.dict(id)? {
             Some(dict) => Ok(Some(Object::Dict(dict))),
             None => self.item(MaybeRef::Ref(id)),
@@ -520,7 +526,11 @@ impl<'a> FieldTree<'a> {
 
     /// The entry of a dictionary. One that is written in the dictionary is parsed
     /// each time too, so it counts like one that is referred to.
-    fn own(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Object<'a>>, PdfError> {
+    pub(crate) fn own(
+        &mut self,
+        dict: &Dict<'a>,
+        key: &str,
+    ) -> Result<Option<Object<'a>>, PdfError> {
         // First, so that a wrong offset is noticed here too.
         let as_dict = dict.get::<Dict<'a>>(key);
         let entry = dict.get::<Object<'a>>(key);

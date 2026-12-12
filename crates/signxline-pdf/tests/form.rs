@@ -741,27 +741,6 @@ fn references_to_a_number_or_null_do_not_hide_others() {
     }
 }
 
-/// Where the entry of an object in use starts in the cross-reference table.
-#[track_caller]
-fn table_entry(bytes: &[u8], id: lopdf::ObjectId) -> usize {
-    let table = bytes.windows(6).rposition(|window| window == b"\nxref\n");
-    let table = table.expect("the table") + 6;
-    let first = bytes[table..].iter().position(|byte| *byte == b'\n');
-    let first = table + first.expect("the first entry") + 1;
-    assert!(bytes[table..].starts_with(b"0 "), "not one section");
-    let entry = first + 20 * id.0 as usize;
-    assert_eq!(bytes[entry + 17], b'n');
-    entry
-}
-
-/// Gives the second object the offset of the first one.
-#[track_caller]
-fn copy_offset(bytes: &mut [u8], from: lopdf::ObjectId, to: lopdf::ObjectId) {
-    let from = table_entry(bytes, from);
-    let to = table_entry(bytes, to);
-    bytes.copy_within(from..from + 10, to);
-}
-
 /// The offset of the widget leads to a number. hayro only notices that when it
 /// doesn't look for a dictionary.
 #[test]
@@ -773,7 +752,7 @@ fn widget_with_the_offset_of_a_number_is_read() {
         add_field(&mut doc, 1, field)
     });
     let mut bytes = common::save_classic(doc);
-    copy_offset(&mut bytes, number, widget);
+    common::copy_offset(&mut bytes, number, widget);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");
@@ -792,7 +771,7 @@ fn parent_with_the_offset_of_a_number_is_read() {
         add_field(&mut doc, 1, field);
     }
     let mut bytes = common::save_classic(doc);
-    copy_offset(&mut bytes, number, parent);
+    common::copy_offset(&mut bytes, number, parent);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");
@@ -811,8 +790,8 @@ fn parent_found_by_a_late_repair_is_read() {
         add_field(&mut doc, 1, field)
     });
     let mut bytes = common::save_classic(doc);
-    copy_offset(&mut bytes, number, second);
-    let entry = table_entry(&bytes, parent);
+    common::copy_offset(&mut bytes, number, second);
+    let entry = common::table_entry(&bytes, parent);
     bytes[entry + 17] = b'f';
 
     let doc = Document::open(bytes).expect("the file must open");
@@ -836,7 +815,7 @@ fn subtype_and_place_with_the_offset_of_a_number_are_read() {
         let field = doc.get_dictionary_mut(widget).expect("the field");
         field.set(key, value);
         let mut bytes = common::save_classic(doc);
-        copy_offset(&mut bytes, number, value);
+        common::copy_offset(&mut bytes, number, value);
 
         let doc = Document::open(bytes).expect("the file must open");
         let fields = doc.form_fields().expect("the fields");
@@ -858,7 +837,7 @@ fn entry_with_the_offset_of_a_damaged_stream_is_read() {
     let mark = mark.expect("the stream");
     let end = bytes[mark..].windows(9).position(|w| w == b"endstream");
     bytes[mark + end.expect("its end")] = b'X';
-    copy_offset(&mut bytes, stream, value);
+    common::copy_offset(&mut bytes, stream, value);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");
@@ -875,7 +854,7 @@ fn corner_with_the_offset_of_a_name_is_read() {
     let expected = fields(doc.clone());
     assert_eq!(expected.len(), 1);
     let mut bytes = common::save_classic(doc);
-    copy_offset(&mut bytes, name, corner);
+    common::copy_offset(&mut bytes, name, corner);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");
@@ -892,7 +871,7 @@ fn appearances_with_the_offset_of_a_number_are_read() {
     let entries = dictionary! { "FT" => "Btn", "AP" => appearances };
     add_field(&mut doc, 1, entries);
     let mut bytes = common::save_classic(doc);
-    copy_offset(&mut bytes, number, appearances);
+    common::copy_offset(&mut bytes, number, appearances);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");

@@ -218,11 +218,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   that needs a password, or uses unknown encryption, is refused. A damaged
   file is accepted if the parser can rebuild it and the file can also be
   rewritten, because stamping and sealing need that. Opening a file checks
-  only the first. Plan 1.4b has to check the second when it prepares the
-  file, by trying a stamp (Plan 1.4 design §13).
+  only the first. It is refused if its page tree shows that a page is
+  missing or in the wrong place, as after a wrong offset. Plan 1.4b has to
+  check the second when it prepares the file, by trying a stamp (Plan 1.4
+  design §13).
 - **Rationale:** Such a PDF can be read by anyone who has it, and the sender
   has chosen to send it for signature. A stamped or sealed file can't keep
-  the old encryption without its owner's key.
+  the old encryption without its owner's key. Nobody would notice a page that
+  is missing from a contract without an error.
 
 ## D-0143: The look of the envelope-ID stamp
 

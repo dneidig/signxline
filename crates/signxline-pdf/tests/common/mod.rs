@@ -345,3 +345,24 @@ pub fn save_modern(mut doc: Document) -> Vec<u8> {
     doc.save_modern(&mut bytes).expect("save");
     bytes
 }
+
+/// Where the entry of an object in use starts in the cross-reference table.
+#[track_caller]
+pub fn table_entry(bytes: &[u8], id: ObjectId) -> usize {
+    let table = bytes.windows(6).rposition(|window| window == b"\nxref\n");
+    let table = table.expect("the table") + 6;
+    let first = bytes[table..].iter().position(|byte| *byte == b'\n');
+    let first = table + first.expect("the first entry") + 1;
+    assert!(bytes[table..].starts_with(b"0 "), "not one section");
+    let entry = first + 20 * id.0 as usize;
+    assert_eq!(bytes[entry + 17], b'n');
+    entry
+}
+
+/// Gives the second object the offset of the first one.
+#[track_caller]
+pub fn copy_offset(bytes: &mut [u8], from: ObjectId, to: ObjectId) {
+    let from = table_entry(bytes, from);
+    let to = table_entry(bytes, to);
+    bytes.copy_within(from..from + 10, to);
+}

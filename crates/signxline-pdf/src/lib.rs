@@ -17,6 +17,7 @@ mod document;
 mod error;
 mod form;
 mod geometry;
+mod page_tree;
 mod render;
 mod rewrite;
 mod text;

@@ -69,6 +69,194 @@ fn no_pages_is_an_error() {
     assert_eq!(open_error(bytes), PdfError::NoPages);
 }
 
+/// Puts each of these pages below a node of its own.
+fn nested_tree(pages: usize) -> (lopdf::Document, Vec<lopdf::ObjectId>) {
+    let mut doc = common::document(&vec![Page::default(); pages]);
+    let root = common::page_tree(&doc);
+    let nodes: Vec<_> = doc
+        .page_iter()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|page| {
+            let kids = vec![Object::from(page)];
+            let node = doc.add_object(dictionary! {
+                "Type" => "Pages", "Parent" => root, "Count" => 1, "Kids" => kids,
+            });
+            let page = doc.get_dictionary_mut(page).expect("the page");
+            page.set("Parent", node);
+            node
+        })
+        .collect();
+    let kids: Vec<Object> = nodes.iter().map(|node| Object::from(*node)).collect();
+    let root = doc.get_dictionary_mut(root).expect("the root");
+    root.set("Kids", kids);
+    (doc, nodes)
+}
+
+/// Saves the file with the offset of a number for this object.
+fn save_with_wrong_offset(mut doc: lopdf::Document, id: lopdf::ObjectId) -> Vec<u8> {
+    let number = doc.add_object(7);
+    let mut bytes = common::save_classic(doc);
+    common::copy_offset(&mut bytes, number, id);
+    bytes
+}
+
+/// hayro passes over an object that isn't a dictionary, and the page would be
+/// missing without an error.
+#[test]
+fn page_with_the_offset_of_a_number_is_malformed() {
+    let (doc, nodes) = nested_tree(2);
+    assert_opens(common::save_classic(doc.clone()), 2);
+    let pages: Vec<_> = doc.page_iter().collect();
+    for id in [pages[0], pages[1], nodes[0], nodes[1]] {
+        let bytes = save_with_wrong_offset(doc.clone(), id);
+        assert_eq!(open_error(bytes), PdfError::Malformed, "{id:?}");
+    }
+}
+
+#[test]
+fn entry_of_a_page_node_with_the_offset_of_a_number_is_malformed() {
+    for key in ["Kids", "Type"] {
+        let (mut doc, nodes) = nested_tree(2);
+        let node = doc.get_dictionary_mut(nodes[0]).expect("the node");
+        let value = node.remove(key.as_bytes()).expect("the entry");
+        let value = doc.add_object(value);
+        let node = doc.get_dictionary_mut(nodes[0]).expect("the node");
+        node.set(key, value);
+        assert_opens(common::save_classic(doc.clone()), 2);
+        let bytes = save_with_wrong_offset(doc, value);
+        assert_eq!(open_error(bytes), PdfError::Malformed, "{key}");
+    }
+}
+
+/// Without the root of the tree, hayro searches the file for pages. It finds them
+/// in the order of the file, which isn't always theirs.
+#[test]
+fn pages_in_the_wrong_order_are_malformed() {
+    let mut doc = common::document(&[Page::default(), Page::default()]);
+    let tree = common::page_tree(&doc);
+    assert_opens(save_with_wrong_offset(doc.clone(), tree), 2);
+
+    let root = doc.get_dictionary_mut(tree).expect("the root");
+    let kids = root.get_mut(b"Kids").and_then(Object::as_array_mut);
+    kids.expect("the pages").reverse();
+    assert_opens(common::save_classic(doc.clone()), 2);
+    let bytes = save_with_wrong_offset(doc, tree);
+    assert_eq!(open_error(bytes), PdfError::Malformed);
+}
+
+/// hayro takes every dictionary with `/Contents` as a page when it searches the file.
+#[test]
+fn other_objects_among_the_pages_are_malformed() {
+    let mut doc = common::document(&[Page::default()]);
+    let note = dictionary! { "Subtype" => "Text", "Contents" => Object::string_literal("a") };
+    doc.add_object(note);
+    let tree = common::page_tree(&doc);
+    assert_opens(common::save_classic(doc.clone()), 1);
+    let bytes = save_with_wrong_offset(doc, tree);
+    assert_eq!(open_error(bytes), PdfError::Malformed);
+}
+
+/// hayro takes this for a cycle and doesn't notice the wrong offset.
+#[test]
+fn kids_with_the_offset_of_their_node_are_malformed() {
+    let (mut doc, nodes) = nested_tree(2);
+    let node = doc.get_dictionary_mut(nodes[0]).expect("the node");
+    let kids = node.remove(b"Kids").expect("the kids");
+    let kids = doc.add_object(kids);
+    let node = doc.get_dictionary_mut(nodes[0]).expect("the node");
+    node.set("Kids", kids);
+    let mut bytes = common::save_classic(doc);
+    assert_opens(bytes.clone(), 2);
+    common::copy_offset(&mut bytes, nodes[0], kids);
+    assert_eq!(open_error(bytes), PdfError::Malformed);
+}
+
+/// hayro finds the first page only after the wrong offset in the second one.
+#[test]
+fn page_found_by_a_late_repair_is_malformed() {
+    let mut doc = common::document(&[Page::default(), Page::default()]);
+    let kind = doc.add_object(Object::from("Page"));
+    common::page_mut(&mut doc, 2).set("Type", kind);
+    let first = doc.page_iter().next().expect("a page");
+    let mut bytes = save_with_wrong_offset(doc, kind);
+    let entry = common::table_entry(&bytes, first);
+    bytes[entry + 17] = b'f';
+    assert_eq!(open_error(bytes), PdfError::Malformed);
+}
+
+/// The second page is in an object stream. With the offset of another object for
+/// that stream, hayro finds nothing in it.
+#[test]
+fn page_in_an_object_stream_with_a_wrong_offset_is_malformed() {
+    let file = |wrong: bool| {
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let page = "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>";
+        let stream = format!("5 0 {page}");
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Count 2/Kids[3 0 R 5 0 R]>>".to_string(),
+            page.to_string(),
+            format!(
+                "<</Type/ObjStm/N 1/First 4/Length {}>>stream\n{stream}\nendstream",
+                stream.len()
+            ),
+        ];
+        let mut offsets = Vec::new();
+        for (number, object) in (1..).zip(objects) {
+            offsets.push(bytes.len());
+            bytes.extend(format!("{number} 0 obj\n{object}\nendobj\n").bytes());
+        }
+        if wrong {
+            offsets[3] = offsets[2];
+        }
+        let table = bytes.len();
+        offsets.push(table);
+        // Objects 0 to 6. The fifth is the first one in the stream, the sixth is
+        // this table.
+        let mut entries = vec![0, 0, 0, 0];
+        for (number, offset) in (1..).zip(offsets) {
+            if number == 5 {
+                entries.extend([2, 0, 4, 0]);
+            }
+            let offset = u16::try_from(offset).expect("a small file").to_be_bytes();
+            entries.extend([1, offset[0], offset[1], 0]);
+        }
+        let dict = "/Type/XRef/Size 7/W[1 2 1]/Root 1 0 R/Length 28";
+        bytes.extend(format!("6 0 obj\n<<{dict}>>stream\n").bytes());
+        bytes.extend(entries);
+        bytes.extend(format!("\nendstream\nendobj\nstartxref\n{table}\n%%EOF").bytes());
+        bytes
+    };
+    assert_opens(file(false), 2);
+    assert_eq!(open_error(file(true)), PdfError::Malformed);
+}
+
+/// It could be a page whose reference is damaged.
+#[test]
+fn other_objects_in_the_page_tree_are_malformed() {
+    let open = |by_reference: bool, value: Object| {
+        let mut doc = common::document(&[Page::default(), Page::default()]);
+        let item = if by_reference {
+            doc.add_object(value).into()
+        } else {
+            value
+        };
+        let tree = common::page_tree(&doc);
+        let root = doc.get_dictionary_mut(tree).expect("the root");
+        let kids = root.get_mut(b"Kids").and_then(Object::as_array_mut);
+        kids.expect("the pages").insert(1, item);
+        Document::open(common::save_classic(doc)).map(|doc| doc.pages().len())
+    };
+    for by_reference in [false, true] {
+        assert_eq!(open(by_reference, Object::Null), Ok(2));
+        assert_eq!(open(by_reference, 7.into()), Err(PdfError::Malformed));
+        let list = Object::Array(Vec::new());
+        assert_eq!(open(by_reference, list), Err(PdfError::Malformed));
+    }
+    assert_eq!(open(false, Object::Reference((999, 0))), Ok(2));
+}
+
 #[test]
 fn password_required() {
     let mut doc = common::document(&[Page::default()]);

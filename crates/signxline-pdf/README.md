@@ -49,12 +49,14 @@ document, so they can be logged.
 
 - A file that needs a password is refused. One that opens with the empty
   password is accepted, and files written from it aren't encrypted.
-- A damaged file opens if hayro can repair it. It can still be impossible to
-  write again (`CannotRewrite`): the written file is compared with the
-  original, and nothing may be lost or changed without being asked for. So
-  try to write a file before you depend on it.
-- A document with too many glyphs or fields, or too much text or page content,
-  is `TooComplex`. Results are never cut short.
+- A damaged file opens if hayro can repair it. One whose page tree shows that
+  pages are missing or in the wrong order is refused (`Malformed`), but not all
+  damage can be noticed. The file can still be impossible to write again
+  (`CannotRewrite`): the written file is compared with the original, and
+  nothing may be lost or changed without being asked for. So try to write a
+  file before you depend on it.
+- A document with too many glyphs or fields, too much text or page content, or
+  a page tree that is too large, is `TooComplex`. Results are never cut short.
 
 ## Untrusted files
 
