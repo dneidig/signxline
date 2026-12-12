@@ -8,7 +8,7 @@
 pub mod built;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::panic;
@@ -28,9 +28,9 @@ const THREADS: usize = 2;
 pub const PREAMBLE: &str = "\
 # The PDF corpus. Made by the example corpus_outcomes, which keeps the notes.
 # No file of the fetched sets is in this repository.
-set\tpath\tsha256\tsource\tlicence\tread\trewrite\tnote
+set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfound\tnote
 ";
-const HEADER: &str = "set\tpath\tsha256\tsource\tlicence\tread\trewrite\tnote";
+const HEADER: &str = "set\tpath\tsha256\tsource\tlicence\tread\trewrite\tfound\tnote";
 
 pub const BUILT: &str = "built";
 pub const MUTATED: &str = "mutated";
@@ -58,9 +58,11 @@ const OUTCOMES: [&str; 11] = [
 ];
 const OK: &str = "ok";
 const INTERNAL: &str = "Internal";
-/// The outcome of rewriting a file that doesn't open, and the SHA-256 of a file
-/// that is made in code.
+/// The outcome of rewriting and what was found in a file that doesn't open, and
+/// the SHA-256 of a file that is made in code.
 const NONE: &str = "-";
+/// The keys of what was found in a file that opens, in their order.
+const FOUND: [&str; 6] = ["pages", "chars", "anchors", "fields", "signed", "render"];
 
 /// A repository that files are fetched from. The fetch script has the same
 /// commits, and checks that the manifest has them, too.
@@ -163,8 +165,19 @@ impl Line {
 
     fn parse(line: &str) -> Result<Line, String> {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [set, path, sha256, source, licence, read, rewrite, note] = fields[..] else {
-            return Err(format!("{} columns instead of 8", fields.len()));
+        let [
+            set,
+            path,
+            sha256,
+            source,
+            licence,
+            read,
+            rewrite,
+            found,
+            note,
+        ] = fields[..]
+        else {
+            return Err(format!("{} columns instead of 9", fields.len()));
         };
         let line = Line {
             set: set.into(),
@@ -175,6 +188,7 @@ impl Line {
             expected: Outcomes {
                 read: read.into(),
                 rewrite: rewrite.into(),
+                found: found.into(),
             },
             note: note.into(),
         };
@@ -230,6 +244,7 @@ impl fmt::Display for Line {
             &self.licence,
             &self.expected.read,
             &self.expected.rewrite,
+            &self.expected.found,
             &self.note,
         ];
         f.write_str(&fields.map(String::as_str).join("\t"))
@@ -260,6 +275,34 @@ pub fn read_manifest() -> Result<Vec<Line>, String> {
     let path = corpus_folder().join("manifest.tsv");
     let text = fs::read_to_string(&path).map_err(|error| describe(&path, &error))?;
     parse_manifest(&text)
+}
+
+/// The notes of the manifest of the repository, by set and path. Only the first
+/// two columns and the last one are read, so a manifest with other columns in
+/// between keeps its notes when it is made again.
+pub fn read_notes() -> Result<BTreeMap<(String, String), String>, String> {
+    let path = corpus_folder().join("manifest.tsv");
+    let text = fs::read_to_string(&path).map_err(|error| describe(&path, &error))?;
+    let lines = text.lines().zip(1..);
+    let mut lines = lines.filter(|(line, _)| !line.starts_with('#'));
+    if lines
+        .next()
+        .is_none_or(|(line, _)| !line.starts_with("set\tpath\t"))
+    {
+        return Err("the header of the manifest is missing".into());
+    }
+    let mut notes = BTreeMap::new();
+    for (line, number) in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [set, path, .., note] = fields[..] else {
+            return Err(format!("line {number}: {} columns", fields.len()));
+        };
+        let key = (set.to_string(), path.to_string());
+        if notes.insert(key, note.to_string()).is_some() {
+            return Err(format!("line {number}: the file is listed twice"));
+        }
+    }
+    Ok(notes)
 }
 
 fn corpus_folder() -> PathBuf {
@@ -374,6 +417,13 @@ pub struct Outcomes {
     pub read: String,
     /// `-` if the file doesn't open.
     pub rewrite: String,
+    /// What reading found, `-` if the file doesn't open. Otherwise the parts
+    /// `pages=`, `chars=`, `anchors=`, `fields=`, `signed=` and `render=`, in
+    /// this order and separated by spaces, for example `pages=2 chars=118
+    /// anchors=1 fields=0 signed=no render=480x621`. A part whose operation
+    /// failed has the name of the error as its value, as in
+    /// `render=ImageTooLarge`. See `read` for what is counted.
+    pub found: String,
 }
 
 impl Outcomes {
@@ -387,33 +437,132 @@ impl Outcomes {
         if !is_unopened && !OUTCOMES.contains(&self.rewrite.as_str()) {
             return Err(format!("bad outcome of rewriting: {:?}", self.rewrite));
         }
+        // Only a file that opens has been read.
+        match (is_unopened, self.found == NONE) {
+            (true, true) => Ok(()),
+            (true, false) => Err(format!(
+                "found something in a file that doesn't open: {:?}",
+                self.found
+            )),
+            (false, true) => Err("found nothing in a file that opens".into()),
+            (false, false) => self.check_found(),
+        }
+    }
+
+    /// Whether `found` has its parts in their order, each with a value of its
+    /// kind or the name of an error, and whether its first error is the outcome
+    /// of reading.
+    fn check_found(&self) -> Result<(), String> {
+        let bad = || Err(format!("bad findings: {:?}", self.found));
+        let parts: Vec<&str> = self.found.split(' ').collect();
+        if parts.len() != FOUND.len() {
+            return bad();
+        }
+        let mut errors = Vec::new();
+        for (part, key) in parts.into_iter().zip(FOUND) {
+            let Some((_, value)) = part.split_once('=').filter(|(left, _)| *left == key) else {
+                return bad();
+            };
+            let is_found = match key {
+                "signed" => value == "yes" || value == "no",
+                "render" => value
+                    .split_once('x')
+                    .is_some_and(|(width, height)| is_number(width) && is_number(height)),
+                _ => is_number(value),
+            };
+            if is_found {
+                continue;
+            }
+            // The page count is known when the file opens.
+            if key == "pages" || value == OK || !OUTCOMES.contains(&value) {
+                return bad();
+            }
+            errors.push(value);
+        }
+        let first_error = errors.first().copied().unwrap_or(OK);
+        if first_error != self.read {
+            return Err(format!(
+                "the outcome of reading is {:?}, but the first error found is {first_error:?}",
+                self.read
+            ));
+        }
         Ok(())
     }
+}
+
+/// Whether a value is a count: decimal digits only.
+fn is_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Opens a file, reads it in every way and rewrites it. An error doesn't end
 /// this, so a panic is noticed in any step.
 pub fn examine(line: &Line, bytes: Vec<u8>) -> Outcomes {
     without_panic_messages(line, || match Document::open(bytes) {
-        Ok(doc) => Outcomes {
-            read: read(&doc),
-            rewrite: rewrite(&doc),
-        },
+        Ok(doc) => {
+            let (read, found) = read(&doc);
+            Outcomes {
+                read,
+                rewrite: rewrite(&doc),
+                found,
+            }
+        }
         Err(error) => Outcomes {
             read: name(&error),
             rewrite: NONE.into(),
+            found: NONE.into(),
         },
     })
 }
 
-fn read(doc: &Document) -> String {
-    outcome(&[
-        doc.text().map(drop),
-        doc.find_anchors(&[AnchorQuery::new(ANCHOR)]).map(drop),
-        doc.form_fields().map(drop),
-        doc.has_signatures().map(drop),
-        doc.render(1, RenderSize::Width(480)).map(drop),
-    ])
+/// Reads the file in every way. Returns the outcome and what was found, as
+/// `Outcomes` has them. `chars` counts the characters of the glyphs' text of
+/// all pages as `Document::text` returns it: a glyph without known text is one
+/// U+FFFD, and nothing is added between glyphs or pages. `anchors` counts the
+/// matches of `ANCHOR`, and `render` is the size of page 1 at a width of 480.
+fn read(doc: &Document) -> (String, String) {
+    let reads = [
+        tried("chars", doc.text(), |pages| {
+            let glyphs = pages.iter().flat_map(|page| &page.glyphs);
+            let chars = glyphs.map(|glyph| glyph.text.chars().count());
+            chars.sum::<usize>().to_string()
+        }),
+        tried(
+            "anchors",
+            doc.find_anchors(&[AnchorQuery::new(ANCHOR)]),
+            |found| found.iter().map(Vec::len).sum::<usize>().to_string(),
+        ),
+        tried("fields", doc.form_fields(), |fields| {
+            fields.len().to_string()
+        }),
+        tried("signed", doc.has_signatures(), |signed| {
+            String::from(if signed { "yes" } else { "no" })
+        }),
+        tried("render", doc.render(1, RenderSize::Width(480)), |image| {
+            format!("{}x{}", image.width, image.height)
+        }),
+    ];
+    let (results, parts): (Vec<_>, Vec<_>) = reads.into_iter().unzip();
+    let mut found = vec![format!("pages={}", doc.pages().len())];
+    found.extend(parts);
+    (outcome(&results), found.join(" "))
+}
+
+/// Whether an operation failed, and what it found as `key=value`. If it failed,
+/// the value is the name of the error. The result itself isn't kept, so a large
+/// one is dropped at once.
+fn tried<T>(
+    key: &str,
+    result: Result<T, PdfError>,
+    value: impl FnOnce(T) -> String,
+) -> (Result<(), PdfError>, String) {
+    match result {
+        Ok(found) => (Ok(()), format!("{key}={}", value(found))),
+        Err(error) => {
+            let part = format!("{key}={}", name(&error));
+            (Err(error), part)
+        }
+    }
 }
 
 fn rewrite(doc: &Document) -> String {
@@ -515,8 +664,14 @@ pub fn differences(
             let problem = match load(line).map(|bytes| examine(line, bytes)) {
                 Ok(actual) if actual == line.expected => continue,
                 Ok(actual) => format!(
-                    "read: expected {}, got {}; rewrite: expected {}, got {}",
-                    line.expected.read, actual.read, line.expected.rewrite, actual.rewrite
+                    "read: expected {}, got {}; rewrite: expected {}, got {}; \
+                     found: expected {}, got {}",
+                    line.expected.read,
+                    actual.read,
+                    line.expected.rewrite,
+                    actual.rewrite,
+                    line.expected.found,
+                    actual.found
                 ),
                 Err(error) => error,
             };

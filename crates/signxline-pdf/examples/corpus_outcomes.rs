@@ -1,6 +1,6 @@
 //! Prints the manifest of the PDF corpus, with the outcomes that the library
-//! gives now. The notes of the present manifest are kept. The files must have
-//! been fetched.
+//! gives now and what it found in each file. The notes of the present manifest
+//! are kept. The files must have been fetched.
 //!
 //! Write the output to another file and then move it: the shell empties the
 //! manifest before its notes are read.
@@ -13,7 +13,6 @@ mod common;
 #[path = "../tests/corpus_support/mod.rs"]
 mod corpus_support;
 
-use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use corpus_support::{ANCHOR, BUILT, Line, MUTATED, PREAMBLE};
@@ -37,11 +36,8 @@ fn main() -> ExitCode {
 }
 
 fn print_manifest() -> Result<(), String> {
-    let present = corpus_support::read_manifest()?;
-    let notes: BTreeMap<_, _> = present
-        .into_iter()
-        .map(|line| ((line.set, line.path), line.note))
-        .collect();
+    // Only the notes are taken, so a manifest with older columns keeps them.
+    let notes = corpus_support::read_notes()?;
 
     let mut files: Vec<(Line, Option<Vec<u8>>)> = Vec::new();
     let sets = [

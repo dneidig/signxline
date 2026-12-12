@@ -557,9 +557,14 @@ draws the values first, is 1.6's.
 
 `crates/signxline-pdf/corpus/manifest.tsv` has one line per file: set, path,
 SHA-256 (fetched files only), source repository and commit, licence, two
-expected outcomes and a note. One outcome is for reading and one for
-rewriting. Each is `ok` or an error variant. The second is `-` for a file that
-doesn't open.
+expected outcomes, what reading found, and a note. One outcome is for reading
+and one for rewriting. Each is `ok` or an error variant. The second is `-` for
+a file that doesn't open. What reading found is `-` for a file that doesn't
+open, and otherwise the page count, the number of characters of the text, the
+number of `/sn1/` matches, the number of form fields, whether there is a
+signature and the size of page 1 rendered at a width of 480, for example
+`pages=2 chars=118 anchors=1 fields=0 signed=no render=480x621`. An operation
+that fails gives the name of its error in place of its value.
 
 | Set | Files | Source | In the repository |
 |---|---:|---|---|
