@@ -436,7 +436,8 @@ the top from §6.2. 1.4b needs `last` for `anchorHorizontalAlignment`.
 `form_fields` walks each page's widget annotations and, from each one, its
 `/Parent` chain for inherited keys. A field with no widget has no position
 and is left out. A parent chain is followed for at most 32 steps, and a
-cycle ends it.
+cycle ends it. A number, name or string written in the list of annotations is
+`Malformed`, because it can be what is left of a damaged reference.
 
 ```rust
 pub struct FormField {

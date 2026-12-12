@@ -132,7 +132,7 @@ impl Document {
     /// often, and very many references that lead nowhere, are `TooComplex` too. One
     /// with a list of fields or choices that can't be read to its end is
     /// `Malformed`, and so is one whose annotations aren't a list, or are a list
-    /// that holds another one or a whole stream.
+    /// that holds another one, a whole stream, a number, a name or a string.
     pub fn form_fields(&self) -> Result<Vec<FormField>, PdfError> {
         guarded(|| form::read(&self.read()?, form::Limits::default()))
     }

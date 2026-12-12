@@ -490,7 +490,6 @@ fn unusable_widgets_are_left_out() {
     // Entries that can't be read don't hide the ones after them.
     common::add_annotation(&mut doc, 1, Object::Reference((9999, 0)));
     common::add_annotation(&mut doc, 1, Object::Null);
-    common::add_annotation(&mut doc, 1, 7);
     add_field(
         &mut doc,
         1,
@@ -499,6 +498,20 @@ fn unusable_widgets_are_left_out() {
     // A field without a name is still a field.
     add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
     assert_eq!(names(&fields(doc)), ["a", ""]);
+}
+
+/// `12 0` without its `R` is two numbers. The widget that it referred to would be
+/// missing without an error.
+#[test]
+fn other_objects_in_the_annotations_are_an_error() {
+    for item in [Object::from(7), "Name".into(), string("text")] {
+        let mut doc = one_page();
+        add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
+        common::add_annotation(&mut doc, 1, item.clone());
+        let doc = Document::open(common::save_classic(doc)).expect("the file must open");
+        let result = doc.form_fields().map(|fields| fields.len());
+        assert_eq!(result, Err(PdfError::Malformed), "{item:?}");
+    }
 }
 
 #[test]

@@ -574,7 +574,8 @@ impl<'a> FieldTree<'a> {
     }
 
     /// Returns `None` for an item that isn't a widget. Another list is an error,
-    /// or a widget in it would be missing without one. One that can't be read is
+    /// or a widget in it would be missing without one. So is a number, a name or a
+    /// string that is written in the list. One that can't be read is
     /// passed over: hayro returns the same for it as for a missing object.
     fn widget(
         &mut self,
@@ -590,6 +591,10 @@ impl<'a> FieldTree<'a> {
             Some(Object::Stream(stream)) if id.is_some() => stream.dict().clone(),
             // A stream can't be written in a list, and can hide items after it.
             Some(Object::Array(_) | Object::Stream(_)) => return Err(PdfError::Malformed),
+            // A damaged reference is read as numbers.
+            Some(Object::Number(_) | Object::Name(_) | Object::String(_)) if id.is_none() => {
+                return Err(PdfError::Malformed);
+            }
             _ => return Ok(None),
         };
         // Read as any object, so that a wrong offset is noticed.
