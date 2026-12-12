@@ -521,6 +521,14 @@ for 30 days.
 Nothing is public as a release before you publish the draft. So every run can
 be started again, or dropped.
 
+Each job has a time limit: two hours for `build-macos`, where Apple can take
+long to notarise, and one hour for the others. If GitHub stopped a job at its
+limit, start it again. If that was the job `draft`, first look for an
+unfinished draft on the page of the releases, and delete it. If
+`build-macos` needs more time again and again, raise `timeout-minutes` in
+`desktop-release.yml` and in `apps/desktop/release/workflows.test.mjs` with a
+pull request. The new limit holds for tags on commits that have it.
+
 **Job `check`**
 
 - **`the tag is "…", expected desktop-v…`:** the tag isn't the version in

@@ -7,16 +7,16 @@ on:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
-      # With the release workflows, because a test reads them.
-      - .github/workflows/desktop*.yml
+      # All workflows, also new ones, because a test reads them.
+      - .github/workflows/**
   push:
     branches: [main]
     paths:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
-      # With the release workflows, because a test reads them.
-      - .github/workflows/desktop*.yml
+      # All workflows, also new ones, because a test reads them.
+      - .github/workflows/**
 
 permissions:
   contents: read
@@ -32,6 +32,7 @@ defaults:
 jobs:
   checks:
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,6 +53,7 @@ jobs:
 
   deny:
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,6 +75,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -146,6 +149,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:

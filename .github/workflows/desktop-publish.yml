@@ -10,7 +10,7 @@ on:
 
 permissions: {}
 
-# One run at a time. A run that has started is never stopped, because it may just be
+# One run at a time. A newer run never stops one that has started, because it may just be
 # replacing a file. Releases of the server have a group of their own: GitHub keeps only one
 # waiting run per group, and theirs would push out that of a desktop release.
 concurrency:

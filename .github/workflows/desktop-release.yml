@@ -23,7 +23,7 @@ on:
 
 permissions: {}
 
-# One run at a time for each tag. A run that has started is never stopped.
+# One run at a time for each tag. A newer run never stops one that has started.
 concurrency:
   group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
@@ -43,6 +43,7 @@ defaults:
 jobs:
   check:
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -78,6 +79,7 @@ jobs:
   build-linux:
     needs: check
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -148,6 +150,8 @@ jobs:
   build-macos:
     needs: check
     runs-on: macos-latest
+    # Apple notarises twice in this job, the app and the disk image, and can take long.
+    timeout-minutes: 120
     environment: desktop-macos
     permissions:
       contents: read
@@ -303,6 +307,7 @@ jobs:
   build-windows:
     needs: check
     runs-on: windows-latest
+    timeout-minutes: 60
     environment: desktop-windows
     permissions:
       contents: read
@@ -398,6 +403,7 @@ jobs:
   sign-updates:
     needs: [check, build-linux, build-macos, build-windows]
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     environment: desktop-update-key
     permissions:
       contents: read
@@ -506,6 +512,7 @@ jobs:
     # The builds too, because their hashes are only there for a job that names them.
     needs: [check, build-linux, build-macos, build-windows, sign-updates]
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     permissions:
       contents: write
     env:

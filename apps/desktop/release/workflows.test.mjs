@@ -426,9 +426,9 @@ rule("only_known_keys_are_used", (workflows) => {
 
 rule("workflows_start_only_when_they_should", ({ DESKTOP, RELEASE, PUBLISH }) => {
   assert.deepEqual(Object.keys(DESKTOP.on), ["pull_request", "push"]);
-  // A change of the other two must start this test.
+  // A change of any workflow must start this test, because it reads all of them.
   for (const { paths } of Object.values(DESKTOP.on)) {
-    assert.ok(paths.includes(".github/workflows/desktop*.yml"));
+    assert.ok(paths.includes(".github/workflows/**"));
   }
   assert.deepEqual(RELEASE.on, { push: { tags: ["desktop-v*"] } });
   assert.deepEqual(PUBLISH.on, { release: { types: ["published"] } });
@@ -493,6 +493,14 @@ rule("jobs_run_only_on_these_computers", ({ DESKTOP, RELEASE, PUBLISH }) => {
     draft: "ubuntu-22.04",
   });
   assert.deepEqual(runners(PUBLISH), { publish: "ubuntu-22.04" });
+});
+
+rule("jobs_have_a_time_limit", (workflows) => {
+  // Without one, GitHub stops a job that hangs only after six hours.
+  for (const { where, file, name, job } of listJobs(workflows)) {
+    const minutes = file === "RELEASE" && name === "build-macos" ? "120" : "60";
+    assert.equal(job["timeout-minutes"], minutes, where);
+  }
 });
 
 // With `bash`, GitHub ends a step at the first error. With any other text for it, it doesn't.
@@ -835,6 +843,7 @@ const uploadOf = (name, folder) => `
 
 const CHECK_JOB = `
 runs-on: ubuntu-22.04
+timeout-minutes: 60
 permissions:
   contents: read
 outputs:
@@ -870,6 +879,7 @@ steps:
 const SIGN_JOB = `
 needs: [check, build-linux, build-macos, build-windows]
 runs-on: ubuntu-22.04
+timeout-minutes: 60
 environment: desktop-update-key
 permissions:
   contents: read
@@ -930,6 +940,7 @@ ${DOWNLOAD_BUILDS}
 const DRAFT_JOB = `
 needs: [check, build-linux, build-macos, build-windows, sign-updates]
 runs-on: ubuntu-22.04
+timeout-minutes: 60
 permissions:
   contents: write
 env:
@@ -1029,6 +1040,7 @@ const NOTICES = `
 const LINUX_JOB = `
 needs: check
 runs-on: ubuntu-22.04
+timeout-minutes: 60
 permissions:
   contents: read
 outputs:
@@ -1071,6 +1083,7 @@ ${TOOLCHAIN}${NOTICES}
 const MACOS_JOB = `
 needs: check
 runs-on: macos-latest
+timeout-minutes: 120
 environment: desktop-macos
 permissions:
   contents: read
@@ -1185,6 +1198,7 @@ steps:${START}
 const WINDOWS_JOB = `
 needs: check
 runs-on: windows-latest
+timeout-minutes: 60
 environment: desktop-windows
 permissions:
   contents: read
@@ -1576,6 +1590,7 @@ function cut(start, end) {
 const SIGN_LOOP = "          for file in \\\n";
 const SIGN_STEPS = "      - name: Install Tauri's command line\n";
 const SIGN_HEAD = "  sign-updates:\n    needs: [check, build-linux, build-macos, build-windows]\n";
+const SIGN_LIMIT = `${SIGN_HEAD}    runs-on: ubuntu-22.04\n    timeout-minutes: 60\n`;
 const SIGN_OUTPUTS =
   "      exe: ${{ steps.hashes.outputs.exe }}\n      deb: ${{ steps.hashes.outputs.deb }}\n";
 const CODESIGN = 'codesign --verify --deep --strict --verbose=2 "$app"\n';
@@ -1717,8 +1732,8 @@ const CHANGES = {
   ],
   "the update key without its environment": [
     replace(
-      `${SIGN_HEAD}    runs-on: ubuntu-22.04\n    environment: desktop-update-key\n`,
-      `${SIGN_HEAD}    runs-on: ubuntu-22.04\n`,
+      `${SIGN_LIMIT}    environment: desktop-update-key\n`,
+      SIGN_LIMIT,
     ),
     "rights_and_environments_are_those_of_the_spec",
   ],
@@ -1774,6 +1789,23 @@ test("hidden_line_ends_are_noticed", () => {
   // This one is harmless, and only in the older file.
   const section = replace("(spec 7.3)", "(spec \u00a77.3)");
   assertNoticed(PUBLISH_FILE, section, "only_plain_characters_are_used", "a sign");
+});
+
+test("changes_of_the_checks_are_noticed", () => {
+  const file = "desktop.yml";
+  const start = "workflows_start_only_when_they_should";
+  const limit = "jobs_have_a_time_limit";
+  // Each text is there for pull requests and for pushes, so only the first one is changed.
+  const first = (from, to) => (text) => {
+    assert.ok(text.includes(from), from);
+    return text.replace(from, () => to);
+  };
+  const all = "      - .github/workflows/**\n";
+  assertNoticed(file, first(all, "      - .github/workflows/desktop*.yml\n"), start, "paths");
+  assertNoticed(file, first(all, ""), start, "no path");
+  assertNoticed(file, first("    timeout-minutes: 60\n", ""), limit, "no time limit");
+  assertNoticed(file, first("timeout-minutes: 60", "timeout-minutes: 600"), limit, "a long one");
+  assertNoticed(RELEASE_FILE, first("    timeout-minutes: 120\n", ""), limit, "macOS");
 });
 
 test("environments_in_other_workflows_are_noticed", () => {
