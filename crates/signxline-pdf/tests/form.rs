@@ -844,6 +844,27 @@ fn subtype_and_place_with_the_offset_of_a_number_are_read() {
     }
 }
 
+/// The offset of an entry leads to a stream without an end. hayro only notices
+/// the wrong number when it looks for a dictionary.
+#[test]
+fn entry_with_the_offset_of_a_damaged_stream_is_read() {
+    let mut doc = one_page();
+    let value = doc.add_object(string("text"));
+    add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "V" => value });
+    // The last one in the file.
+    let stream = doc.add_object(lopdf::Stream::new(dictionary! {}, b"Marked".to_vec()));
+    let mut bytes = common::save_classic(doc);
+    let mark = bytes.windows(6).position(|window| window == b"Marked");
+    let mark = mark.expect("the stream");
+    let end = bytes[mark..].windows(9).position(|w| w == b"endstream");
+    bytes[mark + end.expect("its end")] = b'X';
+    copy_offset(&mut bytes, stream, value);
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert_eq!(fields[0].value.as_deref(), Some("text"));
+}
+
 #[test]
 fn corner_with_the_offset_of_a_name_is_read() {
     let mut doc = one_page();

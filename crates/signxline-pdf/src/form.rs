@@ -156,9 +156,19 @@ pub(crate) struct Limits {
     /// hayro parses an object again for each use, so one that many widgets or
     /// lists refer to counts each time. Only a dictionary that is referred to
     /// as a parent is kept and counts once, but its entries count for each widget.
-    /// What can't be read doesn't count, because hayro doesn't say how long it is.
-    /// Nor does what hayro looks up by itself.
+    /// What can't be read doesn't count, because hayro doesn't say how long it is,
+    /// except for the dictionary of a stream without an end.
+    /// Nor does what hayro looks up by itself. What counts once can be parsed up to
+    /// three times, because it is looked up as a dictionary first.
     pub(crate) object_bytes: usize,
+    /// About how many bytes hayro searches for the ends of streams. It does so
+    /// each time it reads a stream whose length is wrong, and to the end of the
+    /// file if there is no end. A lookup that finds nothing counts as a small part
+    /// of the limit: hayro can have searched a damaged object stream for it, and
+    /// doesn't say so. It can also have decoded one, which takes much longer and
+    /// isn't measured. White space and comments around other objects don't count,
+    /// though hayro skips them each time.
+    pub(crate) searched_bytes: usize,
 }
 
 impl Default for Limits {
@@ -168,6 +178,8 @@ impl Default for Limits {
             text_bytes: 16 * 1024 * 1024,
             list_bytes: 64 * 1024 * 1024,
             object_bytes: 128 * 1024 * 1024,
+            // Searching is much faster than parsing.
+            searched_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -178,11 +190,17 @@ impl Default for Limits {
 pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError> {
     let mut reader = Reader {
         left: limits,
-        tree: FieldTree::new(pdf, limits.object_bytes),
+        tree: FieldTree::new(pdf, limits),
     };
     let mut fields = Vec::new();
     for (number, page) in (1..).zip(pdf.pages().iter()) {
+        // As in `FieldTree::own`. Many pages can refer to the same stream.
+        let as_dict = page.raw().get::<Dict<'_>>("Annots");
         let Some(annotations) = annotations(reader.tree.xref, page.raw())? else {
+            let parsed = parsed_bytes_of_either(as_dict.as_ref(), None);
+            reader.tree.charge(parsed)?;
+            let is_lost = page.raw().get_ref("Annots").is_some();
+            reader.tree.charge_search(as_dict.as_ref(), None, is_lost)?;
             continue;
         };
         // Before the walk, which also passes over what isn't a widget.
@@ -316,9 +334,8 @@ pub(crate) fn check_complete(array: &Array<'_>) -> Result<(), PdfError> {
 }
 
 /// About how many bytes of this object are parsed to read it. The data of a
-/// stream doesn't count here, though hayro searches it when its length is wrong.
-/// It counts as text if it is used. Numbers and the like are nearly always too
-/// short to count.
+/// stream doesn't count here, but as searched, and as text if it is used. Numbers
+/// and the like are nearly always too short to count.
 fn parsed_bytes(object: &Object<'_>) -> usize {
     match object {
         Object::Dict(dict) => dict.data().len(),
@@ -330,26 +347,124 @@ fn parsed_bytes(object: &Object<'_>) -> usize {
     }
 }
 
+/// The same for an object that was looked up as a dictionary too. Only that gives
+/// something for a stream without an end.
+fn parsed_bytes_of_either(dict: Option<&Dict<'_>>, object: Option<&Object<'_>>) -> usize {
+    match (object, dict) {
+        (Some(object), _) => parsed_bytes(object),
+        (None, Some(dict)) => dict.data().len(),
+        (None, None) => 0,
+    }
+}
+
+/// The data of a stream and all that follows it, if a stream goes on here after
+/// its dictionary.
+fn stream_after(mut bytes: &[u8]) -> Option<&[u8]> {
+    loop {
+        bytes = &bytes[white_space(bytes)..];
+        if !bytes.starts_with(b"%") {
+            break;
+        }
+        let end = bytes.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        bytes = &bytes[end?..];
+    }
+    let data = bytes.strip_prefix(b"stream")?;
+    let after_line = [b"\n".as_slice(), b"\r\n", b"\r"]
+        .iter()
+        .find_map(|line_end| data.strip_prefix(*line_end));
+    Some(after_line.unwrap_or(data))
+}
+
+/// How many bytes of white space the bytes start with.
+fn white_space(bytes: &[u8]) -> usize {
+    let is_other = |byte: &u8| !matches!(byte, b'\0' | b'\t' | b'\n' | 0x0C | b'\r' | b' ');
+    bytes.iter().position(is_other).unwrap_or(bytes.len())
+}
+
+/// How many bytes hayro searches for the end of a stream with this length, up to
+/// about `most`. `data` goes on after the stream.
+fn searched_bytes(data: &[u8], length: Option<u32>, most: usize) -> usize {
+    const END: &[u8] = b"endstream";
+    let mut searched = 0;
+    if let Some(rest) = length.and_then(|length| data.get(length as usize..)) {
+        searched = white_space(rest);
+        if rest[searched..].starts_with(END) {
+            return searched;
+        }
+    }
+    // Enough to be over the limit. This is slower than hayro's own search, but
+    // the limit is for both.
+    let data = &data[..data.len().min(most.saturating_add(END.len()))];
+    let end = data.windows(END.len()).position(|window| window == END);
+    searched + end.unwrap_or(data.len())
+}
+
 /// Reads the objects of the form, and follows widgets to their parents.
 struct FieldTree<'a> {
     xref: &'a XRef,
+    file: &'a [u8],
     /// What is left of `Limits::object_bytes`.
     left: usize,
+    search_limit: usize,
+    /// What is left of `Limits::searched_bytes`.
+    left_to_search: usize,
     /// Many widgets can share a parent with a long list of kids.
     parents: HashMap<ObjRef, Dict<'a>>,
 }
 
 impl<'a> FieldTree<'a> {
-    fn new(pdf: &'a Pdf, object_bytes: usize) -> Self {
+    fn new(pdf: &'a Pdf, limits: Limits) -> Self {
         FieldTree {
             xref: pdf.xref(),
-            left: object_bytes,
+            file: pdf.data().as_ref(),
+            left: limits.object_bytes,
+            search_limit: limits.searched_bytes,
+            left_to_search: limits.searched_bytes,
             parents: HashMap::new(),
         }
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), PdfError> {
         self.left = self.left.checked_sub(bytes).ok_or(PdfError::TooComplex)?;
+        Ok(())
+    }
+
+    /// Counts what hayro searched to look up an object. `dict` is what it gives for
+    /// the same object when it is asked for a dictionary, also if that belongs to a
+    /// stream without an end. `is_lost` says that there is something to look up, but
+    /// nothing was found.
+    fn charge_search(
+        &mut self,
+        dict: Option<&Dict<'a>>,
+        object: Option<&Object<'a>>,
+        is_lost: bool,
+    ) -> Result<(), PdfError> {
+        // Only a few of the first are accepted, but more of the second than a
+        // document can need.
+        let (unknown, lost) = (self.search_limit / 16 + 1, self.search_limit / 100_000 + 1);
+        let bytes = match dict {
+            Some(dict) if self.file.as_ptr_range().contains(&dict.data().as_ptr()) => {
+                let end = dict.data().as_ptr_range().end.addr();
+                let start = end - self.file.as_ptr().addr();
+                match stream_after(&self.file[start..]) {
+                    Some(data) => {
+                        let length = dict.get::<u32>("Length");
+                        let skipped = self.file.len() - start - data.len();
+                        let searched = searched_bytes(data, length, self.left_to_search);
+                        let length_lost = if length.is_none() { lost } else { 0 };
+                        skipped + searched + length_lost
+                    }
+                    None => 0,
+                }
+            }
+            // It is in an object stream, where no stream may be. How long that one
+            // is isn't known.
+            Some(_) if matches!(object, None | Some(Object::Stream(_))) => unknown,
+            None if is_lost => lost,
+            _ => 0,
+        };
+        let left = self.left_to_search.checked_sub(bytes);
+        self.left_to_search = left.ok_or(PdfError::TooComplex)?;
         Ok(())
     }
 
@@ -360,8 +475,11 @@ impl<'a> FieldTree<'a> {
             MaybeRef::Ref(id) => id,
             MaybeRef::NotRef(object) => return Ok(Some(object)),
         };
+        // First, so that a wrong offset is noticed here too.
+        let dict = self.xref.get::<Dict<'a>>(id.into());
         let object = self.xref.get::<Object<'a>>(id.into());
-        self.charge(object.as_ref().map_or(0, parsed_bytes))?;
+        self.charge(parsed_bytes_of_either(dict.as_ref(), object.as_ref()))?;
+        self.charge_search(dict.as_ref(), object.as_ref(), object.is_none())?;
         Ok(object)
     }
 
@@ -403,9 +521,36 @@ impl<'a> FieldTree<'a> {
     /// The entry of a dictionary. One that is written in the dictionary is parsed
     /// each time too, so it counts like one that is referred to.
     fn own(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Object<'a>>, PdfError> {
-        let entry = own(dict, key);
-        self.charge(entry.as_ref().map_or(0, parsed_bytes))?;
-        Ok(entry)
+        // First, so that a wrong offset is noticed here too.
+        let as_dict = dict.get::<Dict<'a>>(key);
+        let entry = dict.get::<Object<'a>>(key);
+        self.charge(parsed_bytes_of_either(as_dict.as_ref(), entry.as_ref()))?;
+        let is_lost = entry.is_none() && dict.contains_key(key);
+        self.charge_search(as_dict.as_ref(), entry.as_ref(), is_lost)?;
+        Ok(entry.filter(|entry| !matches!(entry, Object::Null(_))))
+    }
+
+    /// hayro looks these entries of a stream up to decrypt and decode it. So each
+    /// thing in them can make it search, and it does so a few times.
+    fn charge_filters(&mut self, stream: &Dict<'a>) -> Result<(), PdfError> {
+        for key in ["Type", "F", "Filter", "DP", "DecodeParms"] {
+            let mut params = Vec::new();
+            if let Some(Object::Array(items)) = self.own(stream, key)? {
+                for item in items.raw_iter() {
+                    params.extend(self.item(item)?.and_then(Object::into_dict));
+                }
+            } else {
+                // As hayro does. It also gives the dictionary of a stream, even if
+                // that has no end.
+                params.extend(stream.get::<Dict<'a>>(key));
+            }
+            for params in params {
+                for name in params.keys() {
+                    self.own(&params, name.as_str())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The entry of the widget, or of the nearest parent that has one.
@@ -684,6 +829,8 @@ impl<'a> Reader<'a> {
         match object {
             Some(Object::String(text)) => self.decode(&text).map(Some),
             Some(Object::Stream(stream)) => {
+                // First, because `raw_data` already needs the filters.
+                self.tree.charge_filters(stream.dict())?;
                 // Also when it can't be decoded, or it could be tried again for
                 // each widget. hayro can't stop at a size, so the decoded text
                 // is counted only once all of it is in memory.
@@ -965,7 +1112,11 @@ mod tests {
 
     /// The smallest limit with which the fields can be read.
     fn object_bytes(doc: lopdf::Document) -> usize {
-        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        object_bytes_of(common::save_classic(doc))
+    }
+
+    fn object_bytes_of(file: Vec<u8>) -> usize {
+        let pdf = Pdf::new(file).expect("the file must open");
         let is_enough = |object_bytes| {
             let limits = Limits {
                 object_bytes,
@@ -990,6 +1141,345 @@ mod tests {
             }
         }
         low
+    }
+
+    /// The file without the ends of all streams from the marked one on.
+    fn without_ends(doc: lopdf::Document, mark: &[u8]) -> Vec<u8> {
+        let mut bytes = common::save_classic(doc);
+        let at = bytes.windows(mark.len()).position(|window| window == mark);
+        let mut at = at.expect("the mark");
+        while let Some(end) = bytes[at..].windows(9).position(|w| w == b"endstream") {
+            bytes[at + end] = b'X';
+            at += end;
+        }
+        bytes
+    }
+
+    /// How often the rest of the file is searched, which is 100,000 bytes long.
+    /// `doc` makes the file, and refers to the stream without an end that it gets.
+    #[track_caller]
+    fn searches(doc: impl Fn(&mut lopdf::Document, lopdf::ObjectId)) -> usize {
+        const PADDING: usize = 100_000;
+        let mut file = common::document(&[common::Page::default()]);
+        // A test can use the number before the stream.
+        file.new_object_id();
+        let stream = lopdf::Stream::new(Dictionary::new(), b"Marked".to_vec());
+        let stream = file.add_object(stream);
+        file.add_object(string(&"x".repeat(PADDING)));
+        doc(&mut file, stream);
+        let pdf = Pdf::new(without_ends(file, b"Marked")).expect("the file must open");
+        let is_enough = |searches: usize| {
+            let limits = Limits {
+                // Half of one more for what else follows the stream.
+                searched_bytes: searches * PADDING + PADDING / 2,
+                ..Default::default()
+            };
+            match read(&pdf, limits) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(error, PdfError::TooComplex);
+                    false
+                }
+            }
+        };
+        (0..20).find(|searches| is_enough(*searches)).expect("few")
+    }
+
+    #[test]
+    fn searches_for_the_end_of_a_stream_count() {
+        assert_eq!(searches(|_, _| ()), 0);
+        for key in ["Ff", "V", "DV", "MaxLen", "T", "TU", "F"] {
+            for widgets in [1, 3] {
+                let count = searches(|doc, stream| {
+                    for _ in 0..widgets {
+                        let mut field = dictionary! { "FT" => "Tx" };
+                        field.set(key, stream);
+                        common::add_field(doc, 1, field);
+                    }
+                });
+                assert_eq!(count, widgets, "{key}");
+            }
+        }
+        for key in ["AP", "AS"] {
+            let count = searches(|doc, stream| {
+                let mut field = dictionary! { "FT" => "Btn" };
+                field.set(key, stream);
+                common::add_field(doc, 1, field);
+            });
+            // hayro gives the dictionary of the stream as the appearances.
+            assert_eq!(count, usize::from(key == "AS"), "{key}");
+        }
+        // The entry of a shared parent is read for each widget.
+        let count = searches(|doc, stream| {
+            let parent = doc.add_object(dictionary! { "FT" => "Tx", "V" => stream });
+            for _ in 0..3 {
+                common::add_field(doc, 1, dictionary! { "Parent" => parent });
+            }
+        });
+        assert_eq!(count, 3);
+        // Items of lists.
+        let count = searches(|doc, stream| {
+            let list = vec![lopdf::Object::Reference(stream); 3];
+            common::add_field(doc, 1, dictionary! { "FT" => "Ch", "Opt" => list });
+        });
+        assert_eq!(count, 3);
+        let count = searches(|doc, stream| {
+            common::page_mut(doc, 1).set("Annots", stream);
+        });
+        assert_eq!(count, 1);
+    }
+
+    /// hayro reads these itself to decode the text.
+    #[test]
+    fn searches_for_the_filters_of_a_stream_count() {
+        let with = |key: &'static str, value: fn(lopdf::ObjectId) -> lopdf::Object| {
+            searches(move |doc, stream| {
+                let mut dict = Dictionary::new();
+                dict.set(key, value(stream));
+                // Before the one without an end, or it would have none either.
+                let text = (stream.0 - 1, 0);
+                doc.set_object(text, lopdf::Stream::new(dict, b"abc".to_vec()));
+                common::add_field(doc, 1, dictionary! { "FT" => "Tx", "V" => text });
+            })
+        };
+        assert_eq!(with("F", lopdf::Object::Reference), 1);
+        for key in ["DP", "DecodeParms"] {
+            assert_eq!(
+                with(key, |stream| vec![stream.into(); 3].into()),
+                3,
+                "{key}"
+            );
+        }
+    }
+
+    /// As an entry of each widget, and as an item of a list.
+    #[test]
+    fn dictionary_of_a_stream_without_an_end_counts() {
+        for (key, is_list) in [("Ff", false), ("Opt", true)] {
+            let with = |widgets: usize| {
+                let mut doc = common::document(&[common::Page::default()]);
+                let stream = lopdf::Stream::new(large_dict(), b"Marked".to_vec());
+                let stream = lopdf::Object::Reference(doc.add_object(stream));
+                for _ in 0..widgets {
+                    let mut field = dictionary! { "FT" => "Ch" };
+                    let value = if is_list {
+                        vec![stream.clone()].into()
+                    } else {
+                        stream.clone()
+                    };
+                    field.set(key, value);
+                    common::add_field(&mut doc, 1, field);
+                }
+                object_bytes_of(without_ends(doc, b"Marked"))
+            };
+            let [one, three] = [1, 3].map(with);
+            assert!(one > 10_000, "{key}: {one}");
+            assert!(three > 30_000, "{key}: {three}");
+        }
+        // As the list of two pages.
+        let mut doc = common::document(&[common::Page::default(), common::Page::default()]);
+        let stream = doc.add_object(lopdf::Stream::new(large_dict(), b"Marked".to_vec()));
+        for page in [1, 2] {
+            common::page_mut(&mut doc, page).set("Annots", stream);
+        }
+        let bytes = object_bytes_of(without_ends(doc, b"Marked"));
+        assert!(bytes > 20_000, "{bytes}");
+    }
+
+    #[test]
+    fn search_for_the_end_of_a_stream_is_measured() {
+        let searched = |bytes: &str, length| {
+            let data = stream_after(bytes.as_bytes())?;
+            Some(searched_bytes(data, length, 1_000))
+        };
+        let spaces = " ".repeat(50);
+        // The length is right, so only white space is skipped.
+        assert_eq!(searched("stream\nabcendstream", Some(3)), Some(0));
+        let late = format!(" %stream\n stream\r\nabc{spaces}endstream");
+        assert_eq!(searched(&late, Some(3)), Some(50));
+        assert_eq!(searched(&late, Some(13)), Some(40));
+        // It is wrong, so all of it is searched.
+        assert_eq!(searched(&late, Some(2)), Some(53));
+        assert_eq!(searched(&late, Some(9_999)), Some(53));
+        assert_eq!(searched(&late, None), Some(53));
+        // The white space is skipped before the search starts again.
+        let twice = format!("stream\nabcendstream{spaces}x");
+        assert_eq!(searched(&twice, Some(12)), Some(50 + 3));
+        assert_eq!(searched("stream\nabc", Some(1)), Some(3));
+        for other in ["endobj", "%stream", "", " "] {
+            assert_eq!(searched(other, None), None, "{other}");
+        }
+        assert_eq!(searched_bytes(&[b'x'; 5_000], None, 1_000), 1_009);
+    }
+
+    /// The smallest limit on searched bytes with which the fields can be read.
+    fn searched(pdf: &Pdf) -> usize {
+        let is_enough = |searched_bytes: usize| {
+            let limits = Limits {
+                searched_bytes,
+                ..Default::default()
+            };
+            read(pdf, limits).is_ok()
+        };
+        let (mut low, mut high) = (0, Limits::default().searched_bytes);
+        assert!(is_enough(high));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if is_enough(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    /// A stream with the right length costs nothing, however long it is.
+    #[test]
+    fn white_space_before_the_end_of_a_stream_counts() {
+        let with = |spaces: usize| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let data = [b"abc".to_vec(), vec![b' '; spaces]].concat();
+            let text = doc.add_object(lopdf::Stream::new(Dictionary::new(), data));
+            for _ in 0..3 {
+                common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "Ff" => text });
+            }
+            let mut bytes = common::save_classic(doc);
+            let length = format!("/Length {}", 3 + spaces);
+            let at = bytes.windows(length.len());
+            let at = at.rev().position(|window| window == length.as_bytes());
+            let at = bytes.len() - length.len() - at.expect("the length");
+            let right = Pdf::new(bytes.clone()).expect("the file must open");
+            let short = format!("/Length {:0width$}", 3, width = length.len() - 8);
+            bytes[at..at + length.len()].copy_from_slice(short.as_bytes());
+            let short = Pdf::new(bytes).expect("the file must open");
+            (searched(&right), searched(&short))
+        };
+        let (right, short) = with(10_000);
+        assert!(right < 100, "{right}");
+        assert!((30_000..30_100).contains(&short), "{short}");
+    }
+
+    /// hayro looks the filters up to decrypt the data, also before it is decoded.
+    #[test]
+    fn encrypted_stream_is_not_decrypted_to_count_it() {
+        let mut doc = common::document(&[common::Page::default()]);
+        let params = vec![lopdf::Object::Reference((900, 0)); 50];
+        let dict = dictionary! { "Filter" => "Crypt", "DecodeParms" => params };
+        let text = doc.add_object(lopdf::Stream::new(dict, b"abc".to_vec()));
+        common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "Ff" => text });
+        let flags = doc.clone();
+        common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "V" => text });
+        // One lookup in a hundred thousand that finds nothing.
+        let lost = |mut doc: lopdf::Document| {
+            common::encrypt(&mut doc, "owner", "");
+            let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+            let mut tree = Reader {
+                left: Limits::default(),
+                tree: FieldTree::new(&pdf, Limits::default()),
+            };
+            let limit = tree.tree.left_to_search;
+            for item in first_annotations(&pdf).raw_iter() {
+                let widget = tree.tree.widget(item).expect("no limit");
+                let (_, widget) = widget.expect("a widget");
+                for key in ["Ff", "V"] {
+                    let entry = tree.tree.own(&widget, key).expect("no limit");
+                    if key == "V" {
+                        tree.text(entry).expect("no limit");
+                    }
+                }
+            }
+            (limit - tree.tree.left_to_search) / (limit / 100_000 + 1)
+        };
+        assert_eq!(lost(flags), 0);
+        assert_eq!(lost(doc), 50);
+    }
+
+    /// What hayro looks up by itself to decrypt and decode a text. With a limit
+    /// this small, a lookup that finds nothing costs 1.
+    #[test]
+    fn lookups_to_decode_a_text_count() {
+        let lost = || lopdf::Object::Reference((900, 0));
+        let text_with = |mut dict: Dictionary, params: Option<Dictionary>| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let text = doc.new_object_id();
+            common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "V" => text });
+            if let Some(params) = params {
+                // The last one in the file.
+                let params = lopdf::Stream::new(params, b"Marked".to_vec());
+                dict.set("DecodeParms", doc.add_object(params));
+            }
+            doc.set_object(text, lopdf::Stream::new(dict, b"abc".to_vec()));
+            doc
+        };
+        let cost = |bytes: Vec<u8>| searched(&Pdf::new(bytes).expect("the file must open"));
+        let in_text = |dict| cost(common::save_classic(text_with(dict, None)));
+        let plain = in_text(Dictionary::new());
+        assert_eq!(in_text(dictionary! { "Type" => lost() }), plain + 1);
+        let params = dictionary! { "Predictor" => lost(), "Colors" => lost() };
+        let in_dict = dictionary! { "DecodeParms" => params.clone() };
+        assert_eq!(in_text(in_dict), plain + 2);
+        let in_list = dictionary! { "DecodeParms" => vec![params.clone().into()] };
+        assert_eq!(in_text(in_list), plain + 2);
+        // The parameters can be the dictionary of a stream, also without an end.
+        // What follows the stream is as long in both files.
+        let numbers = dictionary! { "Predictor" => 1, "Colors" => 1 };
+        let in_stream = |params| text_with(Dictionary::new(), Some(params));
+        let plain = cost(common::save_classic(in_stream(numbers.clone())));
+        let with_lost = cost(common::save_classic(in_stream(params.clone())));
+        assert_eq!(with_lost, plain + 2);
+        let plain = cost(without_ends(in_stream(numbers), b"Marked"));
+        let with_lost = cost(without_ends(in_stream(params), b"Marked"));
+        assert_eq!(with_lost, plain + 2);
+    }
+
+    /// hayro can have searched an object stream for what it doesn't find.
+    #[test]
+    fn lookups_that_find_nothing_count() {
+        let with = |references: usize| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let list = vec![lopdf::Object::Reference((900, 0)); references];
+            common::page_mut(&mut doc, 1).set("Annots", list);
+            Pdf::new(common::save_classic(doc)).expect("the file must open")
+        };
+        assert_eq!(count(&with(99_000), Limits::default()), Ok(0));
+        let result = count(&with(100_000), Limits::default());
+        assert_eq!(result, Err(PdfError::TooComplex));
+        // An entry that isn't there isn't looked up.
+        let pdf = open(&[dictionary! { "FT" => "Tx" }]);
+        assert_eq!(searched(&pdf), 0);
+        let pdf = open(&[dictionary! { "FT" => "Tx", "V" => (900, 0) }]);
+        assert!(searched(&pdf) > 0);
+    }
+
+    /// How long the search is isn't known then, so each is a part of the limit.
+    #[test]
+    fn searches_in_an_object_stream_count() {
+        let with = |widgets: usize| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let text = doc.new_object_id();
+            for _ in 0..widgets {
+                common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "V" => text });
+            }
+            let index = format!("{} 0\n", text.0);
+            let first = index.len() as i64;
+            let holder = dictionary! { "Type" => "ObjXtm", "N" => 1, "First" => first };
+            let content = index + "<</A 1>> stream\nabc";
+            doc.add_object(lopdf::Stream::new(holder, content.into_bytes()));
+            let mut bytes = common::save_classic(doc);
+            // lopdf doesn't write an object stream that it is given.
+            let holder = bytes.windows(6).position(|window| window == b"ObjXtm");
+            bytes[holder.expect("the object stream") + 3] = b'S';
+            // Without the table, hayro lists what is in the object stream.
+            let table = bytes.windows(9).rposition(|window| window == b"startxref");
+            bytes[table.expect("the table")] = b'X';
+            let pdf = Pdf::new(bytes).expect("the file must open");
+            let id = ObjRef::new(text.0, 0);
+            assert!(pdf.xref().get::<Dict<'_>>(id.into()).is_some());
+            count(&pdf, Limits::default())
+        };
+        assert_eq!(with(15), Ok(15));
+        assert_eq!(with(16), Err(PdfError::TooComplex));
     }
 
     /// A dictionary of more than 10,000 bytes that is no use in a form.
