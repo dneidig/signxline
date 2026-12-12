@@ -155,9 +155,10 @@ pub(crate) struct Limits {
     /// annotations, their parents, their entries and what list items refer to.
     /// hayro parses an object again for each use, so one that many widgets or
     /// lists refer to counts each time. Only a parent is kept and counts once, but
-    /// its entries count for each widget. What can't be read, or isn't what it
-    /// must be, doesn't count, because hayro doesn't say how long it is. Neither
-    /// does what hayro looks up by itself.
+    /// its entries count for each widget. What can't be read doesn't count, because
+    /// hayro doesn't say how long it is. Nor does a parent or an `/AP` that isn't a
+    /// dictionary, a place that can't be used, a subtype that isn't a name, or what
+    /// hayro looks up by itself.
     pub(crate) object_bytes: usize,
 }
 
@@ -398,19 +399,33 @@ impl<'a> FieldTree<'a> {
         Ok(None)
     }
 
-    /// Returns `None` for an annotation that isn't a widget.
+    /// Returns `None` for an item that isn't a widget. Another list is an error,
+    /// or a widget in it would be missing without one. One that can't be read is
+    /// passed over: hayro returns the same for it as for a missing object.
     fn widget(
         &mut self,
         item: MaybeRef<Object<'a>>,
     ) -> Result<Option<(Option<ObjRef>, Dict<'a>)>, PdfError> {
         let id = item.as_obj_ref();
-        let widget = match item {
-            MaybeRef::Ref(id) => self.dict(id)?,
-            // It counts with the list that it is written in.
-            MaybeRef::NotRef(object) => object.into_dict(),
+        let dict = match id {
+            Some(id) => self.dict(id)?,
+            None => None,
         };
-        let Some(widget) = widget else {
-            return Ok(None);
+        let object = match dict {
+            Some(dict) => Some(Object::Dict(dict)),
+            // This can still find a dictionary. If a wrong offset leads to another
+            // object that isn't one, hayro only notices the wrong number, and
+            // repairs its list of objects, when it reads any type of object. Later
+            // reads use the repaired list too, as after any other repair. It can
+            // hold an older version of an object that was updated in a stream.
+            None => self.item(item)?,
+        };
+        let widget = match object {
+            Some(Object::Dict(dict)) => dict,
+            Some(Object::Stream(stream)) if id.is_some() => stream.dict().clone(),
+            // A stream can't be written in a list, and can hide items after it.
+            Some(Object::Array(_) | Object::Stream(_)) => return Err(PdfError::Malformed),
+            _ => return Ok(None),
         };
         let Some(subtype) = widget.get::<Name<'a>>("Subtype") else {
             return Ok(None);
@@ -974,6 +989,17 @@ mod tests {
         assert_each_reference_counts(|references| {
             let mut doc = common::document(&[common::Page::default()]);
             let id = doc.add_object(large_dict());
+            let list = vec![lopdf::Object::Reference(id); references];
+            common::page_mut(&mut doc, 1).set("Annots", list);
+            doc
+        });
+    }
+
+    #[test]
+    fn each_reference_to_an_item_that_is_no_annotation_counts() {
+        assert_each_reference_counts(|references| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let id = doc.add_object(string(&"x".repeat(10_001)));
             let list = vec![lopdf::Object::Reference(id); references];
             common::page_mut(&mut doc, 1).set("Annots", list);
             doc

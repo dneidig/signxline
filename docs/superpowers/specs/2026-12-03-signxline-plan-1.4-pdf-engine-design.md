@@ -466,7 +466,10 @@ pub struct ChoiceOption { pub export: String, pub display: String }
   that isn't `Off`, and empty if the file doesn't give one.
 - A list entry that leads nowhere is skipped. hayro ends a list early at some
   kinds of damage and reports nothing. The library notices that, and the
-  result is `Malformed`.
+  result is `Malformed`. An array inside `/Annots` is `Malformed` too, because
+  a widget in it would be missing without an error. So is a stream that is
+  written there instead of referred to. A reference to an object that can't be
+  read is skipped, because hayro returns the same for it as for a missing one.
 - XFA forms aren't read. Their AcroForm fallback is, when there is one.
 
 ## 9. Writing: the stamp and removing fields

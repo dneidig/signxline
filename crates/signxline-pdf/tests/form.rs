@@ -687,6 +687,87 @@ fn annotations_that_are_null_are_none() {
     }
 }
 
+/// The widget in the inner list would be missing without an error.
+#[test]
+fn list_in_the_annotations_is_an_error() {
+    type Item = fn(&mut lopdf::Document, Dictionary) -> Object;
+    let lists: [(&str, Item); 2] = [
+        ("a list", |_, widget| vec![widget.into()].into()),
+        ("a reference to a list", |doc, widget| {
+            doc.add_object(vec![widget.into()]).into()
+        }),
+    ];
+    for (name, item) in lists {
+        let mut doc = one_page();
+        add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
+        let widget = dictionary! {
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "Rect" => vec![Object::from(100); 4],
+        };
+        let item = item(&mut doc, widget);
+        common::add_annotation(&mut doc, 1, item);
+        let result = open(doc).form_fields().map(|fields| fields.len());
+        assert_eq!(result, Err(PdfError::Malformed), "{name}");
+    }
+}
+
+/// hayro takes all up to `endstream` as data, which could be other items.
+#[test]
+fn stream_in_the_annotations_is_an_error() {
+    let mut doc = one_page();
+    common::add_annotation(&mut doc, 1, dictionary! { "Subtype" => "Link" });
+    common::add_annotation(&mut doc, 1, "StreamWithOneByte");
+    add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
+    let mut bytes = common::save_classic(doc);
+    let mark = b"/StreamWithOneByte";
+    let at = bytes.windows(mark.len()).position(|window| window == mark);
+    let at = at.expect("the mark");
+    bytes[at..at + mark.len()].copy_from_slice(b"stream\nx\nendstream");
+    let doc = Document::open(bytes).expect("the file must open");
+    let result = doc.form_fields().map(|fields| fields.len());
+    assert_eq!(result, Err(PdfError::Malformed));
+}
+
+#[test]
+fn references_to_a_number_or_null_do_not_hide_others() {
+    for value in [Object::from(7), Object::Null] {
+        let mut doc = one_page();
+        let id = doc.add_object(value.clone());
+        common::add_annotation(&mut doc, 1, id);
+        let field = dictionary! { "FT" => "Tx", "T" => string("a") };
+        add_field(&mut doc, 1, field);
+        assert_eq!(names(&fields(doc)), ["a"], "{value:?}");
+    }
+}
+
+/// The offset of the widget leads to a number. hayro only notices that when it
+/// doesn't look for a dictionary.
+#[test]
+fn widget_with_the_offset_of_a_number_is_read() {
+    let mut doc = one_page();
+    let number = doc.add_object(7);
+    let [widget, _] = ["a", "b"].map(|name| {
+        let field = dictionary! { "FT" => "Tx", "T" => string(name) };
+        add_field(&mut doc, 1, field)
+    });
+    let mut bytes = common::save_classic(doc);
+
+    let table = bytes.windows(6).rposition(|window| window == b"\nxref\n");
+    let table = table.expect("the table") + 6;
+    let first = bytes[table..].iter().position(|byte| *byte == b'\n');
+    let first = table + first.expect("the first entry") + 1;
+    assert!(bytes[table..].starts_with(b"0 "), "not one section");
+    let entry = |id: lopdf::ObjectId| first + 20 * id.0 as usize;
+    assert_eq!(bytes[entry(number) + 17], b'n');
+    assert_eq!(bytes[entry(widget) + 17], b'n');
+    bytes.copy_within(entry(number)..entry(number) + 10, entry(widget));
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert_eq!(names(&fields), ["a", "b"]);
+}
+
 #[test]
 fn annotations_through_a_reference_are_read() {
     let mut doc = one_page();

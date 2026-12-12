@@ -122,7 +122,8 @@ impl Document {
     /// fields, or too much text in them, is `TooComplex`, and so is one whose
     /// annotations are too large together. What several of them refer to counts for
     /// each, except for a shared parent. One with a list of fields or choices that
-    /// can't be read to its end is `Malformed`.
+    /// can't be read to its end is `Malformed`, and so is one whose annotations
+    /// aren't a list, or are a list that holds another one or a whole stream.
     pub fn form_fields(&self) -> Result<Vec<FormField>, PdfError> {
         guarded(|| form::read(&self.read()?, form::Limits::default()))
     }
