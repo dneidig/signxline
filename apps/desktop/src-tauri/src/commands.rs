@@ -220,17 +220,21 @@ pub(crate) async fn check_for_update<R: Runtime>(
 /// The page asks for this once a second. It can't be an event, because the page
 /// may not listen to events. The page must keep asking while it shows an update:
 /// an automatic check can replace that with a newer one, and `install_update`
-/// then installs the newer one.
+/// then refuses the version the page still shows.
 #[tauri::command]
 pub(crate) fn get_update_state<R: Runtime>(app: AppHandle<R>) -> UpdateState {
     app.state::<Updates<R>>().state()
 }
 
-/// Takes nothing, so the page can't choose what is installed.
+/// The page names the version the user agreed to. It still can't choose what
+/// is installed: it can only refuse one it wasn't shown.
 #[tauri::command]
-pub(crate) async fn install_update<R: Runtime>(app: AppHandle<R>) -> Result<(), UpdateError> {
+pub(crate) async fn install_update<R: Runtime>(
+    app: AppHandle<R>,
+    version: String,
+) -> Result<(), UpdateError> {
     let updates = app.state::<Updates<R>>().inner().clone();
-    updates.install().await
+    updates.install(&version).await
 }
 
 /// Takes no address, so the page can't choose what is opened.

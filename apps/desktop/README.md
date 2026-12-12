@@ -199,8 +199,10 @@ Its test is beside it, as `<name>.test.mjs`.
   to the Rust side. The page asks for them with a command, and each command
   is listed by its name. The page gets no permission of Tauri or of a plugin.
 - **A command takes as little as possible.** The page will show content from
-  documents that nobody can trust. So `open_download_page` takes no address
-  and `install_update` no version, and the page can't choose either.
+  documents that nobody can trust. So `open_download_page` takes no address,
+  and the page can't choose it. `install_update` takes the version the user
+  agreed to, only so that it can refuse another one: it installs what the app
+  found itself, never what the page names.
 - **The content policy in `tauri.conf.json` stays strict.** Nothing is loaded
   from the network, and there is no inline script.
 - **The app makes no request except the check for updates,** until Plan 4.6.

@@ -365,6 +365,7 @@ fn args(command: &str) -> Value {
     match command {
         "page_error" => json!({ "text": "from a test" }),
         "set_auto_check" => json!({ "enabled": true }),
+        "install_update" => json!({ "version": "1.3.0" }),
         _ => json!({}),
     }
 }

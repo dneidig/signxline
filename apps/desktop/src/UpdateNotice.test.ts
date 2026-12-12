@@ -6,7 +6,9 @@ import { strings } from "./strings";
 import UpdateNotice from "./UpdateNotice.vue";
 
 // Takes the place of the Rust side.
-const invoke = vi.hoisted(() => vi.fn<(command: string) => Promise<unknown>>());
+const invoke = vi.hoisted(() =>
+  vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
+);
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const texts = strings.updates;
@@ -171,6 +173,8 @@ describe("each state", () => {
     expect(count("install_update")).toBe(0);
     await press(texts.install);
     expect(count("install_update")).toBe(1);
+    // The app installs only the version the user agreed to.
+    expect(invoke).toHaveBeenCalledWith("install_update", { version: "1.3.0" });
   });
 
   test("linux_offers_the_download_page", async () => {
@@ -338,6 +342,7 @@ describe("installing", () => {
     expect(count("install_update")).toBe(0);
     await press(texts.install);
     expect(count("install_update")).toBe(1);
+    expect(invoke).toHaveBeenCalledWith("install_update", { version: "1.4.0" });
   });
 
   test("doesn't install if the state can't be asked for", async () => {

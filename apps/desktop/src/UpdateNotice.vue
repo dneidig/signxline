@@ -178,11 +178,12 @@ async function install() {
   openPageFailed.value = false;
   // The app installs what it found last. That can be newer than what the user
   // has just agreed to, so look again. If it is, the user sees it now and can
-  // decide again.
+  // decide again. A check can still find a newer one after this look, so the
+  // app is told the version, and refuses any other.
   const now = await refresh();
   if (now?.state === "available" && now.version === shown.version) {
     try {
-      await installUpdate();
+      await installUpdate(shown.version);
     } catch (error) {
       logUnexpected(error);
     }

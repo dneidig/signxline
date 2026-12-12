@@ -284,8 +284,9 @@ struct Shared<R: Runtime> {
 struct Inner {
     state: UpdateState,
     /// What `install` installs. It is never from the page, so the page can't
-    /// choose. It only changes together with what the state shows, so it is
-    /// never a version that the user wasn't shown.
+    /// choose. It only changes together with what the state shows. An automatic
+    /// check can replace it while the page shows the one before, so `install`
+    /// also compares it with the version the page names.
     found: Option<Update>,
 }
 
@@ -351,10 +352,11 @@ impl<R: Runtime> Updates<R> {
         result.map_err(|failure| self.log_failure("the check for updates", failure, by_user))
     }
 
-    /// Installs the update that was shown last and restarts the app. On
-    /// Windows, the plugin ends the app and this doesn't return.
-    pub(crate) async fn install(&self) -> Result<(), UpdateError> {
-        let result = self.try_install().await;
+    /// Installs the update that was shown last and restarts the app, if it is
+    /// `version`, the one the user agreed to. Otherwise nothing is downloaded.
+    /// On Windows, the plugin ends the app and this doesn't return.
+    pub(crate) async fn install(&self, version: &str) -> Result<(), UpdateError> {
+        let result = self.try_install(version).await;
         result.map_err(|failure| self.log_failure("the update", failure, true))
     }
 
@@ -410,7 +412,7 @@ impl<R: Runtime> Updates<R> {
             .await
     }
 
-    async fn try_install(&self) -> Result<(), Failure> {
+    async fn try_install(&self, version: &str) -> Result<(), Failure> {
         if self.mode() != UpdateMode::InPlace {
             // On Linux the plugin would ask for the user's password.
             let cause = "this build doesn't install updates";
@@ -421,6 +423,13 @@ impl<R: Runtime> Updates<R> {
         let Some(update) = found else {
             return Err(Failure::new(UpdateError::Other, "no update was found"));
         };
+        if update.version != version {
+            // An automatic check found a newer one after the page had read the
+            // state. The user didn't agree to that one. The state goes back to
+            // it, so the page shows it and the user can decide again.
+            let cause = "the update changed after it was shown";
+            return Err(Failure::new(UpdateError::Other, cause));
+        }
         if !(self.0.options.can_be_replaced)() {
             let cause = "the app isn't in an app bundle";
             return Err(running.fail(Failure::new(UpdateError::Other, cause)));
@@ -600,9 +609,11 @@ pub(crate) fn start<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 #[cfg(feature = "update-test")]
 async fn check_and_install<R: Runtime>(updates: &Updates<R>) {
     let found = updates.check(false).await;
-    if matches!(found, Ok(Some(_))) && updates.mode() == UpdateMode::InPlace {
+    if let Ok(Some(info)) = found
+        && updates.mode() == UpdateMode::InPlace
+    {
         // The log has the result.
-        let _ = updates.install().await;
+        let _ = updates.install(&info.version).await;
     }
 }
 
@@ -1036,8 +1047,20 @@ mod tests {
             block_on(self.updates.check(true))
         }
 
+        /// Installs what was found, as the page does after it showed it.
         fn install(&self) -> Result<(), UpdateError> {
-            block_on(self.updates.install())
+            let found = self
+                .updates
+                .lock()
+                .found
+                .as_ref()
+                .map(|update| update.version.clone());
+            // Without one, the version doesn't matter: nothing can be installed.
+            self.install_version(&found.unwrap_or_else(|| NEW.to_owned()))
+        }
+
+        fn install_version(&self, version: &str) -> Result<(), UpdateError> {
+            block_on(self.updates.install(version))
         }
 
         /// The settings in the file.
@@ -1679,6 +1702,40 @@ mod tests {
         assert_eq!(test.updates.state(), UpdateState::Installing);
     }
 
+    /// An automatic check can find a newer version between the page's last look
+    /// and the click.
+    #[test]
+    fn only_the_version_that_was_shown_is_installed() {
+        let server = Server::good();
+        let test = Test::new(&server.address, |_| {});
+        assert_eq!(test.check(), Ok(Some(info())));
+        log::testing::take();
+        assert_eq!(test.install_version("1.4.0"), Err(UpdateError::Other));
+        let text = log::testing::take();
+        let end = "the update failed: Other (the update changed after it was shown)\n";
+        assert!(ends_with_reason(&text, end), "{text}");
+        // The page shows the update again. Nothing was downloaded.
+        assert_eq!(test.updates.state(), UpdateState::Available(info()));
+        assert_eq!(server.requests(), ["/latest.json"]);
+        test.assert_not_installed();
+        let found = test
+            .updates
+            .lock()
+            .found
+            .as_ref()
+            .map(|update| update.version.clone());
+        assert_eq!(found.as_deref(), Some(NEW));
+
+        // The version that was shown is installed.
+        assert_eq!(test.install_version(NEW), Ok(()));
+        let expected = Installed {
+            bytes: FILE.to_vec(),
+            started: Some(NEW.to_owned()),
+        };
+        assert_eq!(*test.installed.lock().unwrap(), [expected]);
+        assert_eq!(server.requests(), ["/latest.json", "/file"]);
+    }
+
     #[test]
     fn install_is_refused_on_linux() {
         let server = Server::good();
@@ -1938,7 +1995,7 @@ mod tests {
             let busy = UpdateError::Busy;
             assert_eq!(test.updates.check(true).await, Err(busy.clone()));
             assert_eq!(test.updates.check(false).await, Err(busy.clone()));
-            assert_eq!(test.updates.install().await, Err(busy));
+            assert_eq!(test.updates.install(NEW).await, Err(busy));
             // They changed nothing, and the first one still runs.
             assert_eq!(test.updates.state(), state);
             assert!(tokio::time::timeout(short, &mut running).await.is_err());
@@ -1956,7 +2013,7 @@ mod tests {
         let test = Test::new(&server.address, |_| {});
         assert_eq!(test.check(), Ok(Some(info())));
         let downloading = UpdateState::Downloading { percent: Some(50) };
-        block_on(assert_busy(&test, downloading, test.updates.install()));
+        block_on(assert_busy(&test, downloading, test.updates.install(NEW)));
         assert_eq!(test.updates.state(), UpdateState::Available(info()));
         assert_eq!(server.requests(), ["/latest.json", "/file"]);
         test.assert_not_installed();
@@ -1978,7 +2035,7 @@ mod tests {
         let test = Test::new(&server.address, |_| {});
         assert_eq!(test.check(), Ok(Some(info())));
         block_on(async {
-            let mut install = pin!(test.updates.install());
+            let mut install = pin!(test.updates.install(NEW));
             let downloading = UpdateState::Downloading { percent: Some(50) };
             // Waits for the first bytes, however slow the computer is.
             while test.updates.state() != downloading {

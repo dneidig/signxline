@@ -71,9 +71,10 @@ export function getUpdateState(): Promise<UpdateState> {
   return invoke("get_update_state");
 }
 
-// Installs the update that was shown last. The app restarts when it is done.
-export function installUpdate(): Promise<void> {
-  return invoke("install_update");
+// Installs the update that was shown last, if it is `version`, the one the user
+// agreed to; the app refuses any other. The app restarts when it is done.
+export function installUpdate(version: string): Promise<void> {
+  return invoke("install_update", { version });
 }
 
 export function openDownloadPage(): Promise<void> {
