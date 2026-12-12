@@ -119,8 +119,10 @@ impl Document {
     /// The form fields, one for each place where a field is shown. They are in
     /// page order, and on a page in the order in which the file lists them. A
     /// field that isn't shown on any page is left out. A document with too many
-    /// fields, or too much text in them, is `TooComplex`. One with a list of
-    /// fields or choices that can't be read to its end is `Malformed`.
+    /// fields, or too much text in them, is `TooComplex`, and so is one whose
+    /// annotations are too large together. What several of them refer to counts for
+    /// each, except for a shared parent. One with a list of fields or choices that
+    /// can't be read to its end is `Malformed`.
     pub fn form_fields(&self) -> Result<Vec<FormField>, PdfError> {
         guarded(|| form::read(&self.read()?, form::Limits::default()))
     }

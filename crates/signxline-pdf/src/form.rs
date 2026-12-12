@@ -151,6 +151,14 @@ pub(crate) struct Limits {
     /// The bytes of the lists that are read, as they are in the file. A list
     /// that is read several times counts each time.
     pub(crate) list_bytes: usize,
+    /// About how many bytes are parsed for the objects that are read: the
+    /// annotations, their parents, their entries and what list items refer to.
+    /// hayro parses an object again for each use, so one that many widgets or
+    /// lists refer to counts each time. Only a parent is kept and counts once, but
+    /// its entries count for each widget. What can't be read, or isn't what it
+    /// must be, doesn't count, because hayro doesn't say how long it is. Neither
+    /// does what hayro looks up by itself.
+    pub(crate) object_bytes: usize,
 }
 
 impl Default for Limits {
@@ -159,6 +167,7 @@ impl Default for Limits {
             widgets: 100_000,
             text_bytes: 16 * 1024 * 1024,
             list_bytes: 64 * 1024 * 1024,
+            object_bytes: 128 * 1024 * 1024,
         }
     }
 }
@@ -169,7 +178,7 @@ impl Default for Limits {
 pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError> {
     let mut reader = Reader {
         left: limits,
-        tree: FieldTree::new(pdf),
+        tree: FieldTree::new(pdf, limits.object_bytes),
     };
     let mut fields = Vec::new();
     for (number, page) in (1..).zip(pdf.pages().iter()) {
@@ -180,12 +189,12 @@ pub(crate) fn read(pdf: &Pdf, limits: Limits) -> Result<Vec<FormField>, PdfError
         reader.check_list(&annotations)?;
         let frame = Frame::new(page)?;
         for item in annotations.raw_iter() {
-            let Some((id, widget)) = reader.tree.widget(item) else {
+            let Some((id, widget)) = reader.tree.widget(item)? else {
                 continue;
             };
             let widgets = reader.left.widgets.checked_sub(1);
             reader.left.widgets = widgets.ok_or(PdfError::TooComplex)?;
-            let chain = reader.tree.chain(id, widget);
+            let chain = reader.tree.chain(id, widget)?;
             fields.extend(reader.field(&chain, number, frame)?);
         }
     }
@@ -278,11 +287,6 @@ fn own<'a>(dict: &Dict<'a>, key: &str) -> Option<Object<'a>> {
     value.filter(|value| !matches!(value, Object::Null(_)))
 }
 
-/// The entry of the widget, or of the nearest parent that has one.
-fn inherited<'a>(chain: &[Dict<'a>], key: &str) -> Option<Object<'a>> {
-    chain.iter().find_map(|field| own(field, key))
-}
-
 /// The bits of a flags entry.
 fn flags(value: Option<Object<'_>>) -> u32 {
     let number = value.and_then(Object::into_number);
@@ -307,44 +311,112 @@ pub(crate) fn check_complete(array: &Array<'_>) -> Result<(), PdfError> {
     }
 }
 
-/// The items of an array, with `None` for each reference that leads nowhere.
-/// `Array::iter` would stop there.
-fn items<'a>(xref: &'a XRef, array: &Array<'a>) -> impl Iterator<Item = Option<Object<'a>>> {
-    let items = array.raw_iter();
-    items.map(move |item| match item {
-        MaybeRef::Ref(id) => xref.get::<Object<'a>>(id.into()),
-        MaybeRef::NotRef(object) => Some(object),
-    })
+/// About how many bytes of this object are parsed to read it. The data of a
+/// stream doesn't count here, though hayro searches it when its length is wrong.
+/// It counts as text if it is used. Numbers and the like are nearly always too
+/// short to count.
+fn parsed_bytes(object: &Object<'_>) -> usize {
+    match object {
+        Object::Dict(dict) => dict.data().len(),
+        Object::Array(array) => array.data().len(),
+        Object::Stream(stream) => stream.dict().data().len(),
+        Object::String(text) => text.as_bytes().len(),
+        Object::Name(name) => name.len(),
+        _ => 0,
+    }
 }
 
-/// Follows widgets to their parents.
+/// Reads the objects of the form, and follows widgets to their parents.
 struct FieldTree<'a> {
     xref: &'a XRef,
+    /// What is left of `Limits::object_bytes`.
+    left: usize,
     /// Many widgets can share a parent with a long list of kids.
     parents: HashMap<ObjRef, Option<Dict<'a>>>,
 }
 
 impl<'a> FieldTree<'a> {
-    fn new(pdf: &'a Pdf) -> Self {
+    fn new(pdf: &'a Pdf, object_bytes: usize) -> Self {
         FieldTree {
             xref: pdf.xref(),
+            left: object_bytes,
             parents: HashMap::new(),
         }
     }
 
+    fn charge(&mut self, bytes: usize) -> Result<(), PdfError> {
+        self.left = self.left.checked_sub(bytes).ok_or(PdfError::TooComplex)?;
+        Ok(())
+    }
+
+    /// An item of an array, with `None` for a reference that leads nowhere. An
+    /// item that is written in the array counts with it.
+    fn item(&mut self, item: MaybeRef<Object<'a>>) -> Result<Option<Object<'a>>, PdfError> {
+        let id = match item {
+            MaybeRef::Ref(id) => id,
+            MaybeRef::NotRef(object) => return Ok(Some(object)),
+        };
+        let object = self.xref.get::<Object<'a>>(id.into());
+        self.charge(object.as_ref().map_or(0, parsed_bytes))?;
+        Ok(object)
+    }
+
+    /// The dictionary that a reference leads to. It is read as one and not as any
+    /// object: hayro then also gives the dictionary of a damaged stream.
+    fn dict(&mut self, id: ObjRef) -> Result<Option<Dict<'a>>, PdfError> {
+        let dict = self.xref.get::<Dict<'a>>(id.into());
+        self.charge(dict.as_ref().map_or(0, |dict| dict.data().len()))?;
+        Ok(dict)
+    }
+
+    /// Like `own`, for an entry that must be a dictionary.
+    fn own_dict(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Dict<'a>>, PdfError> {
+        let entry = dict.get::<Dict<'a>>(key);
+        self.charge(entry.as_ref().map_or(0, |entry| entry.data().len()))?;
+        Ok(entry)
+    }
+
+    /// The entry of a dictionary. One that is written in the dictionary is parsed
+    /// each time too, so it counts like one that is referred to.
+    fn own(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Object<'a>>, PdfError> {
+        let entry = own(dict, key);
+        self.charge(entry.as_ref().map_or(0, parsed_bytes))?;
+        Ok(entry)
+    }
+
+    /// The entry of the widget, or of the nearest parent that has one.
+    fn inherited(&mut self, chain: &[Dict<'a>], key: &str) -> Result<Option<Object<'a>>, PdfError> {
+        for field in chain {
+            if let Some(value) = self.own(field, key)? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns `None` for an annotation that isn't a widget.
-    fn widget(&self, item: MaybeRef<Object<'a>>) -> Option<(Option<ObjRef>, Dict<'a>)> {
+    fn widget(
+        &mut self,
+        item: MaybeRef<Object<'a>>,
+    ) -> Result<Option<(Option<ObjRef>, Dict<'a>)>, PdfError> {
         let id = item.as_obj_ref();
         let widget = match item {
-            MaybeRef::Ref(id) => self.xref.get::<Dict<'a>>(id.into())?,
-            MaybeRef::NotRef(object) => object.into_dict()?,
+            MaybeRef::Ref(id) => self.dict(id)?,
+            // It counts with the list that it is written in.
+            MaybeRef::NotRef(object) => object.into_dict(),
         };
-        let subtype = widget.get::<Name<'a>>("Subtype")?;
-        (subtype.as_str() == "Widget").then_some((id, widget))
+        let Some(widget) = widget else {
+            return Ok(None);
+        };
+        let Some(subtype) = widget.get::<Name<'a>>("Subtype") else {
+            return Ok(None);
+        };
+        self.charge(subtype.len())?;
+        Ok((subtype.as_str() == "Widget").then_some((id, widget)))
     }
 
     /// The widget and its parents, nearest first. Ends at a cycle.
-    fn chain(&mut self, id: Option<ObjRef>, widget: Dict<'a>) -> Vec<Dict<'a>> {
+    fn chain(&mut self, id: Option<ObjRef>, widget: Dict<'a>) -> Result<Vec<Dict<'a>>, PdfError> {
         let mut seen: Vec<ObjRef> = id.into_iter().collect();
         let mut chain = vec![widget];
         while let Some(field) = chain.last()
@@ -354,18 +426,36 @@ impl<'a> FieldTree<'a> {
                 Some(id) if seen.contains(&id) => None,
                 Some(id) => {
                     seen.push(id);
-                    let xref = self.xref;
-                    let parent = self.parents.entry(id);
-                    parent.or_insert_with(|| xref.get(id.into())).clone()
+                    self.parent(id)?
                 }
-                None => field.get::<Dict<'a>>("Parent"),
+                None => self.own_dict(field, "Parent")?,
             };
             let Some(parent) = parent else {
                 break;
             };
             chain.push(parent);
         }
-        chain
+        Ok(chain)
+    }
+
+    fn parent(&mut self, id: ObjRef) -> Result<Option<Dict<'a>>, PdfError> {
+        if let Some(parent) = self.parents.get(&id) {
+            return Ok(parent.clone());
+        }
+        let parent = self.dict(id)?;
+        self.parents.insert(id, parent.clone());
+        Ok(parent)
+    }
+
+    /// The first state in the normal appearance of a button that isn't `Off`.
+    fn first_on_state(&mut self, widget: &Dict<'a>) -> Result<Option<Vec<u8>>, PdfError> {
+        let Some(appearance) = self.own_dict(widget, "AP")? else {
+            return Ok(None);
+        };
+        match self.own(&appearance, "N")? {
+            Some(Object::Dict(states)) => Ok(first_on_state(&states)),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -387,22 +477,30 @@ impl<'a> Reader<'a> {
         let Some(bounds) = bounds(widget, frame) else {
             return Ok(None);
         };
-        let Some(Object::Name(field_type)) = inherited(chain, "FT") else {
+        let corners = widget.get::<Array<'a>>("Rect");
+        let corners = corners.map_or(0, |corners| corners.data().len());
+        self.tree.charge(corners)?;
+        let Some(Object::Name(field_type)) = self.tree.inherited(chain, "FT")? else {
             return Ok(None);
         };
-        let field_flags = flags(inherited(chain, "Ff"));
-        let value = inherited(chain, "V");
+        let field_flags = flags(self.tree.inherited(chain, "Ff")?);
+        let value = self.tree.inherited(chain, "V")?;
         let kind = match field_type.as_str() {
             "Tx" => FieldKind::Text {
                 multiline: has_bit(field_flags, 13),
-                max_length: inherited(chain, "MaxLen")
+                max_length: self
+                    .tree
+                    .inherited(chain, "MaxLen")?
                     .and_then(Object::into_number)
                     .and_then(|length| u32::try_from(length.as_i64()).ok()),
             },
             "Btn" if has_bit(field_flags, 17) => FieldKind::PushButton,
             "Btn" => self.button(widget, has_bit(field_flags, 16), value.as_ref())?,
             "Ch" => FieldKind::Choice {
-                options: self.options(inherited(chain, "Opt"))?,
+                options: {
+                    let options = self.tree.inherited(chain, "Opt")?;
+                    self.options(options)?
+                },
                 combo: has_bit(field_flags, 18),
                 multi_select: has_bit(field_flags, 22),
             },
@@ -413,10 +511,14 @@ impl<'a> Reader<'a> {
         };
         let (value, default_value) = match kind {
             FieldKind::PushButton | FieldKind::Signature { .. } => (None, None),
-            _ => (self.value(value)?, self.value(inherited(chain, "DV"))?),
+            _ => {
+                let value = self.value(value)?;
+                let default_value = self.tree.inherited(chain, "DV")?;
+                (value, self.value(default_value)?)
+            }
         };
         let (name, tooltip) = self.name_and_tooltip(chain)?;
-        let widget_flags = flags(own(widget, "F"));
+        let widget_flags = flags(self.tree.own(widget, "F")?);
         Ok(Some(FormField {
             name,
             tooltip,
@@ -442,9 +544,11 @@ impl<'a> Reader<'a> {
         let mut parts = Vec::new();
         for field in chain {
             if parts.is_empty() && tooltip.is_none() {
-                tooltip = self.text(own(field, "TU"))?;
+                let text = self.tree.own(field, "TU")?;
+                tooltip = self.text(text)?;
             }
-            let part = self.text(own(field, "T"))?;
+            let part = self.tree.own(field, "T")?;
+            let part = self.text(part)?;
             if let Some(part) = part.filter(|part| !part.is_empty()) {
                 if !parts.is_empty() {
                     self.charge(1)?;
@@ -464,11 +568,12 @@ impl<'a> Reader<'a> {
         radio: bool,
         value: Option<&Object<'a>>,
     ) -> Result<FieldKind, PdfError> {
-        let shown = own(widget, "AS");
+        let shown = self.tree.own(widget, "AS")?;
         let shown = shown.as_ref().and_then(state);
         let value = value.and_then(state);
         let is_on = |state: &&[u8]| **state != *b"Off";
-        let on_state = first_on_state(widget)
+        let on_state = self.tree.first_on_state(widget)?;
+        let on_state = on_state
             .or_else(|| shown.filter(is_on).map(<[u8]>::to_vec))
             // The value of a radio group says nothing about a single button.
             .or_else(|| {
@@ -492,13 +597,13 @@ impl<'a> Reader<'a> {
         let Some(Object::Array(options)) = options else {
             return Ok(read);
         };
-        let xref = self.tree.xref;
-        for option in items(xref, &options) {
+        for option in options.raw_iter() {
             self.charge(ITEM_BYTES)?;
-            let (export, display) = match option {
+            let (export, display) = match self.tree.item(option)? {
                 Some(Object::Array(pair)) => {
-                    let mut pair = items(xref, &pair);
-                    (pair.next().flatten(), pair.next().flatten())
+                    let mut pair = pair.raw_iter();
+                    let mut next = || pair.next().map(|item| self.tree.item(item)).transpose();
+                    (next()?.flatten(), next()?.flatten())
                 }
                 option => (option, None),
             };
@@ -524,8 +629,9 @@ impl<'a> Reader<'a> {
             return self.text(value);
         };
         let mut lines = Vec::new();
-        for item in items(self.tree.xref, &selected) {
+        for item in selected.raw_iter() {
             self.charge(ITEM_BYTES)?;
+            let item = self.tree.item(item)?;
             lines.extend(self.text(item)?);
         }
         self.check_list(&selected)?;
@@ -604,12 +710,8 @@ fn state<'o>(object: &'o Object<'_>) -> Option<&'o [u8]> {
     }
 }
 
-/// The first state in the normal appearance of a button that isn't `Off`.
-fn first_on_state(widget: &Dict<'_>) -> Option<Vec<u8>> {
-    let appearance = widget.get::<Dict<'_>>("AP")?;
-    let Some(Object::Dict(states)) = own(&appearance, "N") else {
-        return None;
-    };
+/// The first of the states of a button that isn't `Off`.
+fn first_on_state(states: &Dict<'_>) -> Option<Vec<u8>> {
     let mut names: Vec<Name<'_>> = states.keys().filter(|name| **name != *b"Off").collect();
     if names.len() > 1 {
         // hayro doesn't keep the order, so the entries are read as an array.
@@ -818,6 +920,220 @@ mod tests {
         let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
         let bytes = first_annotations(&pdf).data().len();
         assert_list_bytes(&pdf, 0, bytes);
+    }
+
+    /// The smallest limit with which the fields can be read.
+    fn object_bytes(doc: lopdf::Document) -> usize {
+        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        let is_enough = |object_bytes| {
+            let limits = Limits {
+                object_bytes,
+                ..Default::default()
+            };
+            match read(&pdf, limits) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(error, PdfError::TooComplex);
+                    false
+                }
+            }
+        };
+        let (mut low, mut high) = (0, Limits::default().object_bytes);
+        assert!(is_enough(high));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if is_enough(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    /// A dictionary of more than 10,000 bytes that is no use in a form.
+    fn large_dict() -> Dictionary {
+        dictionary! { "Padding" => string(&"x".repeat(10_000)) }
+    }
+
+    /// `doc` makes a file with that many references to a large dictionary. Each
+    /// further one must cost the same.
+    #[track_caller]
+    fn assert_each_reference_counts(doc: impl Fn(usize) -> lopdf::Document) {
+        let [one, two, three] = [1, 2, 3].map(|references| object_bytes(doc(references)));
+        assert!(two - one > 10_000, "{one} {two}");
+        assert_eq!(three - two, two - one);
+    }
+
+    #[test]
+    fn each_reference_to_an_annotation_counts() {
+        assert_each_reference_counts(|references| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let id = doc.add_object(large_dict());
+            let list = vec![lopdf::Object::Reference(id); references];
+            common::page_mut(&mut doc, 1).set("Annots", list);
+            doc
+        });
+    }
+
+    #[test]
+    fn each_reference_in_a_list_of_choices_counts() {
+        for key in ["Opt", "V", "DV"] {
+            assert_each_reference_counts(|references| {
+                let mut doc = common::document(&[common::Page::default()]);
+                let id = doc.add_object(large_dict());
+                let list = lopdf::Object::Array(vec![id.into(); references]);
+                let mut field = dictionary! { "FT" => "Ch" };
+                field.set(key, list);
+                common::add_field(&mut doc, 1, field);
+                doc
+            });
+        }
+    }
+
+    /// Entries that are read, whether each refers to the dictionary or holds it.
+    #[test]
+    fn entries_of_each_widget_count() {
+        let keys = ["FT", "Ff", "V", "DV", "MaxLen", "T", "TU", "F"];
+        for key in keys {
+            for is_reference in [true, false] {
+                let with = |is_large: bool| {
+                    let mut doc = common::document(&[common::Page::default()]);
+                    let value = if is_large {
+                        large_dict()
+                    } else {
+                        Dictionary::new()
+                    };
+                    let value: lopdf::Object = if is_reference {
+                        doc.add_object(value).into()
+                    } else {
+                        value.into()
+                    };
+                    let mut field = dictionary! { "FT" => "Tx" };
+                    field.set(key, value);
+                    common::add_field(&mut doc, 1, field);
+                    object_bytes(doc)
+                };
+                let more = with(true) - with(false);
+                // One that is written in the widget counts with it as well.
+                let least = if is_reference { 10_000 } else { 20_000 };
+                assert!(more > least, "{key} {is_reference}: {more}");
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_and_place_count() {
+        let with = |key: &str, value: lopdf::Object| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let value = doc.add_object(value);
+            let mut field = dictionary! { "FT" => "Btn" };
+            field.set(key, value);
+            common::add_field(&mut doc, 1, field);
+            object_bytes(doc)
+        };
+        for key in ["AP", "AS"] {
+            let more = with(key, large_dict().into()) - with(key, Dictionary::new().into());
+            assert!(more > 10_000, "{key}: {more}");
+        }
+        // What follows the four numbers isn't used.
+        let place = |more: usize| lopdf::Object::Array(vec![100.into(); 4 + more]);
+        let more = with("Rect", place(5_000)) - with("Rect", place(0));
+        assert!(more > 10_000, "{more}");
+    }
+
+    #[test]
+    fn states_of_each_button_count() {
+        let with = |buttons: usize| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let states = doc.add_object(dictionary! { "On" => large_dict() });
+            for _ in 0..buttons {
+                let field = dictionary! {
+                    "FT" => "Btn",
+                    "AP" => dictionary! { "N" => states },
+                };
+                common::add_field(&mut doc, 1, field);
+            }
+            object_bytes(doc)
+        };
+        let one = with(1);
+        assert!(one > 10_000);
+        assert_eq!(with(3), 3 * one);
+    }
+
+    /// hayro doesn't find the field type at first. A wrong offset then makes it
+    /// search the file for objects, so the second widget has one.
+    #[test]
+    fn entry_found_by_a_late_repair_is_read() {
+        let mut doc = common::document(&[common::Page::default()]);
+        let name = doc.add_object(lopdf::Object::Name(b"Tx".to_vec()));
+        let widgets = [0, 1].map(|_| common::add_field(&mut doc, 1, dictionary! { "FT" => name }));
+        let mut bytes = common::save_classic(doc);
+        let table = bytes.windows(5).rposition(|window| window == b"\nxref");
+        let table = table.expect("the table");
+        // The entry of an object: its offset is wrong, or it isn't in use.
+        let mut change = |(number, _): lopdf::ObjectId, at: usize, with: u8| {
+            let lines: Vec<usize> = bytes[table + 1..]
+                .iter()
+                .enumerate()
+                .filter_map(|(at, byte)| (*byte == b'\n').then_some(table + 2 + at))
+                .collect();
+            let entry = lines[1 + number as usize];
+            bytes[entry + at] = with;
+        };
+        change(name, 17, b'f');
+        change(widgets[1], 1, b'9');
+        let pdf = Pdf::new(bytes).expect("the file must open");
+        assert_eq!(count(&pdf, Limits::default()), Ok(1));
+    }
+
+    /// An appearance that refers back to its widget has no states.
+    #[test]
+    fn appearance_that_is_the_widget_has_no_states() {
+        let mut doc = common::document(&[common::Page::default()]);
+        let id = common::add_field(&mut doc, 1, dictionary! { "FT" => "Btn", "AS" => "Yes" });
+        let appearance = doc.add_object(dictionary! { "N" => id });
+        let field = doc.get_dictionary_mut(id).expect("the field");
+        field.set("AP", appearance);
+        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        let fields = read(&pdf, Limits::default()).expect("the fields");
+        let kind = FieldKind::CheckBox {
+            on_state: "Yes".into(),
+            checked: true,
+        };
+        assert!(fields[0].kind == kind);
+    }
+
+    #[test]
+    fn field_that_is_its_own_value_is_not_signed() {
+        let mut doc = common::document(&[common::Page::default()]);
+        let id = common::add_field(&mut doc, 1, dictionary! { "FT" => "Sig" });
+        let field = doc.get_dictionary_mut(id).expect("the field");
+        field.set("V", id);
+        let pdf = Pdf::new(common::save_classic(doc)).expect("the file must open");
+        let fields = read(&pdf, Limits::default()).expect("the fields");
+        assert!(fields[0].kind == FieldKind::Signature { signed: false });
+    }
+
+    /// A parent is kept, so it is parsed once for all its widgets.
+    #[test]
+    fn shared_parent_counts_once() {
+        let with = |is_large: bool| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let mut parent = if is_large {
+                large_dict()
+            } else {
+                Dictionary::new()
+            };
+            parent.set("FT", "Tx");
+            let parent = doc.add_object(parent);
+            for _ in 0..3 {
+                common::add_field(&mut doc, 1, dictionary! { "Parent" => parent });
+            }
+            object_bytes(doc)
+        };
+        let more = with(true) - with(false);
+        assert!((10_000..10_100).contains(&more), "{more}");
     }
 
     #[test]
