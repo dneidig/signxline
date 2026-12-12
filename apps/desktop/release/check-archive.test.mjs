@@ -178,6 +178,39 @@ test("rights_must_be_enough", () => {
   }
 });
 
+test("rights_must_not_be_more_than_755", () => {
+  const withMode = (name, mode, type = "0") =>
+    entry(name, {
+      type,
+      content: type === "0" ? "x" : "",
+      mode: `${mode.padStart(7, "0")}\0`,
+    });
+  const info = `${CONTENTS}/Info.plist`;
+
+  // The most that is allowed.
+  const most = [...FOLDERS, withMode(info, "755"), withMode(EXECUTABLE, "755")];
+  assert.equal(checkArchive(pack(most)), 5);
+
+  // Setuid, setgid, sticky, write for the group or for others, a higher bit.
+  const more = ["4755", "2755", "1755", "775", "757", "777", "6755", "10755"];
+  for (const mode of more) {
+    assertRefused(
+      pack([...FOLDERS, INFO, withMode(EXECUTABLE, mode)]),
+      `${EXECUTABLE}: the mode is ${mode}, and it may have no more than 755`,
+    );
+    assertEntryRefused(
+      withMode(`${CONTENTS}/a/`, mode, "5"),
+      `${CONTENTS}/a/: the mode is ${mode}, and it may have no more than 755`,
+    );
+  }
+  for (const mode of ["4644", "664", "646", "666"]) {
+    assertEntryRefused(
+      withMode(`${CONTENTS}/a`, mode),
+      `${CONTENTS}/a: the mode is ${mode}, and it may have no more than 755`,
+    );
+  }
+});
+
 test("folder_must_come_before_what_is_in_it", () => {
   const info = `${CONTENTS}/Info.plist`;
   const rule = "its folder doesn't come before it";

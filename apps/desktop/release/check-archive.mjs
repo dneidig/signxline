@@ -122,6 +122,11 @@ function neededMode(path, type) {
   return path === PROGRAM ? 0o555 : 0o444;
 }
 
+// The rights that an entry may have at most. Setuid, setgid and the sticky bit
+// have no use in the app, and neither has the right of the group or of others
+// to write in it.
+const ALLOWED = 0o755;
+
 // Throws if an entry breaks a rule. Returns its name without the `/` that a
 // folder has at its end.
 function checkEntry({ name, type, size, mode }) {
@@ -152,6 +157,9 @@ function checkEntry({ name, type, size, mode }) {
   const needed = neededMode(path, type);
   if ((mode & needed) !== needed) {
     throw new Error(`the mode is ${mode.toString(8)}, and it needs at least ${needed.toString(8)}`);
+  }
+  if ((mode & ~ALLOWED) !== 0) {
+    throw new Error(`the mode is ${mode.toString(8)}, and it may have no more than ${ALLOWED.toString(8)}`);
   }
   return path;
 }
