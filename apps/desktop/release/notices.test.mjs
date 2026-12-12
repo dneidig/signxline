@@ -750,6 +750,19 @@ test("npm_package_must_say_what_it_is", (t) => {
   assert.ok(missing[0].startsWith("node_modules/a: node_modules/a/x.js: ENOENT"), missing[0]);
 });
 
+test("npm_package_with_an_unlisted_licence_is_a_problem", (t) => {
+  const root = folder(t, {
+    ...npmFiles("a", { licence: "GPL-3.0" }),
+    ...npmFiles("b", { licence: "SEE LICENSE IN x" }),
+  });
+  const { packages, problems } = npm(["node_modules/a/index.js", "node_modules/b/index.js"], root);
+  assert.deepEqual(packages, []);
+  assert.deepEqual(problems, [
+    "node_modules/a: licence not in the list: GPL-3.0",
+    'node_modules/b: not a licence expression: "SEE LICENSE IN x"',
+  ]);
+});
+
 test("notices_in_the_code_are_found", (t) => {
   const files = {
     LICENSE: "Text",
@@ -1074,7 +1087,7 @@ function makeApp(t) {
 
   const release = join(root, "apps/desktop/release");
   mkdirSync(release);
-  for (const name of ["notices.mjs", "lib", "licence-texts"]) {
+  for (const name of ["notices.mjs", "npm-licences.mjs", "lib", "licence-texts"]) {
     cpSync(join(RELEASE, name), join(release, name), { recursive: true });
   }
 

@@ -1,5 +1,6 @@
-// Checks the licence of every npm package in a lock file against the list in
-// CLEAN_ROOM.md, "Provenance".
+// Checks every npm package in a lock file: that the lock file records
+// registry.npmjs.org as its source and a sha512 integrity, and that its licence is
+// in the list in CLEAN_ROOM.md, "Provenance". For Rust, deny.toml does both.
 //
 //   node release/npm-licences.mjs <package-lock.json>
 //
@@ -22,10 +23,15 @@ const ALLOWED = new Set([
 
 const OPERATORS = new Set(["AND", "OR", "WITH"]);
 
+// The one place packages may come from, and the hash npm writes for them.
+const REGISTRY = "https://registry.npmjs.org/";
+// A sha512 hash is 64 bytes: 86 characters of base64 and "==".
+const SHA512 = /^sha512-[A-Za-z0-9+/]{86}==$/;
+
 // Whether an SPDX licence expression can be met with listed licences alone.
 // Throws if it isn't an expression. It is always read to its end, so that an
 // allowed first part doesn't hide an unreadable rest.
-function isAllowed(expression) {
+export function isAllowed(expression) {
   const tokens = expression.match(/[()]|[^\s()]+/g) ?? [];
   let next = 0;
 
@@ -95,6 +101,21 @@ function problem(entry) {
   }
   if (entry.link) {
     return "a link, so its licence isn't in this file";
+  }
+  // The source comes first, so a package from elsewhere is rejected for that.
+  const resolved = entry.resolved;
+  if (resolved === undefined) {
+    return "no resolved address";
+  }
+  if (typeof resolved !== "string" || !resolved.startsWith(REGISTRY)) {
+    return `not from registry.npmjs.org: ${JSON.stringify(resolved)}`;
+  }
+  const integrity = entry.integrity;
+  if (integrity === undefined) {
+    return "no sha512 integrity";
+  }
+  if (typeof integrity !== "string" || !SHA512.test(integrity)) {
+    return `integrity is not sha512: ${JSON.stringify(integrity)}`;
   }
   const licence = entry.license;
   if (licence === undefined) {

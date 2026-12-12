@@ -18,9 +18,24 @@ function rejectedPaths(packages) {
   return checkLockFile(lockFile(packages)).rejected.map(({ path }) => path);
 }
 
+// A made-up hash of the right form.
+const INTEGRITY = `sha512-${"a".repeat(86)}==`;
+
+// A package entry from the registry, with these fields.
+function fromRegistry(fields) {
+  const resolved = "https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+  return { resolved, integrity: INTEGRITY, ...fields };
+}
+
 // Whether a lock file with one package of this licence passes.
 function passes(license) {
-  return rejectedPaths({ "node_modules/a": { version: "1.0.0", license } }).length === 0;
+  const packages = { "node_modules/a": fromRegistry({ version: "1.0.0", license }) };
+  return rejectedPaths(packages).length === 0;
+}
+
+// The reasons a lock file with this one package is rejected for.
+function reasons(entry) {
+  return checkLockFile(lockFile({ "node_modules/a": entry })).rejected.map(({ reason }) => reason);
 }
 
 test("accepts_the_listed_licences", () => {
@@ -74,14 +89,73 @@ test("rejects_a_missing_or_unreadable_licence", () => {
   }
 });
 
+test("accepts_a_package_from_the_registry", () => {
+  assert.deepEqual(reasons(fromRegistry({ version: "1.0.0", license: "MIT" })), []);
+});
+
+test("rejects_a_package_from_elsewhere", () => {
+  for (const resolved of [
+    undefined,
+    null,
+    42,
+    ["https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    "http://registry.npmjs.org/a/-/a-1.0.0.tgz",
+    "https://registry.npmjs.org.evil.example/a/-/a-1.0.0.tgz",
+    "https://example.com/a/-/a-1.0.0.tgz",
+    "git+https://github.com/x/y.git",
+    "file:../x",
+  ]) {
+    const entry = fromRegistry({ version: "1.0.0", license: "MIT", resolved });
+    const expected =
+      resolved === undefined ? "no resolved address" : /^not from registry\.npmjs\.org: /;
+    const [reason, ...more] = reasons(entry);
+    assert.equal(more.length, 0, JSON.stringify(resolved));
+    if (typeof expected === "string") {
+      assert.equal(reason, expected);
+    } else {
+      assert.match(reason ?? "", expected, JSON.stringify(resolved));
+    }
+  }
+});
+
+test("rejects_a_missing_or_weak_integrity", () => {
+  for (const integrity of [
+    undefined,
+    null,
+    42,
+    "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=",
+    `sha256-${"a".repeat(43)}=`,
+    "sha512-",
+    "sha512-a",
+    `sha512-${"a".repeat(85)}==`,
+    "sha512-abc def",
+    `${INTEGRITY}\n`,
+  ]) {
+    const entry = fromRegistry({ version: "1.0.0", license: "MIT", integrity });
+    const expected = integrity === undefined ? "no sha512 integrity" : /^integrity is not sha512: /;
+    const [reason, ...more] = reasons(entry);
+    assert.equal(more.length, 0, JSON.stringify(integrity));
+    if (typeof expected === "string") {
+      assert.equal(reason, expected);
+    } else {
+      assert.match(reason ?? "", expected, JSON.stringify(integrity));
+    }
+  }
+});
+
+test("rejects_a_bad_source_before_the_licence", () => {
+  const entry = fromRegistry({ version: "1.0.0", license: "GPL-3.0", resolved: "file:../x" });
+  assert.deepEqual(reasons(entry), ['not from registry.npmjs.org: "file:../x"']);
+});
+
 test("counts_dev_and_optional_packages", () => {
-  const bad = { version: "1.0.0", license: "GPL-3.0" };
+  const bad = fromRegistry({ version: "1.0.0", license: "GPL-3.0" });
   const packages = {
     "node_modules/dev": { ...bad, dev: true },
     "node_modules/optional": { ...bad, optional: true },
     "node_modules/a/node_modules/nested": bad,
     "node_modules/link": { link: true, license: "MIT" },
-    "node_modules/good": { version: "1.0.0", license: "MIT" },
+    "node_modules/good": fromRegistry({ version: "1.0.0", license: "MIT" }),
   };
   assert.equal(checkLockFile(lockFile(packages)).checked, 5);
   assert.deepEqual(rejectedPaths(packages), [
@@ -93,14 +167,14 @@ test("counts_dev_and_optional_packages", () => {
 });
 
 test("skips_only_the_root_package", () => {
-  const bad = { version: "1.0.0", license: "UNLICENSED" };
-  const good = { version: "1.0.0", license: "MIT" };
+  const bad = fromRegistry({ version: "1.0.0", license: "UNLICENSED" });
+  const good = fromRegistry({ version: "1.0.0", license: "MIT" });
   assert.deepEqual(rejectedPaths({ "": bad, "node_modules/a": good }), []);
   assert.deepEqual(rejectedPaths({ "": bad, "packages/a": bad }), ["packages/a"]);
 });
 
 test("refuses_a_file_without_packages_or_of_another_version", () => {
-  const packages = { "node_modules/a": { version: "1.0.0", license: "MIT" } };
+  const packages = { "node_modules/a": fromRegistry({ version: "1.0.0", license: "MIT" }) };
   for (const text of [
     "",
     "{}",
@@ -124,15 +198,15 @@ test("command_sets_the_exit_code", (t) => {
     return spawnSync(process.execPath, [script, file], { encoding: "utf8" });
   };
 
-  const good = run({ "node_modules/a": { version: "1.0.0", license: "MIT" } });
+  const good = run({ "node_modules/a": fromRegistry({ version: "1.0.0", license: "MIT" }) });
   assert.equal(good.status, 0, good.stderr);
   assert.equal(good.stderr, "");
   // Shows that the check ran: a script that does nothing exits with 0 too.
   assert.match(good.stdout, /1 packages/);
 
   const bad = run({
-    "node_modules/a": { version: "1.2.3", license: "GPL-3.0" },
-    "node_modules/b": { version: "4.5.6" },
+    "node_modules/a": fromRegistry({ version: "1.2.3", license: "GPL-3.0" }),
+    "node_modules/b": fromRegistry({ version: "4.5.6" }),
   });
   assert.equal(bad.status, 1);
   const lines = bad.stderr.trimEnd().split("\n");

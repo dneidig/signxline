@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { attempt, isMain, oneLine, report } from "./lib/cli.mjs";
 import { decodeUtf8, isObject } from "./lib/data.mjs";
+import { isAllowed } from "./npm-licences.mjs";
 
 const APP = fileURLToPath(new URL("../", import.meta.url));
 const REPOSITORY = fileURLToPath(new URL("../../../", import.meta.url));
@@ -390,6 +391,16 @@ function npmPackage(root, folder, ids) {
   const { name, version, license: licence } = JSON.parse(readText(path, "package.json"));
   if (![name, version, licence].every((value) => typeof value === "string" && value !== "")) {
     throw new Error("package.json has no name, no version or no licence");
+  }
+  // Only a listed licence, as npm-licences.mjs checks it in the lock file.
+  let allowed;
+  try {
+    allowed = isAllowed(licence);
+  } catch {
+    throw new Error(`not a licence expression: ${JSON.stringify(licence)}`);
+  }
+  if (!allowed) {
+    throw new Error(`licence not in the list: ${licence}`);
   }
   const licences = readTexts(path, LICENCE_FILE);
   if (licences.length === 0) {
