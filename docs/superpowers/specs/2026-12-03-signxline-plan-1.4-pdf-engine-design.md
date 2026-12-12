@@ -679,6 +679,9 @@ workspace of its own like `spikes/`:
   CPU-time and wall-clock limits. Messages are length-prefixed on stdin and
   stdout (SP1 design §3.1). 1.4b defines them.
   The library has no serialisation.
+- Only the worker's limits bound the time. A file made for it can take minutes
+  to open in hayro alone, before any limit in §3.5 counts. So the limits must
+  cover `open` and `has_signatures` too, and a file that reaches one is refused.
 - A file can open and still fail to be rewritten (§9). 1.4b should try a
   stamp during preparation and refuse the file then. Otherwise the failure
   would come at completion, after everyone has signed.

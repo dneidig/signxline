@@ -169,7 +169,8 @@ pub(crate) struct Limits {
     /// of the limit: hayro can have searched a damaged object stream for it, and
     /// doesn't say so. It can also have decoded one, which takes much longer and
     /// isn't measured. White space and comments around other objects don't count,
-    /// though hayro skips them each time.
+    /// though hayro skips them each time. A limit for these would not bound the
+    /// time: hayro does the same when it opens a file, where nothing can count it.
     pub(crate) searched_bytes: usize,
 }
 

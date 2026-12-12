@@ -67,6 +67,12 @@ limits above bound the results, not the work or the memory: a compressed stream
 is decoded in full before its size is counted, so a small file can need far more
 memory than any limit.
 
+Opening a file can take very long too, even one that isn't damaged. hayro reads
+parts of a file again and again, and the time can grow with the square of the
+file's size. A file of 2.3 MB that was made for it took more than four minutes to
+open in hayro alone, and other calls can take several times as long. So the time
+limit must cover every call, also `open`.
+
 Rust's panic hook runs before a panic is caught, and its message can quote the
 document. A program that keeps its stderr should set a hook that prints no
 message.
