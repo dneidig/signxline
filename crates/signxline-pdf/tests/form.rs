@@ -741,6 +741,27 @@ fn references_to_a_number_or_null_do_not_hide_others() {
     }
 }
 
+/// Where the entry of an object in use starts in the cross-reference table.
+#[track_caller]
+fn table_entry(bytes: &[u8], id: lopdf::ObjectId) -> usize {
+    let table = bytes.windows(6).rposition(|window| window == b"\nxref\n");
+    let table = table.expect("the table") + 6;
+    let first = bytes[table..].iter().position(|byte| *byte == b'\n');
+    let first = table + first.expect("the first entry") + 1;
+    assert!(bytes[table..].starts_with(b"0 "), "not one section");
+    let entry = first + 20 * id.0 as usize;
+    assert_eq!(bytes[entry + 17], b'n');
+    entry
+}
+
+/// Gives the second object the offset of the first one.
+#[track_caller]
+fn copy_offset(bytes: &mut [u8], from: lopdf::ObjectId, to: lopdf::ObjectId) {
+    let from = table_entry(bytes, from);
+    let to = table_entry(bytes, to);
+    bytes.copy_within(from..from + 10, to);
+}
+
 /// The offset of the widget leads to a number. hayro only notices that when it
 /// doesn't look for a dictionary.
 #[test]
@@ -752,20 +773,51 @@ fn widget_with_the_offset_of_a_number_is_read() {
         add_field(&mut doc, 1, field)
     });
     let mut bytes = common::save_classic(doc);
-
-    let table = bytes.windows(6).rposition(|window| window == b"\nxref\n");
-    let table = table.expect("the table") + 6;
-    let first = bytes[table..].iter().position(|byte| *byte == b'\n');
-    let first = table + first.expect("the first entry") + 1;
-    assert!(bytes[table..].starts_with(b"0 "), "not one section");
-    let entry = |id: lopdf::ObjectId| first + 20 * id.0 as usize;
-    assert_eq!(bytes[entry(number) + 17], b'n');
-    assert_eq!(bytes[entry(widget) + 17], b'n');
-    bytes.copy_within(entry(number)..entry(number) + 10, entry(widget));
+    copy_offset(&mut bytes, number, widget);
 
     let doc = Document::open(bytes).expect("the file must open");
     let fields = doc.form_fields().expect("the fields");
     assert_eq!(names(&fields), ["a", "b"]);
+}
+
+/// The type is inherited, so without the parent the field would be missing
+/// without an error.
+#[test]
+fn parent_with_the_offset_of_a_number_is_read() {
+    let mut doc = one_page();
+    let number = doc.add_object(7);
+    let parent = doc.add_object(dictionary! { "FT" => "Tx", "T" => string("p") });
+    for name in ["a", "b"] {
+        let field = dictionary! { "Parent" => parent, "T" => string(name) };
+        add_field(&mut doc, 1, field);
+    }
+    let mut bytes = common::save_classic(doc);
+    copy_offset(&mut bytes, number, parent);
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert_eq!(names(&fields), ["p.a", "p.b"]);
+}
+
+/// The table says that the parent isn't in use. The wrong offset of the second
+/// widget makes hayro search the file for objects, so the third one has it.
+#[test]
+fn parent_found_by_a_late_repair_is_read() {
+    let mut doc = one_page();
+    let number = doc.add_object(7);
+    let parent = doc.add_object(dictionary! { "FT" => "Tx", "T" => string("p") });
+    let [_, second, _] = ["a", "b", "c"].map(|name| {
+        let field = dictionary! { "Parent" => parent, "T" => string(name) };
+        add_field(&mut doc, 1, field)
+    });
+    let mut bytes = common::save_classic(doc);
+    copy_offset(&mut bytes, number, second);
+    let entry = table_entry(&bytes, parent);
+    bytes[entry + 17] = b'f';
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert!(names(&fields).ends_with(&["p.b", "p.c"]));
 }
 
 #[test]

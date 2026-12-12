@@ -154,11 +154,12 @@ pub(crate) struct Limits {
     /// About how many bytes are parsed for the objects that are read: the
     /// annotations, their parents, their entries and what list items refer to.
     /// hayro parses an object again for each use, so one that many widgets or
-    /// lists refer to counts each time. Only a parent is kept and counts once, but
-    /// its entries count for each widget. What can't be read doesn't count, because
-    /// hayro doesn't say how long it is. Nor does a parent or an `/AP` that isn't a
-    /// dictionary, a place that can't be used, a subtype that isn't a name, or what
-    /// hayro looks up by itself.
+    /// lists refer to counts each time. Only a dictionary that is referred to
+    /// as a parent is kept and counts once, but its entries count for each widget.
+    /// What can't be read doesn't count, because hayro doesn't say how long it is.
+    /// Nor does an `/AP` or a parent written in its widget that isn't a dictionary,
+    /// a place that can't be used, a subtype that isn't a name, or what hayro looks
+    /// up by itself.
     pub(crate) object_bytes: usize,
 }
 
@@ -337,7 +338,7 @@ struct FieldTree<'a> {
     /// What is left of `Limits::object_bytes`.
     left: usize,
     /// Many widgets can share a parent with a long list of kids.
-    parents: HashMap<ObjRef, Option<Dict<'a>>>,
+    parents: HashMap<ObjRef, Dict<'a>>,
 }
 
 impl<'a> FieldTree<'a> {
@@ -374,6 +375,19 @@ impl<'a> FieldTree<'a> {
         Ok(dict)
     }
 
+    /// Like `dict`, but returns an object of another type too. Looking for one can
+    /// still find a dictionary. If a wrong offset leads to another object that
+    /// isn't one, hayro only notices the wrong number, and repairs its list of
+    /// objects, when it reads any type of object. Later reads use the repaired list
+    /// too, as after any other repair. It can hold an older version of an object
+    /// that was updated in a stream.
+    fn dict_or_other(&mut self, id: ObjRef) -> Result<Option<Object<'a>>, PdfError> {
+        match self.dict(id)? {
+            Some(dict) => Ok(Some(Object::Dict(dict))),
+            None => self.item(MaybeRef::Ref(id)),
+        }
+    }
+
     /// Like `own`, for an entry that must be a dictionary.
     fn own_dict(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Dict<'a>>, PdfError> {
         let entry = dict.get::<Dict<'a>>(key);
@@ -407,17 +421,8 @@ impl<'a> FieldTree<'a> {
         item: MaybeRef<Object<'a>>,
     ) -> Result<Option<(Option<ObjRef>, Dict<'a>)>, PdfError> {
         let id = item.as_obj_ref();
-        let dict = match id {
-            Some(id) => self.dict(id)?,
-            None => None,
-        };
-        let object = match dict {
-            Some(dict) => Some(Object::Dict(dict)),
-            // This can still find a dictionary. If a wrong offset leads to another
-            // object that isn't one, hayro only notices the wrong number, and
-            // repairs its list of objects, when it reads any type of object. Later
-            // reads use the repaired list too, as after any other repair. It can
-            // hold an older version of an object that was updated in a stream.
+        let object = match id {
+            Some(id) => self.dict_or_other(id)?,
             None => self.item(item)?,
         };
         let widget = match object {
@@ -457,13 +462,19 @@ impl<'a> FieldTree<'a> {
         Ok(chain)
     }
 
+    /// One that isn't found is looked for again the next time, because hayro can
+    /// have repaired its list of objects by then.
     fn parent(&mut self, id: ObjRef) -> Result<Option<Dict<'a>>, PdfError> {
         if let Some(parent) = self.parents.get(&id) {
-            return Ok(parent.clone());
+            return Ok(Some(parent.clone()));
         }
-        let parent = self.dict(id)?;
+        let parent = match self.dict_or_other(id)? {
+            Some(Object::Dict(dict)) => dict,
+            Some(Object::Stream(stream)) => stream.dict().clone(),
+            _ => return Ok(None),
+        };
         self.parents.insert(id, parent.clone());
-        Ok(parent)
+        Ok(Some(parent))
     }
 
     /// The first state in the normal appearance of a button that isn't `Off`.
@@ -1164,6 +1175,19 @@ mod tests {
         };
         let more = with(true) - with(false);
         assert!((10_000..10_100).contains(&more), "{more}");
+    }
+
+    /// A parent that can't be used isn't kept.
+    #[test]
+    fn each_reference_to_a_parent_that_is_no_dictionary_counts() {
+        assert_each_reference_counts(|references| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let parent = doc.add_object(string(&"x".repeat(10_001)));
+            for _ in 0..references {
+                common::add_field(&mut doc, 1, dictionary! { "Parent" => parent });
+            }
+            doc
+        });
     }
 
     #[test]
