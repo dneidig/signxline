@@ -255,6 +255,15 @@ fn dictionary_of<'a>(xref: &'a XRef, item: &Item<'a>) -> Option<Dict<'a>> {
     }
 }
 
+/// Whether this is `null`, or leads to it or nowhere.
+fn is_null<'a>(xref: &'a XRef, item: Item<'a>) -> bool {
+    let object = match item {
+        MaybeRef::Ref(id) => xref.get::<syntax::Object<'a>>(id.into()),
+        MaybeRef::NotRef(object) => Some(object),
+    };
+    matches!(object, None | Some(syntax::Object::Null(_)))
+}
+
 fn has_name_entry(dict: &Dict<'_>, key: &str, name: &[u8]) -> bool {
     let entry = dict.get::<Name<'_>>(key);
     entry.is_some_and(|entry| *entry == *name)
@@ -822,9 +831,12 @@ fn drawn_objects(pdf: &Pdf) -> Result<HashSet<ObjectIdentifier>, PdfError> {
             continue;
         };
         for item in annotations.raw_iter() {
-            if let Some(dict) = dictionary_of(xref, &item)
-                && !has_name_entry(&dict, "Subtype", b"Widget")
-            {
+            let Some(dict) = dictionary_of(xref, &item) else {
+                // The same for an item, which can be another list with widgets.
+                require(is_null(xref, item))?;
+                continue;
+            };
+            if !has_name_entry(&dict, "Subtype", b"Widget") {
                 walk.follow_entry(&dict, b"AP")?;
             }
         }

@@ -680,6 +680,53 @@ fn annotations_that_are_not_a_list_are_refused() {
     }
 }
 
+/// A widget in a list inside the list would stay too. One that is a stream would
+/// as well, but the comparison finds it.
+#[test]
+fn items_that_are_not_annotations_are_refused() {
+    type Item = fn(&mut lopdf::Document, Dictionary) -> Object;
+    let wrong: [(&str, Item); 5] = [
+        ("a list", |_, widget| vec![widget.into()].into()),
+        ("a reference to a list", |doc, widget| {
+            doc.add_object(vec![widget.into()]).into()
+        }),
+        ("a reference to a stream", |doc, widget| {
+            doc.add_object(Stream::new(widget, Vec::new())).into()
+        }),
+        ("a number", |_, _| 7.into()),
+        ("a reference to a number", |doc, _| doc.add_object(7).into()),
+    ];
+    for (name, item) in wrong {
+        let mut doc = common::document(&[Page::default()]);
+        let value = string("SecretValue");
+        let widget = dictionary! { "Subtype" => "Widget", "FT" => "Tx", "V" => value };
+        let item = item(&mut doc, widget);
+        common::add_annotation(&mut doc, 1, dictionary! { "Subtype" => "Link" });
+        common::add_annotation(&mut doc, 1, item);
+        let doc = open(doc);
+        let removed = doc.remove_form_fields().map(|bytes| bytes.len());
+        assert_eq!(removed, Err(PdfError::CannotRewrite), "{name}");
+        assert!(doc.stamp_all_pages(STAMP).is_ok(), "{name}");
+    }
+}
+
+/// Such an item leads to no annotation, and the others are still removed or kept.
+#[test]
+fn items_that_are_null_are_no_obstacle() {
+    let mut doc = common::document(&[Page::default()]);
+    let null = doc.add_object(Object::Null);
+    for item in [Object::Null, Object::Reference((9999, 0)), null.into()] {
+        common::add_annotation(&mut doc, 1, item);
+    }
+    let value = string("SecretValue");
+    let widget = dictionary! { "Subtype" => "Widget", "FT" => "Tx", "V" => value };
+    common::add_annotation(&mut doc, 1, widget);
+    common::add_annotation(&mut doc, 1, dictionary! { "Subtype" => "Link" });
+    let bytes = without_fields(doc);
+    assert!(!contains(&bytes, "SecretValue"));
+    assert!(contains(&bytes, "/Link"));
+}
+
 /// All of these mean that the page has no annotations (ISO 32000-2, 7.3.10).
 #[test]
 fn annotations_that_are_null_are_no_obstacle() {
