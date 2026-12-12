@@ -232,6 +232,24 @@ fn page_in_an_object_stream_with_a_wrong_offset_is_malformed() {
     assert_eq!(open_error(file(true)), PdfError::Malformed);
 }
 
+/// hayro stops at such an item, and the pages after it would be missing without an
+/// error.
+#[test]
+fn damaged_list_in_the_page_tree_is_malformed() {
+    let (doc, nodes) = nested_tree(2);
+    for id in [common::page_tree(&doc), nodes[0], nodes[1]] {
+        let mut doc = doc.clone();
+        let node = doc.get_dictionary_mut(id).expect("the node");
+        let kids = node.get_mut(b"Kids").and_then(Object::as_array_mut);
+        let kids = kids.expect("the kids");
+        kids.insert(kids.len() - 1, "DamagedItem".into());
+        let mut bytes = common::save_classic(doc);
+        let at = find(&bytes, b"/DamagedItem").expect("the mark");
+        bytes[at..at + 12].copy_from_slice(b"<<>>stream  ");
+        assert_eq!(open_error(bytes), PdfError::Malformed, "{id:?}");
+    }
+}
+
 /// It could be a page whose reference is damaged.
 #[test]
 fn other_objects_in_the_page_tree_are_malformed() {

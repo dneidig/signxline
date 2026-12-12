@@ -197,11 +197,11 @@ worker too.
   opens like any other.
 - hayro passes over a page that it can't find because of a wrong offset. So
   the page tree is walked a second time, in a way that makes hayro notice such
-  an offset. If the pages or their order differ, or the tree holds anything
-  that can't be a page, the result is `Malformed`. This can't show everything:
-  an object that can't be read at all looks like a missing one, and a list that
-  is damaged in the middle can end early. Without a readable page tree, hayro
-  searches the file for pages, and nothing shows whether it found the right ones.
+  an offset. If the pages or their order differ, the tree holds anything that
+  can't be a page, or a list in it can't be read to its end, the result is
+  `Malformed`. This can't show everything: an object that can't be read at all
+  looks like a missing one. Without a readable page tree, hayro searches the
+  file for pages, and nothing shows whether it found the right ones.
 - A file that opens with the empty password is accepted, as SP1 design §7
   refuses only PDFs that *need* a password. Stamping such a file writes it
   without encryption. See D-0142.

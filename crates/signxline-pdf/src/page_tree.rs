@@ -6,7 +6,7 @@ use hayro_syntax::Pdf;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Object};
 
 use crate::PdfError;
-use crate::form::{FieldTree, Limits};
+use crate::form::{FieldTree, Limits, check_complete};
 
 /// Walks the page tree as hayro does, but so that wrong offsets are noticed, and
 /// compares the pages with hayro's. hayro passes over what it can't read, and one
@@ -124,11 +124,15 @@ impl<'a> Walk<'a> {
         })
     }
 
-    /// The pages and nodes below a node.
+    /// The pages and nodes below a node. A list that can't be read to its end is an
+    /// error.
     fn kids(&mut self, node: &Dict<'a>) -> Result<Option<Array<'a>>, PdfError> {
         match self.entry(node, "Kids")? {
             None => Ok(None),
-            Some(Object::Array(kids)) => Ok(Some(kids)),
+            Some(Object::Array(kids)) => {
+                check_complete(&kids)?;
+                Ok(Some(kids))
+            }
             Some(_) => Err(PdfError::Malformed),
         }
     }
