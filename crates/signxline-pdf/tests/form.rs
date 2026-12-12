@@ -820,6 +820,64 @@ fn parent_found_by_a_late_repair_is_read() {
     assert!(names(&fields).ends_with(&["p.b", "p.c"]));
 }
 
+/// Without them the widget would be missing without an error.
+#[test]
+fn subtype_and_place_with_the_offset_of_a_number_are_read() {
+    for key in ["Subtype", "Rect"] {
+        let mut doc = one_page();
+        let number = doc.add_object(7);
+        let widget = add_field(&mut doc, 1, dictionary! { "FT" => "Tx" });
+        let expected = fields(doc.clone());
+        assert_eq!(expected.len(), 1);
+
+        let field = doc.get_dictionary_mut(widget).expect("the field");
+        let value = field.remove(key.as_bytes()).expect("the entry");
+        let value = doc.add_object(value);
+        let field = doc.get_dictionary_mut(widget).expect("the field");
+        field.set(key, value);
+        let mut bytes = common::save_classic(doc);
+        copy_offset(&mut bytes, number, value);
+
+        let doc = Document::open(bytes).expect("the file must open");
+        let fields = doc.form_fields().expect("the fields");
+        assert!(fields == expected, "{key}");
+    }
+}
+
+#[test]
+fn corner_with_the_offset_of_a_name_is_read() {
+    let mut doc = one_page();
+    let name = doc.add_object(Object::from("Name"));
+    let corner = doc.add_object(100);
+    let place = vec![corner.into(), 100.into(), 200.into(), 120.into()];
+    add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "Rect" => place });
+    let expected = fields(doc.clone());
+    assert_eq!(expected.len(), 1);
+    let mut bytes = common::save_classic(doc);
+    copy_offset(&mut bytes, name, corner);
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert!(fields == expected);
+}
+
+/// Without the appearances, the name of the state would be empty.
+#[test]
+fn appearances_with_the_offset_of_a_number_are_read() {
+    let mut doc = one_page();
+    let number = doc.add_object(7);
+    let appearances = states(&mut doc, &["Yes"]);
+    let appearances = doc.add_object(appearances);
+    let entries = dictionary! { "FT" => "Btn", "AP" => appearances };
+    add_field(&mut doc, 1, entries);
+    let mut bytes = common::save_classic(doc);
+    copy_offset(&mut bytes, number, appearances);
+
+    let doc = Document::open(bytes).expect("the file must open");
+    let fields = doc.form_fields().expect("the fields");
+    assert!(fields[0].kind == check_box("Yes", false));
+}
+
 #[test]
 fn annotations_through_a_reference_are_read() {
     let mut doc = one_page();

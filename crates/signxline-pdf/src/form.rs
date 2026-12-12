@@ -157,9 +157,7 @@ pub(crate) struct Limits {
     /// lists refer to counts each time. Only a dictionary that is referred to
     /// as a parent is kept and counts once, but its entries count for each widget.
     /// What can't be read doesn't count, because hayro doesn't say how long it is.
-    /// Nor does an `/AP` or a parent written in its widget that isn't a dictionary,
-    /// a place that can't be used, a subtype that isn't a name, or what hayro looks
-    /// up by itself.
+    /// Nor does what hayro looks up by itself.
     pub(crate) object_bytes: usize,
 }
 
@@ -388,11 +386,18 @@ impl<'a> FieldTree<'a> {
         }
     }
 
-    /// Like `own`, for an entry that must be a dictionary.
+    /// Like `own`, for an entry that must be a dictionary. Like `dict_or_other`, it
+    /// looks for any object when there is no dictionary.
     fn own_dict(&mut self, dict: &Dict<'a>, key: &str) -> Result<Option<Dict<'a>>, PdfError> {
-        let entry = dict.get::<Dict<'a>>(key);
-        self.charge(entry.as_ref().map_or(0, |entry| entry.data().len()))?;
-        Ok(entry)
+        if let Some(entry) = dict.get::<Dict<'a>>(key) {
+            self.charge(entry.data().len())?;
+            return Ok(Some(entry));
+        }
+        Ok(match self.own(dict, key)? {
+            Some(Object::Dict(entry)) => Some(entry),
+            Some(Object::Stream(stream)) => Some(stream.dict().clone()),
+            _ => None,
+        })
     }
 
     /// The entry of a dictionary. One that is written in the dictionary is parsed
@@ -432,11 +437,12 @@ impl<'a> FieldTree<'a> {
             Some(Object::Array(_) | Object::Stream(_)) => return Err(PdfError::Malformed),
             _ => return Ok(None),
         };
-        let Some(subtype) = widget.get::<Name<'a>>("Subtype") else {
-            return Ok(None);
-        };
-        self.charge(subtype.len())?;
-        Ok((subtype.as_str() == "Widget").then_some((id, widget)))
+        // Read as any object, so that a wrong offset is noticed.
+        let is_widget = matches!(
+            self.own(&widget, "Subtype")?,
+            Some(Object::Name(subtype)) if subtype.as_str() == "Widget"
+        );
+        Ok(is_widget.then_some((id, widget)))
     }
 
     /// The widget and its parents, nearest first. Ends at a cycle.
@@ -504,12 +510,17 @@ impl<'a> Reader<'a> {
         frame: Frame,
     ) -> Result<Option<FormField>, PdfError> {
         let widget = &chain[0];
-        let Some(bounds) = bounds(widget, frame) else {
+        let place = self.tree.own(widget, "Rect")?;
+        if let Some(Object::Array(corners)) = &place {
+            // `bounds` reads numbers only. Reading any object first makes hayro
+            // notice a wrong offset.
+            for item in corners.raw_iter().take(4) {
+                self.tree.item(item)?;
+            }
+        }
+        let Some(bounds) = place.and_then(|place| bounds(place, frame)) else {
             return Ok(None);
         };
-        let corners = widget.get::<Array<'a>>("Rect");
-        let corners = corners.map_or(0, |corners| corners.data().len());
-        self.tree.charge(corners)?;
         let Some(Object::Name(field_type)) = self.tree.inherited(chain, "FT")? else {
             return Ok(None);
         };
@@ -722,9 +733,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The place of a widget, or `None` if it isn't finite.
-fn bounds(widget: &Dict<'_>, frame: Frame) -> Option<Rect> {
-    let object::Rect { x0, y0, x1, y1 } = widget.get::<object::Rect>("Rect")?;
+/// The place of a widget, or `None` if it isn't a finite rectangle.
+fn bounds(place: Object<'_>, frame: Frame) -> Option<Rect> {
+    let object::Rect { x0, y0, x1, y1 } = object::Rect::try_from(place).ok()?;
     if ![x0, y0, x1, y1].iter().all(|value| value.is_finite()) {
         return None;
     }
@@ -1080,6 +1091,20 @@ mod tests {
         // What follows the four numbers isn't used.
         let place = |more: usize| lopdf::Object::Array(vec![100.into(); 4 + more]);
         let more = with("Rect", place(5_000)) - with("Rect", place(0));
+        assert!(more > 10_000, "{more}");
+        // Of a type that can't be used.
+        for key in ["AP", "Rect", "Subtype"] {
+            let more = with(key, string(&"x".repeat(10_001))) - with(key, string(""));
+            assert!(more > 10_000, "{key}: {more}");
+        }
+        let corner = |corner: lopdf::Object| {
+            let mut doc = common::document(&[common::Page::default()]);
+            let mut place = vec![100.into(); 4];
+            place[0] = doc.add_object(corner).into();
+            common::add_field(&mut doc, 1, dictionary! { "FT" => "Tx", "Rect" => place });
+            object_bytes(doc)
+        };
+        let more = corner(string(&"x".repeat(10_001))) - corner(string(""));
         assert!(more > 10_000, "{more}");
     }
 
