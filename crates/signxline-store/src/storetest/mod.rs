@@ -44,6 +44,7 @@ where
     case!(migrate_is_idempotent);
     case!(refuses_newer_schema);
     case!(init_instance_once);
+    case!(timestamps_before_2000_truncate_toward_earlier);
 }
 
 /// Test hook: overwrites the schema version recorded in the database.
@@ -462,4 +463,18 @@ async fn init_instance_once(store: Arc<dyn Store>) {
             schema_version: SCHEMA_VERSION,
         })
     );
+}
+
+async fn timestamps_before_2000_truncate_toward_earlier(store: Arc<dyn Store>) {
+    let store = &*store;
+    // -1 ns (1969-12-31T23:59:59.999999999Z) lies in the microsecond that
+    // starts at -1000 ns; it must not be rounded up to 1970-01-01T00:00:00Z.
+    let mut a = account("Before Epoch");
+    a.created_at = OffsetDateTime::from_unix_timestamp_nanos(-1).expect("timestamp");
+    put_account(store, &a).await;
+    let truncated = Account {
+        created_at: OffsetDateTime::from_unix_timestamp_nanos(-1_000).expect("timestamp"),
+        ..a.clone()
+    };
+    assert_eq!(get_account(store, a.id).await, Some(truncated));
 }

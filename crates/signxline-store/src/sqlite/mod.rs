@@ -11,13 +11,17 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
 use sqlx::{Decode, Row, Sqlite, Transaction, Type};
+use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use time::{OffsetDateTime, UtcOffset};
 
+use crate::convert::{
+    corrupt, parse_id, role_from_text, role_to_text, status_from_text, status_to_text,
+    ts_utc_micros,
+};
 use crate::error::from_sqlx;
 use crate::{
-    Account, BlobMeta, Driver, InstanceInfo, Membership, Role, SCHEMA_VERSION, Store, StoreError,
-    Tx, User, UserStatus,
+    Account, BlobMeta, Driver, InstanceInfo, Membership, SCHEMA_VERSION, Store, StoreError, Tx,
+    User,
 };
 
 /// The embedded migrations, by number, in order.
@@ -63,20 +67,10 @@ where
     row.try_get::<T, _>(name).map_err(db)
 }
 
-fn corrupt(what: &str) -> StoreError {
-    StoreError::Db(format!("invalid {what} in the database"))
-}
-
 /// Fixed-width UTC text, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, truncated to the
 /// microsecond, so that text order is time order. Valid RFC 3339.
 fn ts_to_text(t: OffsetDateTime) -> Result<String, StoreError> {
-    let out_of_range = || StoreError::Db("timestamp out of range".to_owned());
-    let u = t
-        .checked_to_offset(UtcOffset::UTC)
-        .ok_or_else(out_of_range)?;
-    if !(0..=9999).contains(&u.year()) {
-        return Err(out_of_range());
-    }
+    let u = ts_utc_micros(t)?;
     Ok(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
         u.year(),
@@ -99,40 +93,6 @@ fn json_to_text<T: Serialize>(value: &T) -> Result<String, StoreError> {
 
 fn json_from_text<T: DeserializeOwned>(s: &str, what: &str) -> Result<T, StoreError> {
     serde_json::from_str(s).map_err(|_| corrupt(what))
-}
-
-fn parse_id<T: FromStr>(s: &str, what: &str) -> Result<T, StoreError> {
-    s.parse().map_err(|_| corrupt(what))
-}
-
-fn role_to_text(role: Role) -> &'static str {
-    match role {
-        Role::Admin => "admin",
-        Role::Sender => "sender",
-    }
-}
-
-fn role_from_text(s: &str) -> Result<Role, StoreError> {
-    match s {
-        "admin" => Ok(Role::Admin),
-        "sender" => Ok(Role::Sender),
-        _ => Err(corrupt("role")),
-    }
-}
-
-fn status_to_text(status: UserStatus) -> &'static str {
-    match status {
-        UserStatus::Active => "active",
-        UserStatus::Disabled => "disabled",
-    }
-}
-
-fn status_from_text(s: &str) -> Result<UserStatus, StoreError> {
-    match s {
-        "active" => Ok(UserStatus::Active),
-        "disabled" => Ok(UserStatus::Disabled),
-        _ => Err(corrupt("user status")),
-    }
 }
 
 fn bool_from_int(v: i64, what: &str) -> Result<bool, StoreError> {

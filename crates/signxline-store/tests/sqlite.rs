@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use signxline_store::{SqliteStore, Store, StoreError, storetest};
+use signxline_store::{Driver, SqliteStore, Store, StoreError, store_from_url, storetest};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 /// Opens `path` directly with sqlx, without the store.
@@ -96,4 +96,27 @@ async fn sqlite_passes_storetest() {
         async move { Arc::new(open_store(&path).await) as Arc<dyn Store> }
     })
     .await;
+}
+
+#[tokio::test]
+async fn store_from_url_opens_sqlite() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("from-url.sqlite");
+    let url = format!("sqlite://{}", path.display());
+    let store = store_from_url(&url)
+        .await
+        .expect("open SQLite store by URL");
+    assert_eq!(store.driver(), Driver::Sqlite);
+}
+
+#[tokio::test]
+async fn store_from_url_refuses_other_schemes() {
+    let got = store_from_url("mysql://user:pw-marker@host/db").await;
+    assert!(
+        matches!(
+            &got,
+            Err(StoreError::Db(text)) if text == "unsupported database URL scheme"
+        ),
+        "an unknown scheme must be refused without echoing the URL"
+    );
 }

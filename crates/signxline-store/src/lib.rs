@@ -2,17 +2,37 @@
 //! blobs and the job queue.
 #![forbid(unsafe_code)]
 
+mod convert;
 mod error;
+pub mod postgres;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use signxline_core::{AccountId, BlobId, Secret, UserId, WrappedKey};
 use time::OffsetDateTime;
 
 pub use error::StoreError;
+pub use postgres::PgStore;
 pub use sqlite::SqliteStore;
+
+/// Opens the store a database URL names: `sqlite:` for SQLite,
+/// `postgres:` or `postgresql:` for PostgreSQL. Any other scheme fails with
+/// [`StoreError::Db`]; the error text never repeats the URL. It does not
+/// migrate.
+pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
+    let store: Arc<dyn Store> = if url.starts_with("sqlite:") {
+        Arc::new(SqliteStore::open(url).await?)
+    } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+        Arc::new(PgStore::open(url).await?)
+    } else {
+        return Err(StoreError::Db("unsupported database URL scheme".to_owned()));
+    };
+    Ok(store)
+}
 
 /// The highest migration number this binary knows.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -133,7 +153,10 @@ pub trait Store: Send + Sync {
     async fn migrate(&self) -> Result<(), StoreError>;
 
     /// Starts a write transaction. Dropping it without
-    /// [`Tx::commit`] rolls it back.
+    /// [`Tx::commit`] rolls it back. SQLite runs one write transaction at a
+    /// time; PostgreSQL runs them side by side at READ COMMITTED, so a
+    /// caller that reads and then writes must not assume that nothing
+    /// changed in between.
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError>;
 
     /// Checks that the database answers.
@@ -152,7 +175,11 @@ pub trait Store: Send + Sync {
     async fn force_schema_version(&self, version: i64) -> Result<(), StoreError>;
 }
 
-/// One database transaction.
+/// One database transaction. After any error the caller must roll the
+/// transaction back (or drop it) and not go on using it: PostgreSQL aborts
+/// a transaction at its first failed statement. Texts and JSON strings
+/// must not hold U+0000: PostgreSQL refuses it with an error, SQLite stores
+/// it.
 #[async_trait]
 pub trait Tx: Send {
     /// Inserts the account. For an existing id it updates `name` and
