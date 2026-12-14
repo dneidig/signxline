@@ -2,6 +2,7 @@
 //! blobs and the job queue.
 #![forbid(unsafe_code)]
 
+pub mod blobs;
 mod convert;
 mod error;
 pub mod jobs;
@@ -17,6 +18,7 @@ use async_trait::async_trait;
 use signxline_core::{AccountId, BlobId, JobId, Secret, UserId, WrappedKey};
 use time::OffsetDateTime;
 
+pub use blobs::{BlobConfig, BlobError, Blobs};
 pub use error::StoreError;
 pub use jobs::{Job, JobStatus, NewJob};
 pub use postgres::PgStore;

@@ -71,6 +71,15 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     out
 }
 
+/// A fresh random 32-byte key, for example a data key for [`seal`].
+///
+/// # Panics
+/// If the operating system's random number generator fails.
+#[must_use]
+pub fn generate_key() -> [u8; 32] {
+    random_bytes()
+}
+
 /// Lower-case hex of `bytes`.
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -319,5 +328,15 @@ impl KeyRing {
     #[must_use]
     pub fn master_id(&self) -> String {
         self.master.id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_key_gives_fresh_keys() {
+        assert_ne!(generate_key(), generate_key());
     }
 }

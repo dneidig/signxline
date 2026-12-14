@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+object_store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 signxline-core.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite-bundled", "postgres", "time", "json"] }
 thiserror.workspace = true
