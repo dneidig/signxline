@@ -82,16 +82,29 @@ impl SettingsStore {
         }
     }
 
+    /// The settings as the file has them now. Another instance of the app may
+    /// have changed it since this one started. If the file can't be read, the
+    /// settings in memory.
     pub(crate) fn get(&self) -> Settings {
-        self.lock().settings.clone()
+        let mut state = self.lock();
+        if let Some(dir) = &self.dir {
+            let fresh = load(dir, &self.warnings);
+            if fresh.unread_file {
+                state.unread_file = true;
+            } else {
+                *state = fresh;
+            }
+        }
+        state.settings.clone()
     }
 
     /// Changes the settings and saves them. If saving fails, the settings in
     /// memory stay as they were.
     ///
-    /// If the file couldn't be read before, it is read again first, and the
-    /// change is made to what it says. If it still can't be read, it is kept as
-    /// `settings.json.bad`. If that isn't possible either, this fails.
+    /// The file is read again first, and the change is made to what it says,
+    /// so that a change another instance of the app saved isn't undone. If it
+    /// can't be read, it is kept as `settings.json.bad`. If that isn't possible
+    /// either, this fails.
     pub(crate) fn update(&self, f: impl FnOnce(&mut Settings)) -> io::Result<()> {
         let Some(dir) = &self.dir else {
             return Err(io::Error::new(
@@ -99,16 +112,10 @@ impl SettingsStore {
                 "there is no configuration folder",
             ));
         };
-        // Held until the file is written, so that no change is lost.
+        // Held until the file is written, so that no change in this instance is
+        // lost.
         let mut state = self.lock();
-        let mut next = if state.unread_file {
-            load(dir, &self.warnings)
-        } else {
-            State {
-                settings: state.settings.clone(),
-                unread_file: false,
-            }
-        };
+        let mut next = load(dir, &self.warnings);
         f(&mut next.settings);
         save(dir, &next, &self.warnings)?;
         next.unread_file = false;
@@ -407,6 +414,27 @@ mod tests {
         assert_eq!(store.get(), expected);
         assert_eq!(SettingsStore::open(dir.path()).get(), expected);
         assert_eq!(names(&dir), [FILE]);
+    }
+
+    #[test]
+    fn change_saved_by_another_instance_is_kept() {
+        let dir = tempdir().unwrap();
+        let first = SettingsStore::open(dir.path());
+        let second = SettingsStore::open(dir.path());
+
+        second
+            .update(|settings| settings.auto_check = false)
+            .unwrap();
+        assert!(!first.get().auto_check);
+
+        let now = example().last_auto_check;
+        first
+            .update(|settings| settings.last_auto_check = now)
+            .unwrap();
+        let saved = SettingsStore::open(dir.path()).get();
+        assert!(!saved.auto_check);
+        assert_eq!(saved.last_auto_check, now);
+        assert_eq!(second.get(), saved);
     }
 
     #[test]
