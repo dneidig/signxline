@@ -1,0 +1,99 @@
+//! Runs the shared store suite against the SQLite driver.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use signxline_store::{SqliteStore, Store, StoreError, storetest};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+/// Opens `path` directly with sqlx, without the store.
+async fn raw_pool(path: &Path, create: bool) -> SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(create);
+    SqlitePoolOptions::new()
+        .connect_with(options)
+        .await
+        .expect("open SQLite file with sqlx")
+}
+
+/// Creates the file at `path` and runs `sql` in it.
+async fn prepare(path: &Path, sql: &'static str) {
+    let pool = raw_pool(path, true).await;
+    sqlx::raw_sql(sql)
+        .execute(&pool)
+        .await
+        .expect("prepare file");
+    pool.close().await;
+}
+
+/// Whether the file at `path` has a table of this name.
+async fn has_table(path: &Path, name: &str) -> bool {
+    let pool = raw_pool(path, false).await;
+    let found = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?")
+        .bind("table")
+        .bind(name.to_owned())
+        .fetch_optional(&pool)
+        .await
+        .expect("read sqlite_master")
+        .is_some();
+    pool.close().await;
+    found
+}
+
+async fn open_store(path: &Path) -> SqliteStore {
+    let url = format!("sqlite://{}", path.display());
+    SqliteStore::open(&url).await.expect("open SQLite store")
+}
+
+#[tokio::test]
+async fn migrate_refuses_a_foreign_database() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("foreign.sqlite");
+    prepare(&path, "CREATE TABLE other (x INTEGER);").await;
+
+    let store = open_store(&path).await;
+    assert!(
+        matches!(store.migrate().await, Err(StoreError::Db(_))),
+        "a database with foreign tables and no schema_meta must be refused"
+    );
+    assert!(
+        !has_table(&path, "schema_meta").await,
+        "nothing was created"
+    );
+    assert!(
+        has_table(&path, "other").await,
+        "the foreign table is untouched"
+    );
+}
+
+#[tokio::test]
+async fn migrate_refuses_schema_meta_without_a_row() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("no-row.sqlite");
+    prepare(
+        &path,
+        "CREATE TABLE schema_meta (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);",
+    )
+    .await;
+
+    let store = open_store(&path).await;
+    assert!(
+        matches!(store.migrate().await, Err(StoreError::Db(_))),
+        "schema_meta without its row must be refused"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_passes_storetest() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let next = AtomicUsize::new(0);
+
+    storetest::run_all(|| {
+        let n = next.fetch_add(1, Ordering::Relaxed);
+        let path = dir.path().join(format!("store-{n}.sqlite"));
+        async move { Arc::new(open_store(&path).await) as Arc<dyn Store> }
+    })
+    .await;
+}
