@@ -1,5 +1,6 @@
 .superpowers/
 /target/
+crates/signxline-pdf/corpus/.cache/
 spikes/.cache/
 spikes/target/
 apps/desktop/node_modules/

@@ -36,6 +36,8 @@ each platform. The server and its checks need none of it.
 | `make dev` | Runs the server with `examples/dev.yaml` |
 | `make test` | Runs all tests; PostgreSQL tests are skipped |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
+| `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
+| `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
 | `make deny` | `cargo deny check` (licences, advisories, sources) |
 | `make desktop-dev` | Runs the desktop app, with live reload of its page |
@@ -173,5 +175,8 @@ run `git rebase --signoff main`.
 
 ## Dependencies
 
-New dependencies must use one of the licences listed under "Provenance" in
-`CLEAN_ROOM.md`. Copyleft code never links into signxline binaries.
+Everything signxline includes must be free for personal and commercial use,
+without limitations: no fees, no paid commercial licence, no limits on who
+may use it. New dependencies must use a licence listed under "Third-party
+licences" in `CLEAN_ROOM.md`, which also explains how to ask for another
+one. Strong copyleft code never links into signxline binaries.

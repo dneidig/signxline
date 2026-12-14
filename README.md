@@ -20,6 +20,9 @@ by plan:
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
 - Plan 1.1 (foundation) is in progress. The `signxline` binary only prints
   its version so far.
+- Plan 1.4a (the PDF engine library) is in progress, in
+  [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
+  yet.
 
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
@@ -70,6 +73,11 @@ server needs none of them. See
   desktop app.
 - [docs/desktop-release.md](docs/desktop-release.md): how the maintainer
   releases the desktop app.
+
+## Security
+
+Report vulnerabilities privately, never in a public issue. See
+[SECURITY.md](SECURITY.md).
 
 ## Licence
 
