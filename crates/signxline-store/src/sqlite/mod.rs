@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use signxline_core::{AccountId, BlobId, Secret, UserId};
+use signxline_core::{AccountId, BlobId, JobId, Secret, UserId};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
@@ -19,16 +19,30 @@ use crate::convert::{
     ts_utc_micros,
 };
 use crate::error::from_sqlx;
+use crate::jobs::{
+    self, LEASE_EXPIRED_ERROR, add_duration, check_lease, check_names, check_new_job, clean_error,
+    count_from_db, retry_after_failure,
+};
 use crate::{
-    Account, BlobMeta, Driver, InstanceInfo, Membership, SCHEMA_VERSION, Store, StoreError, Tx,
-    User,
+    Account, BlobMeta, Driver, InstanceInfo, Job, Membership, NewJob, SCHEMA_VERSION, Store,
+    StoreError, Tx, User,
 };
 
+/// The columns `job_from_row` reads, for `concat!`.
+macro_rules! job_columns {
+    () => {
+        "id, kind, payload, attempts, max_attempts, status, run_at, last_error"
+    };
+}
+
 /// The embedded migrations, by number, in order.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    include_str!("../../migrations/sqlite/0001_foundation.sql"),
-)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        include_str!("../../migrations/sqlite/0001_foundation.sql"),
+    ),
+    (2, include_str!("../../migrations/sqlite/0002_jobs.sql")),
+];
 
 /// A [`Store`] on one SQLite database file.
 pub struct SqliteStore {
@@ -148,6 +162,35 @@ fn blob_from_row(row: &SqliteRow) -> Result<BlobMeta, StoreError> {
     })
 }
 
+fn job_from_row(row: &SqliteRow) -> Result<Job, StoreError> {
+    Ok(Job {
+        id: parse_id(&col::<String>(row, "id")?, "job id")?,
+        kind: col(row, "kind")?,
+        payload: json_from_text(&col::<String>(row, "payload")?, "job payload")?,
+        attempts: count_from_db(col(row, "attempts")?, "job attempts")?,
+        max_attempts: count_from_db(col(row, "max_attempts")?, "job max_attempts")?,
+        status: jobs::status_from_text(&col::<String>(row, "status")?)?,
+        run_at: ts_from_text(&col::<String>(row, "run_at")?)?,
+        last_error: col(row, "last_error")?,
+    })
+}
+
+impl SqliteStore {
+    /// The error for a job that `worker` does not hold: `NotFound` when
+    /// there is no such job, `LeaseLost` otherwise.
+    async fn not_held(&self, id: JobId) -> StoreError {
+        match sqlx::query("SELECT 1 FROM job WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+        {
+            Ok(Some(_)) => StoreError::LeaseLost,
+            Ok(None) => StoreError::NotFound,
+            Err(e) => db(e),
+        }
+    }
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     fn driver(&self) -> Driver {
@@ -259,10 +302,192 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn claim_jobs(
+        &self,
+        worker: &str,
+        kinds: &[&str],
+        max: u32,
+        lease: Duration,
+    ) -> Result<Vec<Job>, StoreError> {
+        check_names(worker, kinds)?;
+        if kinds.is_empty() || max == 0 {
+            return Ok(Vec::new());
+        }
+        check_lease(lease)?;
+        let kinds_json = json_to_text(&kinds)?;
+
+        // BEGIN IMMEDIATE takes the single write lock first, so two
+        // claimers run one after the other and never pick the same job.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        // One clock for every process: SQLite is one file on one machine.
+        // Read once the lock is held, so that waiting for the lock does not
+        // shorten the lease.
+        let now = OffsetDateTime::now_utc();
+        let now_text = ts_to_text(now)?;
+        let until = ts_to_text(add_duration(now, lease)?)?;
+        sqlx::query(
+            "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL, \
+             last_error = ? \
+             WHERE status = 'running' AND locked_until <= ? AND attempts >= max_attempts",
+        )
+        .bind(LEASE_EXPIRED_ERROR)
+        .bind(now_text.clone())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let rows = sqlx::query(concat!(
+            "UPDATE job SET status = 'running', locked_by = ?, locked_until = ?, \
+             attempts = attempts + 1 \
+             WHERE id IN (SELECT id FROM job \
+                 WHERE kind IN (SELECT value FROM json_each(?)) \
+                 AND ((status = 'queued' AND run_at <= ?) \
+                      OR (status = 'running' AND locked_until <= ? \
+                          AND attempts < max_attempts AND locked_by <> ?)) \
+                 ORDER BY run_at, id LIMIT ?) \
+             RETURNING ",
+            job_columns!()
+        ))
+        .bind(worker.to_owned())
+        .bind(until)
+        .bind(kinds_json)
+        .bind(now_text.clone())
+        .bind(now_text)
+        .bind(worker.to_owned())
+        .bind(i64::from(max))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+
+        let mut claimed = rows
+            .iter()
+            .map(job_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        claimed.sort_by_key(|j| (j.run_at, j.id));
+        Ok(claimed)
+    }
+
+    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError> {
+        check_names(worker, &[])?;
+        check_lease(lease)?;
+        // The clock is read once the write lock is held, as in claim_jobs.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let until = ts_to_text(add_duration(OffsetDateTime::now_utc(), lease)?)?;
+        let done = sqlx::query(
+            "UPDATE job SET locked_until = ? \
+             WHERE id = ? AND status = 'running' AND locked_by = ?",
+        )
+        .bind(until)
+        .bind(id.to_string())
+        .bind(worker.to_owned())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        if done.rows_affected() == 0 {
+            return Err(self.not_held(id).await);
+        }
+        Ok(())
+    }
+
+    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError> {
+        check_names(worker, &[])?;
+        let done = sqlx::query(
+            "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL \
+             WHERE id = ? AND status = 'running' AND locked_by = ?",
+        )
+        .bind(id.to_string())
+        .bind(worker.to_owned())
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        if done.rows_affected() == 0 {
+            return Err(self.not_held(id).await);
+        }
+        Ok(())
+    }
+
+    async fn fail_job(
+        &self,
+        id: JobId,
+        worker: &str,
+        error: &str,
+        permanent: bool,
+    ) -> Result<(), StoreError> {
+        check_names(worker, &[])?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let now = OffsetDateTime::now_utc();
+        let Some(row) = sqlx::query(
+            "SELECT attempts, max_attempts FROM job \
+             WHERE id = ? AND status = 'running' AND locked_by = ?",
+        )
+        .bind(id.to_string())
+        .bind(worker.to_owned())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        else {
+            tx.rollback().await.map_err(db)?;
+            return Err(self.not_held(id).await);
+        };
+        let attempts = count_from_db(col(&row, "attempts")?, "job attempts")?;
+        let max_attempts = count_from_db(col(&row, "max_attempts")?, "job max_attempts")?;
+        let error = clean_error(error);
+        match retry_after_failure(attempts, max_attempts, permanent) {
+            Some(wait) => {
+                sqlx::query(
+                    "UPDATE job SET status = 'queued', locked_by = NULL, locked_until = NULL, \
+                     run_at = ?, last_error = ? WHERE id = ?",
+                )
+                .bind(ts_to_text(add_duration(now, wait)?)?)
+                .bind(error)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL, \
+                     last_error = ? WHERE id = ?",
+                )
+                .bind(error)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            }
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError> {
+        let row = sqlx::query(concat!("SELECT ", job_columns!(), " FROM job WHERE id = ?"))
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+        row.as_ref().map(job_from_row).transpose()
+    }
+
     #[cfg(feature = "storetest")]
     async fn force_schema_version(&self, version: i64) -> Result<(), StoreError> {
         let done = sqlx::query("UPDATE schema_meta SET version = ? WHERE id = 1")
             .bind(version)
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "storetest")]
+    async fn force_job_run_at(&self, id: JobId, run_at: OffsetDateTime) -> Result<(), StoreError> {
+        let done = sqlx::query("UPDATE job SET run_at = ? WHERE id = ?")
+            .bind(ts_to_text(run_at)?)
+            .bind(id.to_string())
             .execute(&self.pool)
             .await
             .map_err(db)?;
@@ -443,6 +668,43 @@ impl Tx for SqliteTx {
         .await
         .map_err(db)?;
         row.as_ref().map(blob_from_row).transpose()
+    }
+
+    async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
+        check_new_job(&job)?;
+        let now = OffsetDateTime::now_utc();
+        let id = JobId::new();
+        // The partial index `job_dedupe` is the conflict target: only a
+        // queued or running job with the same key stops the insert. The
+        // transaction holds SQLite's write lock, so that job is still
+        // there for the select.
+        let done = sqlx::query(
+            "INSERT INTO job (id, kind, payload, status, attempts, max_attempts, run_at, \
+             dedupe_key, created_at) VALUES (?, ?, ?, 'queued', 0, ?, ?, ?, ?) \
+             ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING",
+        )
+        .bind(id.to_string())
+        .bind(job.kind)
+        .bind(json_to_text(&job.payload)?)
+        .bind(i64::from(job.max_attempts))
+        .bind(ts_to_text(job.run_at.unwrap_or(now))?)
+        .bind(job.dedupe_key.clone())
+        .bind(ts_to_text(now)?)
+        .execute(&mut *self.tx)
+        .await
+        .map_err(db)?;
+        if done.rows_affected() == 1 {
+            return Ok(id);
+        }
+        let row = sqlx::query(
+            "SELECT id FROM job WHERE dedupe_key = ? AND status IN ('queued', 'running')",
+        )
+        .bind(job.dedupe_key)
+        .fetch_optional(&mut *self.tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| StoreError::Db("job was neither inserted nor found".to_owned()))?;
+        parse_id(&col::<String>(&row, "id")?, "job id")
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {

@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use signxline_core::{AccountId, UserId, WrappedKey};
 use signxline_store::{
-    Account, Driver, Membership, PgStore, Role, Store, StoreError, User, UserStatus,
-    store_from_url, storetest,
+    Account, Driver, Membership, NewJob, PgStore, Role, SCHEMA_VERSION, Store, StoreError, User,
+    UserStatus, store_from_url, storetest,
 };
-use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Row};
 use time::OffsetDateTime;
 
 /// The server's URL, or `None` (after saying so) when it is not set.
@@ -121,7 +121,8 @@ fn account(name: &str) -> Account {
     }
 }
 
-#[tokio::test]
+// Several worker threads, so that the concurrent cases really race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_passes_storetest() {
     let Some(base) = base_url() else { return };
     let schemas = Mutex::new(Vec::new());
@@ -160,6 +161,38 @@ async fn migrate_refuses_a_foreign_database() {
         has_table(&base, &name, "other").await,
         "the foreign table is untouched"
     );
+    drop_schemas(&base, &[name]).await;
+}
+
+#[tokio::test]
+async fn migrate_upgrades_schema_1() {
+    let Some(base) = base_url() else { return };
+    let (name, url) = fresh_schema(&base).await;
+    prepare(
+        &url,
+        include_str!("../migrations/postgres/0001_foundation.sql"),
+    )
+    .await;
+    prepare(&url, "INSERT INTO schema_meta (id, version) VALUES (1, 1);").await;
+
+    let store = open_store(&url).await;
+    store.migrate().await.expect("migrate from schema 1");
+    store.init_instance("abcdef0123456789").await.expect("init");
+    assert_eq!(
+        store
+            .instance()
+            .await
+            .expect("instance")
+            .map(|i| i.schema_version),
+        Some(SCHEMA_VERSION)
+    );
+    let mut tx = store.begin().await.expect("begin");
+    let id = tx
+        .enqueue_job(NewJob::new("mail", serde_json::json!({})))
+        .await
+        .expect("enqueue on the upgraded schema");
+    tx.commit().await.expect("commit");
+    assert!(store.get_job(id).await.expect("get job").is_some());
     drop_schemas(&base, &[name]).await;
 }
 
@@ -309,6 +342,65 @@ async fn concurrent_default_changes_both_succeed() {
             }
         ]
     );
+    drop_schemas(&base, &[name]).await;
+}
+
+#[tokio::test]
+async fn concurrent_dedupe_returns_the_first_job() {
+    let Some(base) = base_url() else { return };
+    let (name, url) = fresh_schema(&base).await;
+    // The store's connections carry the schema's name, so that the lock
+    // check below sees only this test's sessions, also on a shared server.
+    let url = format!("{url}&application_name={name}");
+    let store = Arc::new(open_store(&url).await);
+    store.migrate().await.expect("migrate");
+    let keyed = || NewJob {
+        dedupe_key: Some("account-1".to_owned()),
+        ..NewJob::new("sync", serde_json::json!({}))
+    };
+
+    // The first transaction enqueues and stays open.
+    let mut one = store.begin().await.expect("begin");
+    let first = one.enqueue_job(keyed()).await.expect("first enqueue");
+
+    // The second waits for it, then finds its job.
+    let other = Arc::clone(&store);
+    let waiting = tokio::spawn(async move {
+        let mut two = other.begin().await.expect("begin");
+        let got = two.enqueue_job(keyed()).await;
+        two.commit().await.expect("commit");
+        got
+    });
+    // Wait until the second insert is blocked on the first one's row, so
+    // that the test covers the wait and not a plain conflict after commit.
+    let watcher = admin_pool(&base).await;
+    let mut blocked = false;
+    for _ in 0..100 {
+        let row = sqlx::query(
+            "SELECT count(*) AS n FROM pg_catalog.pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND application_name = $1 \
+             AND query LIKE 'INSERT INTO job %'",
+        )
+        .bind(name.clone())
+        .fetch_one(&watcher)
+        .await
+        .expect("read pg_stat_activity");
+        if row.get::<i64, _>("n") > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    watcher.close().await;
+    assert!(blocked, "the second enqueue waits for the first");
+    assert!(!waiting.is_finished());
+    one.commit().await.expect("commit");
+    assert_eq!(waiting.await.expect("second task"), Ok(first));
+    let claimed = store
+        .claim_jobs("w1", &["sync"], 10, Duration::from_secs(60))
+        .await
+        .expect("claim");
+    assert_eq!(claimed.len(), 1);
     drop_schemas(&base, &[name]).await;
 }
 

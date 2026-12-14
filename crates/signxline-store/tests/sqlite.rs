@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use signxline_store::{Driver, SqliteStore, Store, StoreError, store_from_url, storetest};
+use signxline_store::{
+    Driver, NewJob, SCHEMA_VERSION, SqliteStore, Store, StoreError, store_from_url, storetest,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 /// Opens `path` directly with sqlx, without the store.
@@ -86,6 +88,42 @@ async fn migrate_refuses_schema_meta_without_a_row() {
 }
 
 #[tokio::test]
+async fn migrate_upgrades_schema_1() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("schema-1.sqlite");
+    prepare(
+        &path,
+        include_str!("../migrations/sqlite/0001_foundation.sql"),
+    )
+    .await;
+    prepare(
+        &path,
+        "INSERT INTO schema_meta (id, version) VALUES (1, 1);",
+    )
+    .await;
+
+    let store = open_store(&path).await;
+    store.migrate().await.expect("migrate from schema 1");
+    store.init_instance("abcdef0123456789").await.expect("init");
+    assert_eq!(
+        store
+            .instance()
+            .await
+            .expect("instance")
+            .map(|i| i.schema_version),
+        Some(SCHEMA_VERSION)
+    );
+    let mut tx = store.begin().await.expect("begin");
+    let id = tx
+        .enqueue_job(NewJob::new("mail", serde_json::json!({})))
+        .await
+        .expect("enqueue on the upgraded schema");
+    tx.commit().await.expect("commit");
+    assert!(store.get_job(id).await.expect("get job").is_some());
+}
+
+// Several worker threads, so that the concurrent cases really race.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_passes_storetest() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let next = AtomicUsize::new(0);

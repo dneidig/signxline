@@ -4,18 +4,21 @@
 
 mod convert;
 mod error;
+pub mod jobs;
 pub mod postgres;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_core::{AccountId, BlobId, Secret, UserId, WrappedKey};
+use signxline_core::{AccountId, BlobId, JobId, Secret, UserId, WrappedKey};
 use time::OffsetDateTime;
 
 pub use error::StoreError;
+pub use jobs::{Job, JobStatus, NewJob};
 pub use postgres::PgStore;
 pub use sqlite::SqliteStore;
 
@@ -35,7 +38,7 @@ pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
 }
 
 /// The highest migration number this binary knows.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The database behind a [`Store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,10 +172,65 @@ pub trait Store: Send + Sync {
     /// one already exists.
     async fn init_instance(&self, master_key_id: &str) -> Result<(), StoreError>;
 
+    /// Claims up to `max` jobs of the given kinds for `worker`, for `lease`.
+    /// A job is claimable when it is queued and due, or running with a
+    /// lease that ran out (its worker is taken to have crashed). Each claim
+    /// counts as an attempt: the returned jobs are running, with `attempts`
+    /// already raised. Before claiming, a running job whose lease ran out
+    /// on its last attempt is marked failed with [`jobs::LEASE_EXPIRED_ERROR`].
+    /// Concurrent claims, also from other processes, never return the same
+    /// job while its lease holds. No kinds or `max` 0 claim nothing.
+    ///
+    /// `worker` must name one claimer, unique across processes and across
+    /// restarts: the store tells leases apart by it alone. A job whose lease
+    /// ran out is never handed back to the worker that held it, so that a
+    /// stalled handler of that worker and a new one never run it at once.
+    /// A lease shorter than [`jobs::MIN_LEASE`] is refused, here and in
+    /// [`Store::heartbeat`].
+    async fn claim_jobs(
+        &self,
+        worker: &str,
+        kinds: &[&str],
+        max: u32,
+        lease: Duration,
+    ) -> Result<Vec<Job>, StoreError>;
+
+    /// Renews `worker`'s lease on the job to `lease` from now. Fails with
+    /// [`StoreError::LeaseLost`] when the job is not running under this
+    /// worker (another worker claimed it, or it ended), and with
+    /// [`StoreError::NotFound`] when there is no such job.
+    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError>;
+
+    /// Marks the job done. Fails like [`Store::heartbeat`] when `worker`
+    /// does not hold it.
+    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError>;
+
+    /// Records a failed attempt. The job is queued again after
+    /// [`jobs::retry_backoff`] of its attempts, or marked failed when
+    /// `permanent` is set or it has used all its attempts. `error` is kept
+    /// as the job's `last_error` (see [`jobs::MAX_ERROR_CHARS`]); it must
+    /// hold no secret. Fails like [`Store::heartbeat`] when `worker` does
+    /// not hold the job.
+    async fn fail_job(
+        &self,
+        id: JobId,
+        worker: &str,
+        error: &str,
+        permanent: bool,
+    ) -> Result<(), StoreError>;
+
+    /// The job with this id, if any.
+    async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError>;
+
     /// Test hook: overwrites the recorded schema version.
     #[cfg(feature = "storetest")]
     #[doc(hidden)]
     async fn force_schema_version(&self, version: i64) -> Result<(), StoreError>;
+
+    /// Test hook: overwrites a job's `run_at`.
+    #[cfg(feature = "storetest")]
+    #[doc(hidden)]
+    async fn force_job_run_at(&self, id: JobId, run_at: OffsetDateTime) -> Result<(), StoreError>;
 }
 
 /// One database transaction. After any error the caller must roll the
@@ -220,6 +278,14 @@ pub trait Tx: Send {
         account: AccountId,
         blob: BlobId,
     ) -> Result<Option<BlobMeta>, StoreError>;
+
+    /// Enqueues a job, which becomes claimable when the transaction
+    /// commits. With a `dedupe_key` that a queued or running job already
+    /// has, nothing is inserted and that job's id is returned. Dedupe keys
+    /// are one namespace for all kinds. A `max_attempts` of 0 is refused,
+    /// and so is U+0000 in the kind, the key or the payload (PostgreSQL
+    /// cannot store it).
+    async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError>;
 
     /// Commits the transaction.
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
