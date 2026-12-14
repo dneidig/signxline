@@ -17,14 +17,22 @@ dev:
 test:
 	cargo test --workspace
 
-# Run all tests, including PostgreSQL ones, against a throwaway postgres:15.
+# Run all tests, including PostgreSQL ones, against a throwaway postgres:15 that also
+# serves TLS, with the self-signed certificate of its image.
 test-pg:
 	@docker rm -f $(PG_CONTAINER) >/dev/null 2>&1 || true
-	docker run --rm -d --name $(PG_CONTAINER) -e POSTGRES_PASSWORD=signxline \
-		-p 127.0.0.1:$(PG_PORT):5432 postgres:15
-	@trap 'docker stop $(PG_CONTAINER) >/dev/null' EXIT; \
-	until docker exec $(PG_CONTAINER) pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
-	SIGNXLINE_TEST_PG_URL=$(PG_URL) cargo test --workspace
+	docker run -d --name $(PG_CONTAINER) -e POSTGRES_PASSWORD=signxline \
+		-p 127.0.0.1:$(PG_PORT):5432 postgres:15 \
+		-c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+		-c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+	@trap 'docker rm -f $(PG_CONTAINER) >/dev/null' EXIT; \
+	tries=0; \
+	until docker exec $(PG_CONTAINER) pg_isready -U postgres >/dev/null 2>&1; do \
+		tries=$$((tries + 1)); \
+		if [ $$tries -ge 60 ]; then echo "PostgreSQL did not start" >&2; docker logs $(PG_CONTAINER) >&2; exit 1; fi; \
+		sleep 1; \
+	done; \
+	SIGNXLINE_TEST_PG_URL=$(PG_URL) SIGNXLINE_TEST_PG_TLS=1 cargo test --workspace
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.

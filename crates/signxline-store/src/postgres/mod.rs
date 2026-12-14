@@ -1,12 +1,13 @@
 //! The PostgreSQL driver: one schema of one database, shared through a pool.
 
+use std::ffi::OsStr;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use signxline_core::{AccountId, BlobId, JobId, Secret, UserId};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::types::Json;
 use sqlx::{Decode, Postgres, Row, Transaction, Type};
 use time::OffsetDateTime;
@@ -57,10 +58,32 @@ impl PgStore {
     /// too). The tables live in the connection's current schema; a schema
     /// other than the default is chosen with the URL parameter
     /// `options=-c search_path=<schema>`, percent-encoded as
-    /// `options=-c%20search_path%3D<schema>`. This build has no TLS
-    /// support: `sslmode=require` or stricter fails, and the default
-    /// `sslmode=prefer` connects without TLS. It does not migrate.
+    /// `options=-c%20search_path%3D<schema>`. TLS is rustls with the
+    /// system's trust store; the URL parameter `sslmode` chooses how it
+    /// is used:
+    /// - `disable` and `allow` connect in plaintext only (sqlx does not
+    ///   implement `allow`'s fallback to TLS);
+    /// - `prefer` takes TLS when the server offers it and connects in
+    ///   plaintext otherwise;
+    /// - `require` refuses plaintext but checks no certificate, also when
+    ///   `sslrootcert` is given;
+    /// - `verify-ca` also checks that the certificate chains to a trusted
+    ///   CA, and `verify-full` also checks the host name. For these two,
+    ///   `sslrootcert=<file>` adds a CA to the trust store.
+    ///
+    /// Use `verify-full` for a database that is not on the same host.
+    /// Without `sslmode` in the URL, the environment variable `PGSSLMODE`
+    /// decides, and without it `prefer`; a `PGSSLMODE` that is set but is
+    /// not one of the six modes above (or not UTF-8) is refused rather than
+    /// taken as `prefer`.
+    /// The URL parameter is the reliable place to set it. It does not
+    /// migrate.
+    ///
+    /// # Errors
+    /// [`StoreError::Db`] if the URL is invalid, `PGSSLMODE` is invalid, or
+    /// the connection fails.
     pub async fn open(url: &str) -> Result<PgStore, StoreError> {
+        check_pgsslmode(std::env::var_os("PGSSLMODE").as_deref())?;
         let options = PgConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid PostgreSQL URL".to_owned()))?;
         let pool = PgPoolOptions::new()
@@ -68,6 +91,17 @@ impl PgStore {
             .await
             .map_err(db)?;
         Ok(PgStore { pool })
+    }
+}
+
+/// Refuses a `PGSSLMODE` that is set but names no mode: sqlx would take
+/// `prefer` instead, which falls back to plaintext.
+fn check_pgsslmode(value: Option<&OsStr>) -> Result<(), StoreError> {
+    match value {
+        Some(v) if v.to_str().is_none_or(|v| v.parse::<PgSslMode>().is_err()) => Err(
+            StoreError::Db("PGSSLMODE is set but is not a valid sslmode".to_owned()),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -746,5 +780,36 @@ mod tests {
             assert_eq!(*number, expected, "migration numbers must be 1, 2, 3, ...");
         }
         assert_eq!(MIGRATIONS.last().map(|(n, _)| *n), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn an_invalid_pgsslmode_is_refused() {
+        assert_eq!(check_pgsslmode(None), Ok(()));
+        for ok in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            assert_eq!(check_pgsslmode(Some(OsStr::new(ok))), Ok(()), "{ok}");
+        }
+        for ok in ["verify-full", "VERIFY-FULL"] {
+            assert_eq!(check_pgsslmode(Some(OsStr::new(ok))), Ok(()), "{ok}");
+        }
+        for bad in ["verify_full", "", "strict"] {
+            assert!(
+                matches!(
+                    check_pgsslmode(Some(OsStr::new(bad))),
+                    Err(StoreError::Db(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pgsslmode_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(matches!(
+            check_pgsslmode(Some(OsStr::from_bytes(b"prefer\xff"))),
+            Err(StoreError::Db(_))
+        ));
     }
 }

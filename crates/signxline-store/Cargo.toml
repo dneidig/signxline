@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 signxline-core.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "sqlite-bundled", "postgres", "time", "json"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite-bundled", "postgres", "tls-rustls-aws-lc-rs-native-roots", "time", "json"] }
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true

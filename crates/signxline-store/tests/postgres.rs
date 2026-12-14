@@ -434,3 +434,63 @@ async fn store_from_url_opens_postgres() {
 
     drop_schemas(&base, &[name]).await;
 }
+
+/// The server's URL when it also serves TLS (`make test-pg` starts it so
+/// and sets `SIGNXLINE_TEST_PG_TLS=1`), or `None` after saying so.
+fn tls_base_url() -> Option<String> {
+    let base = base_url()?;
+    if std::env::var("SIGNXLINE_TEST_PG_TLS").as_deref() == Ok("1") {
+        Some(base)
+    } else {
+        println!("skipped: SIGNXLINE_TEST_PG_TLS unset");
+        None
+    }
+}
+
+#[tokio::test]
+async fn sslmode_require_connects_over_tls() {
+    let Some(base) = tls_base_url() else { return };
+    let (name, url) = fresh_schema(&base).await;
+    let url = format!("{url}&sslmode=require");
+
+    let store = PgStore::open(&url)
+        .await
+        .expect("open with sslmode=require");
+    store.migrate().await.expect("migrate over TLS");
+    drop(store);
+
+    let pool = admin_pool(&url).await;
+    let ssl: bool = sqlx::query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .expect("read pg_stat_ssl")
+        .get("ssl");
+    pool.close().await;
+    assert!(ssl, "the connection must use TLS");
+
+    drop_schemas(&base, &[name]).await;
+}
+
+#[tokio::test]
+async fn verifying_sslmodes_refuse_an_untrusted_certificate() {
+    let Some(base) = tls_base_url() else { return };
+    let separator = if base.contains('?') { '&' } else { '?' };
+    let with_mode = |mode: &str| format!("{base}{separator}sslmode={mode}");
+
+    // Control: the same server and credentials open without a check.
+    let store = PgStore::open(&with_mode("require"))
+        .await
+        .expect("open with sslmode=require");
+    drop(store);
+
+    // The test server's certificate is self-signed, so no trust store holds
+    // it. verify-ca forgives a wrong host name, so its refusal comes from
+    // the trust check alone; rustls reports it as invalid data.
+    for mode in ["verify-ca", "verify-full"] {
+        assert_eq!(
+            PgStore::open(&with_mode(mode)).await.err(),
+            Some(StoreError::Db("I/O error: invalid data".to_owned())),
+            "sslmode={mode}"
+        );
+    }
+}
