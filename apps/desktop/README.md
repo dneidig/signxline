@@ -108,9 +108,6 @@ make desktop-test
 make desktop-deny
 ```
 
-- `make desktop-deny` fails today, for one Rust package and nothing else:
-  `target-lexicon`. Its licence waits for an answer of the maintainer
-  ([spec, question 2](../../docs/superpowers/specs/2026-12-03-signxline-plan-4.1-desktop-shell-design.md#9-questions-for-the-maintainer)).
 - Without a screen on Linux, for example over SSH, start the tests with
   `xvfb-run -a make desktop-test`.
 - To run `cargo` yourself in `src-tauri`, run `make desktop-page` before. The

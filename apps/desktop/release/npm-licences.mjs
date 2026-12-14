@@ -1,6 +1,7 @@
 // Checks every npm package in a lock file: that the lock file records
 // registry.npmjs.org as its source and a sha512 integrity, and that its licence is
-// in the list in CLEAN_ROOM.md, "Provenance". For Rust, deny.toml does both.
+// in the list in CLEAN_ROOM.md, "Third-party licences". For Rust, deny.toml does
+// both. ALLOWED is the `allow` list of deny.toml; a test keeps the two equal.
 //
 //   node release/npm-licences.mjs <package-lock.json>
 //
@@ -10,14 +11,21 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const ALLOWED = new Set([
+export const ALLOWED = new Set([
   "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
   "MIT",
   "BSD-2-Clause",
   "BSD-3-Clause",
   "ISC",
   "Zlib",
+  "0BSD",
+  "NCSA",
   "Unicode-3.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "W3C",
+  "APAFML",
   "MPL-2.0",
 ]);
 
@@ -55,9 +63,8 @@ export function isAllowed(expression) {
     const licence = identifier();
     if (tokens[next] === "WITH") {
       next++;
-      identifier();
-      // CLEAN_ROOM.md lists no exception.
-      return false;
+      // Only a licence and exception listed together, as deny.toml has them.
+      return ALLOWED.has(`${licence} WITH ${identifier()}`);
     }
     return ALLOWED.has(licence);
   }

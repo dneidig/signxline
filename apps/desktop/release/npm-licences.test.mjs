@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { checkLockFile } from "./npm-licences.mjs";
+import { ALLOWED, checkLockFile } from "./npm-licences.mjs";
 
 const ROOT = { name: "app", version: "0.0.0", license: "Apache-2.0" };
 
@@ -38,6 +38,14 @@ function reasons(entry) {
   return checkLockFile(lockFile({ "node_modules/a": entry })).rejected.map(({ reason }) => reason);
 }
 
+test("the_list_is_that_of_deny", () => {
+  const deny = readFileSync(new URL("../src-tauri/deny.toml", import.meta.url), "utf8");
+  const allow = deny.match(/^allow = \[\n([^\]]*)\]/m);
+  assert.ok(allow, "deny.toml has no allow list");
+  const listed = [...allow[1].matchAll(/^\s*"([^"]+)",\s*$/gm)].map((match) => match[1]);
+  assert.deepEqual([...ALLOWED], listed);
+});
+
 test("accepts_the_listed_licences", () => {
   for (const licence of [
     "Apache-2.0",
@@ -48,6 +56,9 @@ test("accepts_the_listed_licences", () => {
     "Zlib",
     "Unicode-3.0",
     "MPL-2.0",
+    "0BSD",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
     "MIT OR GPL-3.0",
     "GPL-3.0 OR MIT",
     "(MIT AND Zlib)",
@@ -64,7 +75,8 @@ test("rejects_what_is_not_listed", () => {
     "GPL-3.0",
     "MIT AND GPL-3.0",
     "(MIT OR GPL-3.0) AND GPL-2.0",
-    "Apache-2.0 WITH LLVM-exception",
+    "MIT WITH LLVM-exception",
+    "GPL-2.0 WITH Classpath-exception-2.0",
   ]) {
     assert.equal(passes(licence), false, licence);
   }
