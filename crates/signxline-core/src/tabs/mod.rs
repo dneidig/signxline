@@ -8,10 +8,12 @@
 //! hand-written `Debug` that shows IDs, positions and lengths only, and an
 //! error names the field by its path, never by its value.
 
+pub mod anchor;
 pub mod numerical;
 
 use std::fmt;
 
+use self::anchor::check_anchor_text;
 use self::numerical::{Numerical, NumericalInput, check_numerical, display};
 use crate::email::email_is_valid;
 use crate::envelope::{CALLER_ID_MAX, caller_id};
@@ -882,7 +884,7 @@ pub fn check_tab(
         return radio_group(input, ctx, &at);
     }
 
-    let placement = match present(&input.anchor.text) {
+    let placement = match anchor_text(&input.anchor.text) {
         Some(text) => {
             // A sent `documentId` must name a document of the envelope, as
             // for a fixed tab; it is then dropped, as it does not limit the
@@ -1001,7 +1003,7 @@ fn radio_group(input: &TabInput, ctx: &TabContext<'_>, at: &Prefix) -> Result<Ta
     for (j, r) in input.radios.iter().enumerate() {
         let rp = Prefix(format!("{}.radios[{j}]", at.0));
         let position = [&r.page_number, &r.x_position, &r.y_position];
-        let placement = match present(&r.anchor.text) {
+        let placement = match anchor_text(&r.anchor.text) {
             Some(text) => Placement::Anchor(anchor_spec(text, &r.anchor, Some(doc), &rp)?),
             None => fixed(doc, position, ctx, &rp)?,
         };
@@ -1124,15 +1126,22 @@ fn fixed(
     })
 }
 
+/// An `anchorString` that is not blank. One of white space only is no
+/// anchor: the tab then needs a position (spec §5.3, §6.5).
+fn anchor_text(raw: &Option<String>) -> Option<&str> {
+    present(raw).filter(|s| !s.trim().is_empty())
+}
+
 /// The anchor fields (spec §6.1, §6.3) with their defaults (D-0141):
 /// offsets 0 in pixels, case-insensitive, not whole-word, white space
-/// allowed, aligned left.
+/// allowed, aligned left. The `anchorString` is checked as §6.5 says.
 fn anchor_spec(
     text: &str,
     a: &AnchorInput,
     only_document: Option<u32>,
     at: &Prefix,
 ) -> Result<AnchorSpec, TabError> {
+    check_anchor_text(text).map_err(|_| at.invalid("anchorString"))?;
     let offset = |raw: &Option<String>, field: &str| match present(raw) {
         None => Ok(0.0),
         Some(s) => parse_decimal(s).ok_or_else(|| at.invalid(field)),
