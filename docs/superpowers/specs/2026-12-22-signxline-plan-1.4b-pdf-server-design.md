@@ -23,8 +23,10 @@
   half before the plan is written.
 - **How this was written:** without the Superpowers plugin. The spec was
   written on Claude Opus 5.5 at high effort, as CONTRIBUTING §3 asks, and
-  reviewed in five rounds on Claude Opus 5.5 at high effort before the plan;
-  the pull request says so.
+  reviewed in five rounds on Claude Opus 5.5 at high effort before the plan.
+  This revision was then reviewed again, together with the plan, in further
+  rounds on Claude Opus 5.5, as CONTRIBUTING §3 asks of every spec and
+  plan; the pull request gives the number of rounds and what each changed.
 
 ## 1. Goal
 
@@ -40,7 +42,8 @@ server down.
    a recipient and through `…/recipients/{recipientId}/tabs`, and read back
    through that operation, `…/documents/{documentId}/tabs`, `GET …/recipients`
    with `include_tabs=true` and `GET /envelopes/{envelopeId}` with
-   `include=recipients,tabs`. A test per type checks the round trip.
+   `include=recipients,tabs`. A test per type checks the round trip of the
+   properties the type's definition declares (§5.6).
 2. Anchor tabs and `transformPdfFields` place tabs on envelope create: inline
    for `status=sent`, and by the `prepare_envelope` job for a draft (§9).
 3. `GET …/documents/{documentId}/pages` and
@@ -140,14 +143,51 @@ understand these operations.
 Existing operations that change:
 
 - `POST /envelopes`, `POST` and `PUT …/recipients`: the `tabs` of a signer are
-  stored (§5), no longer ignored. `envelopeIdStamping` is stored (§9.3), no
+  stored (§5), no longer ignored. In a `PUT …/recipients` item the tabs are
+  added to the recipient's, except those it already holds: a tab whose
+  `tabId` the recipient holds (a tab, or an unplaced anchor source answered
+  under that ID, §5.6), and a group whose `groupName` and `documentId` the
+  recipient holds when every radio of the item carries a `tabId` of that
+  group, are left as they are, neither added nor changed (changes go
+  through `PUT …/tabs`). So a caller that reads a recipient with
+  `include_tabs=true` and sends it back with a new name stores no tab twice,
+  and after the send such an echo does not fail an item that D-0133 allows;
+  only tabs that remain to be added fail it there, for a recipient that is
+  no longer `created` (§5.7, D-0145). `envelopeIdStamping` is stored (§9.3), no
   longer ignored; `documents[].assignTabsToRecipientId` is read (§7).
   `documents[].tabs` (the spec file's `document` definition has it) is
   refused when it is not empty, with `NOT_IMPLEMENTED_IN_THIS_RELEASE`
   naming `tabs`, by the rule of 1.3 design §8.8: tabs left out would change
+  what is signed (D-0145). `documents[].applyAnchorTabs`, which the spec
+  file describes only as "Reserved for Docusign.", is accepted and
+  ignored when it is absent or true (`true`, or `"true"` in any case;
+  anchors are applied, §6); any other value is refused with
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, on `POST /envelopes` and on
+  `PUT …/documents`, because no permitted source says what `false` asks,
+  and anchors placed where the caller may have asked for none would change
   what is signed (D-0145). Tabs on a `certifiedDeliveries` recipient are an
   unknown field there (the spec file's `certifiedDelivery` has no `tabs`)
   and are ignored, as SP1 design §2.3 ignores unknown fields.
+- `PUT /envelopes/{envelopeId}`: `envelopeIdStamping` is read as a boolean
+  and stored on a draft that is not in the recycle bin, like `emailSubject`
+  and `emailBlurb` (an edit audited by the field's name; on any other
+  envelope `ENVELOPE_INVALID_STATUS`; a value equal to the stored one is
+  no edit, on any status, as for `emailSubject`, so a void or resend `PUT`
+  that echoes the stored value succeeds); it clears no mark (§9.2, "anything
+  else"), as the stamp check runs whether or not it is set (§9.3). On
+  create and here, a value other than `true`, `false` or the strings
+  `"true"` and `"false"` (in any case) is `INVALID_REQUEST_BODY` naming
+  `envelopeIdStamping`, the code and message 1.3 gives every boolean field
+  of the wrong type, and nothing is stored (D-0149).
+  `GET /envelopes/{envelopeId}` answers it (`"true"` or `"false"`), as the
+  spec file's `envelope` declares it, and so does each envelope of the
+  lists (`GET /envelopes`, `PUT /envelopes/status`), which answer an
+  envelope as `GET` does; the same holds for a document's `pages` and
+  `errorDetails` under `include=documents`. It leaves the list of ignored and
+  logged fields of 1.3 design §8.8 for these two operations, which store
+  it. `PUT …/documents`, whose body is an envelope definition that may
+  carry it but which changes no field of the envelope, still accepts,
+  ignores and logs it as 1.3 does, with no new behaviour (D-0149).
 - `GET …/recipients`: `include_tabs=true` embeds each recipient's tabs.
   `include_anchor_tab_locations` and `include_metadata` are accepted and
   ignored (D-0145).
@@ -157,13 +197,18 @@ Existing operations that change:
   is accepted and ignored here too.
 - `POST`, `PUT` and `DELETE …/recipients` on a draft: a recipient's tabs and
   anchor sources go with it, and the draft is prepared again (§9.2).
-- `GET …/documents`: each document carries `pages` once it is prepared
+- `GET …/documents`, and `GET /envelopes/{envelopeId}` with
+  `include=documents`: each document carries `pages` once its page list is
+  stored, by its preparation or by the first read that opened it (§8.2)
   (pageId, sequence, width, height and dpi 72, without image bytes).
 - `PUT …/documents`, `PUT …/documents/{documentId}`, `DELETE …/documents`:
   a change of a draft's documents places its anchor and transformed tabs
   again (§6.6, §7.4).
-- `GET /envelopes/{envelopeId}` and `GET …/documents`: a preparation error
-  of a draft is reported in `errorDetails` (§9.2).
+- `GET …/documents`, and `GET /envelopes/{envelopeId}` with
+  `include=documents`: a preparation error of a draft is reported in the
+  `errorDetails` of the document it names (§9.2). The spec file's
+  `envelope` has no `errorDetails`, so the envelope itself does not carry
+  it (D-0149).
 
 ## 5. The tab model
 
@@ -196,7 +241,23 @@ The fields of SP1 design §2.3, and the type-specific ones each type needs:
   (§6), `tabLabel`, `name`, `tooltip`, `locked`, `required`, `tabOrder`,
   `recipientId` (must equal the recipient that holds the tab, else the item
   fails with `INVALID_REQUEST_PARAMETER`).
-- **Size:** `width`, `height`, `scaleValue`, as §5.1 says per type.
+  `name` and `tooltip` are stored as sent (or, for a transformed field, as
+  §7.3 maps them) and answered only by the types whose definition declares
+  them (§5.6). The exception is a `radioGroup`: its definition declares
+  `tooltip` (and no `name`), but signxline keeps no group-level properties
+  beyond `groupName` and `documentId`, so a group's `tooltip` is accepted,
+  ignored and logged as an ignored field (by its name,
+  `radioGroupTabs.tooltip`, once per account and process, as 1.3 design
+  §8.8 logs the others), and not answered; a transformed radio group's
+  tooltip (§7.3) is dropped. A `radio` declares neither. Its `value` (the
+  group's definition declares one too) is accepted only when it is empty
+  or equals the `value` of the radio the item selects; any other value is
+  `INVALID_REQUEST_PARAMETER` on the item, because the selection is made
+  by `radios[].selected` alone, and a group `value` that disagrees with it
+  would leave unclear which radio is pre-selected (D-0145).
+- **Size:** `width`, `height`, `scaleValue`, as §5.1 says per type;
+  `scaleValue` is stored for `signHere` and `initialHere` and answered by
+  them.
 - **Text-like types:** `value`, `font`, `fontSize`, `bold`, `maxLength`.
 - `signHere`, `initialHere`: `optional`.
 - `checkbox`: `selected`. `radioGroup`: `groupName`, `radios`, each with
@@ -216,7 +277,9 @@ rule of 1.3 design §8.8: `conditionalParentLabel`, `conditionalParentValue`,
 `shareToRecipients`, `concealValueOnDocument`, `validationPattern`,
 `validationMessage`, `tabGroupLabels`, `customTabId`, `mergeField`,
 `formula`, `handDrawRequired`, `isSealSignTab`, `stampType` other than
-`signature`, `anchorTabScope`. D-0145 lists them; the matrix gets a row.
+`signature`, `anchorTabScope`, and `senderRequired` when true (the spec
+file: the sender must fill the tab before the envelope is sent, which
+signxline does not enforce). D-0145 lists them; the matrix gets a row.
 
 ### 5.3 Checks
 
@@ -230,11 +293,16 @@ the field in the message, unless a code is named.
   A tab has either `anchorString` or `documentId` with `pageNumber` and both
   positions; with neither, the item fails. With both, the anchor wins and
   the position fields are ignored (D-0145).
+- A `radioGroup` must carry a `documentId`, also when its radios are placed
+  by anchors, as it names the group (§5.7); without one the item fails.
+  Its radios have no `documentId` of their own (the spec file's `radio`
+  declares none): they lie on the group's document, and anchored radios are
+  searched and placed there only (§6.2; D-0145, D-0146).
 - `documentId` must name a document of the envelope
-  (`DOCUMENT_DOES_NOT_EXIST`). Once the document is prepared, the page must
-  exist and the tab's top-left corner must lie on the page, in the
+  (`DOCUMENT_DOES_NOT_EXIST`). Once the document's pages are stored
+  (§8.2), the page must exist and the tab's top-left corner must lie on the page, in the
   displayed frame (1.4 design §5). Before that, the check runs in
-  preparation (§9).
+  preparation (§9), or after the send in §9.4's `open`.
 - `width`, `height`: integers from 1 to 10,000. `scaleValue`: a number from
   0.5 to 2.0 (the spec file).
 - `tabLabel`: at most 500 characters (the spec file). `value`: at most 4000
@@ -347,16 +415,35 @@ The public number-fields page (`…/concepts/tabs/number-fields/`, read
 ### 5.6 Reading tabs back
 
 `EnvelopeRecipientTabs` and `EnvelopeDocumentTabs` group tabs by list, as
-the spec file defines them. Each tab carries `tabId`, `recipientId`,
+the spec file defines them. Each tab answers, of the following, only those
+its type's definition in the spec file declares (the contract check refuses
+any other property, 1.3 design §10): `tabId`, `recipientId`,
 `recipientIdGuid`, `documentId`, `pageNumber`, `xPosition`, `yPosition`,
 `width`, `height`, `tabType`, `tabLabel` (the type's name when none was
 sent, as the spec file says), `status` `active`, the stored fields, and its
 anchor fields when it came from an anchor. Numbers are strings, as in 1.3.
+So, for example, `signHere` answers no `locked` or `required`, `checkbox`
+no `value` and `list` no `name`. A `radioGroup` declares no `tabId`,
+position, size or `errorDetails`: it answers its `groupName`, recipient,
+`documentId`, `tabType` and `radios`. It does not answer the `tooltip`
+or `value` its definition declares: the tooltip is ignored on input
+(§5.2), and the group keeps no value of its own, as the selection is
+stored and answered on the radios (each answers `selected` and its
+`value`), so a group `value` would only repeat the selected radio's
+(D-0145). A `radio` follows the same rule: it
+declares, among others, a `tabId`, a position, `locked`, `required`, the
+anchor fields and `errorDetails`, but no `width` or `height`, so radio
+sizes are stored (D-0003, for 1.5 to draw) and not answered (D-0145).
 An anchor tab that is not placed yet (a draft before its preparation) is
-answered once, with its anchor fields and without `documentId`,
-`pageNumber` or a position. `GET …/documents/{documentId}/tabs` takes
+answered once, with its source's `tabId` and its anchor fields and
+without `documentId`, `pageNumber` or a position; a `deleted` source
+(§6.6) is not answered. A pending anchored radio is answered the same way,
+inside its group (which answers its `documentId`), with its anchor fields
+and no position. `GET …/documents/{documentId}/tabs` takes
 `page_numbers` (a comma list of page numbers; anything else is
-`INVALID_REQUEST_PARAMETER`) and ignores `include_metadata`.
+`INVALID_REQUEST_PARAMETER`) and ignores `include_metadata`; it filters
+radios by their own page, and leaves out a radio group none of whose
+radios is left.
 
 ### 5.7 Changing tabs
 
@@ -384,17 +471,53 @@ answered once, with its anchor fields and without `documentId`,
   It may change every field of §5.2 except the anchor fields, `tabId` and
   `recipientId` (the reference page: some anchor fields may be set in a
   `POST` only). A `value` on a type whose value cannot be set (§5.3) is
-  ignored, as the page marks those values. The position of a tab placed by an anchor or a form field
-  may change; it then counts as a fixed tab (§6.6).
+  ignored, as the page marks those values. Every change of a tab's
+  position, whatever its origin, is checked at once against the stored
+  pages of its document, as an added fixed tab is (§9.2's table), and fails
+  the item with `INVALID_REQUEST_PARAMETER` when the corner leaves its page.
+  After the send, a move of a tab, or a change of its `documentId`, onto a
+  document without stored pages (sent before this plan) first runs §9.4's
+  `open` on that document, inline, and is then checked against the pages
+  it stores (D-0145).
+  The position of a tab placed by an anchor may change: the tab is then
+  detached from its source and is a fixed tab from then on (§6.6). The
+  position of a transformed tab may change too, but it stays a transformed
+  tab, and the change lasts as any change to a transformed tab does
+  (below). An anchor tab not placed yet is answered with its source's
+  `tabId` (§5.6); a `PUT` naming it changes the source's other fields, and
+  a `DELETE` naming it deletes the source.
 - **Transformed tabs** on a draft may be changed and deleted like others,
   and such a change clears no mark (§9.2). It lasts until something remakes
   the transformed tabs: a change of the documents, of a tab that did not
   come from a transform, or of the recipients (§9.2's table). Then the
   caller's changes to them are lost and they get new `tabId`s (D-0147).
 - **`DELETE`** deletes the tabs named by `tabId`; an unknown one is
-  `TAB_DOES_NOT_EXIST` on the item. Deleting a radio deletes that radio;
-  deleting the group deletes all its radios.
-- Every change appends one audit event in its transaction, naming tabs by
+  `TAB_DOES_NOT_EXIST` on the item. A group item names its group (below)
+  and deletes the radios it lists, by `tabId`; a radio the named group
+  does not hold is `TAB_DOES_NOT_EXIST` on that radio, and the item's other
+  radios are deleted. A group goes when the caller deletes its last radio
+  and none of its radios' anchor sources is `pending` or `placed`, so
+  deleting a whole group lists all its radios. Nothing else deletes a group
+  for having no radio: when a document change deletes its placed radios
+  (§6.6), it stays for them to be placed again. Deleting the group's
+  document deletes the group and the anchor sources of its radios.
+- **Radio groups.** The spec file's `radioGroup` has no `tabId`, so in `PUT`
+  and `DELETE` a group is named by its `groupName` together with its
+  `documentId` (both declared by `radioGroup`) within the recipient, and a
+  radio by its `tabId`. As the pair names the group, a `PUT` cannot change
+  `groupName` or `documentId`; it changes the radios it lists, and a radio
+  the named group does not hold is `TAB_DOES_NOT_EXIST` on that radio. So
+  that the pair names one group (`groupName` compared byte for byte, here
+  and in the duplicate check below), a second group with
+  the same `groupName` and `documentId` on one recipient is refused with
+  `INVALID_REQUEST_PARAMETER` on the item, on create, on `POST …/tabs` and
+  on `POST` and `PUT …/recipients`; a transform that would make such a pair
+  fails its document the same way (§7.2). A group item without radios is
+  refused, for the whole call, with `INVALID_REQUEST_PARAMETER`. A group the
+  recipient does not hold is `TAB_DOES_NOT_EXIST`. A `radioGroup` has no
+  `errorDetails` either, so the error of a group item is answered on each
+  of its radios' `errorDetails` (D-0145).
+- Every change (one call) appends one audit event in its transaction, naming tabs by
   `tabId` and type only, never by label or value (1.3 design §8.6), and is a
   compare-and-set on the envelope's version (D-0137). Multi-item rules are
   D-0006's.
@@ -418,7 +541,9 @@ spec file documents both, so the API accepts them (1.4 design §13, D-0146).
 - Every document of the envelope is searched, in document order, and every
   match places a tab, as the public auto-place page says ("every instance").
   A `documentId` sent with an anchor tab does not limit the search
-  (D-0146).
+  (D-0146), with one exception: the anchored radios of a `radioGroup` are
+  searched and placed in the group's `documentId` only, as that document
+  names the group (§5.3, §5.7).
 - Defaults, as the spec file and D-0141 give them: case-insensitive, not
   whole-word, extra whitespace allowed.
 
@@ -475,15 +600,27 @@ falls). The worker's CPU and wall-clock limits bound the rest.
 An anchor tab as sent is kept as its *source*. Preparation places each
 source that has not been placed: the first match keeps the source's
 `tabId`, each further match is a new tab with its own `tabId`. These tabs
-are ordinary tabs from then on.
+are ordinary tabs from then on. A placed tab whose position the caller
+changes (§5.7) is detached from its source: it is a fixed tab, kept when the
+source is placed again. When the detached tab is the one that holds the
+source's `tabId` (its first match), the source takes a new `tabId` in the
+same write, and its other placed tabs follow it, so a detached tab and a
+source never share an ID: once the source is pending again it is answered,
+changed and deleted under its new ID, and a `PUT` or `DELETE` of the
+detached tab's ID touches only that tab. A source is `pending` (not placed yet), `placed`,
+`absent` (not found, with `anchorIgnoreIfNotPresent`) or `deleted`: it
+becomes `deleted` when the caller deletes the last tab still placed from
+it, or deletes it while it is pending (§5.7); detaching a tab does not
+delete its source. A `deleted` source is never placed again.
 
 When a draft's documents change (a document added, replaced or deleted),
-every tab placed by an anchor is deleted and every source whose tabs were
-not all deleted by the caller becomes unplaced again, so that the next
+every tab placed by an anchor is deleted and every source that is not
+`deleted` becomes unplaced (`pending`) again, so that the next
 preparation searches the new documents. Changes made to the second and
 later matches since the last preparation are lost, and they get new
-`tabId`s. Once the envelope is sent, documents cannot change, and placed
-tabs are never moved again. D-0146 records this.
+`tabId`s; the first match takes the source's `tabId`, which no detached tab
+holds (above). Once the envelope is sent, documents cannot change, and no
+preparation moves a placed tab again. D-0146 records this.
 
 ## 7. `transformPdfFields`
 
@@ -493,10 +630,19 @@ For each document with `transformPdfFields=true` (stored per document from
 now on; 1.3's envelope-level flag, set when any document asks, stays as it
 is), preparation reads its form fields with `form_fields`. Tabs are made
 from them (§7.2, §7.3). Then, if the document has fields,
-`remove_form_fields` writes the working copy, which is stored in the
+`remove_form_fields` writes the working copy. "Has fields" is what
+`form_fields` answers, and it leaves out a field shown on no page: a
+document whose only fields are shown nowhere keeps them and gets no
+working copy, and as they show on no page they make no tab and draw
+nothing. The working copy is stored in the
 document's `working_blob_id` (the `pdf_blob` of SP1 design §4) and used from
 then on for page images, anchors and 1.6. The original bytes stay as they
-are, for the archive.
+are, for the archive. A transform always reads the original, also when the
+document is transformed again (its mark cleared by a change of §9.2's
+table, or set by another build): the working copy has no fields left. A
+document transformed again loses its earlier working copy, the images
+cached of it and its transformed tabs in the same write that stores the
+new ones.
 
 SP1 design §7 asks to "normalise to a working copy" every PDF. This plan
 writes one only for a transformed document: for every other document the
@@ -507,7 +653,9 @@ stamp check (§9.3) has already shown that 1.6 can rewrite it (D-0147).
   `transformPdfFields=true` fails with `UNABLE_TO_LOAD_DOCUMENT`: removing
   the fields deletes their signatures (D-0144), and the public
   troubleshooting page uses that code for processing that would break an
-  existing signature (D-0147).
+  existing signature (D-0147). This holds whatever a later call of the same
+  worker request answers: an error after a `true` from `has_signatures`
+  does not replace it.
 - `CannotRewrite` from `remove_form_fields` fails the document with
   `PDF_VALIDATION_FAILED`. The file opened, but it cannot be rewritten, and
   1.6 would fail on it after everyone signed (D-0142, 1.4 design §13).
@@ -519,10 +667,14 @@ stamp check (§9.3) has already shown that 1.6 can rewrite it (D-0147).
 The public pdf-transform page (read again 2026-12-21) chooses the type by
 the field's name alone. A name that contains, anywhere, one of its fragments
 directly after `Docusign` or `eSign` gives that type. The page writes the
-prefix `Docusign` (older material writes `DocuSign`) and does not say
-whether case counts, so the prefix and the fragment are compared without
-regard to ASCII case (D-0147). The longest fragment wins, so
-`SignHereOptional` beats `SignHere`:
+prefixes `Docusign` (older material writes `DocuSign`) and `eSign`, and does
+not say whether case counts. `Docusign` and the fragment are compared
+without regard to ASCII case. `eSign` is compared exactly as the page
+writes it: without regard to case it would occur inside everyday words
+(`DesignDate`, `ResignNumber`, `RedesignNote`) and make them typed tabs,
+and a `number` tab made that way fails its document when the value is not a
+number (D-0147). The longest fragment wins, so `SignHereOptional` beats
+`SignHere`:
 
 | Fragment | Tab |
 |---|---|
@@ -547,7 +699,9 @@ kind").
 
 A radio button with the `Radio` fragment: the buttons that share a field
 name make one `radioGroup`, named by the field, each button a radio whose
-`value` is its on-state. A `List` field: a `list` whose `listItems` are the
+`value` is its on-state. A group whose `groupName` and `documentId` equal
+those of another group of the same recipient fails the document with
+`INVALID_REQUEST_PARAMETER` (§5.7, D-0147). A `List` field: a `list` whose `listItems` are the
 choice's options.
 
 ### 7.3 Properties and recipient
@@ -561,8 +715,27 @@ choice's options.
   `tabLabel`.
 - **A field whose name equals the `tabLabel` of a tab the sender gave**
   (case-sensitive, as the spec file's `transformPdfFields` and the public
-  page say) makes no tab of its own: its value becomes that tab's `value`
-  when the sender left the value empty.
+  page say; the label as stored, so a tab sent without one matches by its
+  type's name, §5.6; transformed tabs are not the sender's) makes no tab
+  of its own. Its value is document text, untrusted, so it gets the
+  checks a value sent by the caller gets, and is never stored without
+  them (D-0147). The first of these that applies decides:
+  - two or more of the sender's tabs carry the label: the document fails
+    with `INVALID_REQUEST_PARAMETER`, as nothing says which tab the value
+    is for;
+  - the tab's type takes no `value` from the sender (the nine of §5.3,
+    `numerical`, whose `value` is computed, §5.5, and `checkbox`, which has
+    `selected` and no `value`): the document fails the same way;
+  - the sender gave the tab a value (for a `list`, selected an item): the
+    field's value is not used;
+  - the field has no value (neither a current nor a default one): nothing
+    is written;
+  - otherwise the value must pass the check of §5.3 for a sent value of
+    that type (at most 4000 bytes; a `number` a decimal number; an `email`
+    the address shape; a `list` the `value` of one of its items, which then
+    becomes the selected one). If it fails, the document fails with
+    `INVALID_REQUEST_PARAMETER`, the message naming the document and never
+    the field; if it passes, it becomes that tab's `value`.
 - **Every other tab goes to one recipient:** the document's
   `assignTabsToRecipientId` (public pdf-transform page), else recipient `1`.
   That recipient must be a signer of the envelope; if `1` does not exist or
@@ -619,9 +792,12 @@ it only before the recipient acts). D-0147 records this.
 - **Pixels:** opaque RGB, 8 bits a channel (1.4 design §7: the render is
   opaque), so a PNG is at most about 3 bytes a pixel.
 - **Errors:** a page that does not exist is `PAGE_IMAGE_NOT_FOUND` (public
-  troubleshooting page); so is a render that fails or passes a worker limit.
-  A parameter out of range is `INVALID_REQUEST_PARAMETER`. A document that
-  is not a PDF yet (1.7) is `PAGE_IMAGE_NOT_FOUND` too.
+  troubleshooting page), `0` included; so is a render that fails or passes
+  a worker limit. A parameter out of range is `INVALID_REQUEST_PARAMETER`,
+  and so is a `{pageNumber}` that is not a decimal integer (`a`, `-1`,
+  `1.5`) (D-0148). A document that is not a PDF yet (1.7) is
+  `PAGE_IMAGE_NOT_FOUND` too. No free image slot in time is `503` (§8.4);
+  a protocol fault or a worker that cannot start is `500` (§10.3).
 - The image is of the working copy when there is one (§7.1), else of the
   original. It shows what the file draws, annotations included (1.4 design
   §7), and no tabs.
@@ -631,13 +807,29 @@ it only before the recipient acts). D-0147 records this.
 Returns `pageImages`: `pages` of the window, with `startPosition`,
 `endPosition`, `resultSetSize`, `totalSetSize` and `nextUri` or
 `previousUri` as the list operations of 1.3 page. Each page is a `page`:
-`pageId` (a GUID of ours, stable for the document's life), `sequence` (the
+`pageId` (a GUID of ours, kept until the document is sent again or
+deleted; see "Page list" below), `sequence` (the
 page number), `width` and `height` (pixels of the image sent), `dpi` (the
-effective one: `dpi / 72` times every lowering below, rounded down, at
-least 1), `mimeType` `image/png` and `imageBytes`, the base64 PNG of the
+effective one: the asked `dpi` times every lowering below, rounded down, at
+least 1; `dpi=310` lowered to 1600 pixels wide on a Letter page gives
+188), `mimeType` `image/png` and `imageBytes`, the base64 PNG of the
 page at that size. It is the image `page_image` returns for the same
 parameters unless the lowering of this operation (below) made it smaller.
 
+- **Page list.** A document's pages, with their `pageId`s, are stored by
+  its preparation (§9.1) or, before that, by the first read that opens the
+  document (a page request, or `open` after the send, §9.4). Such a read
+  stores the list in one conditional insert: only if the document's
+  current blob is still the blob it opened and no list is stored yet
+  (`ON CONFLICT DO NOTHING`); otherwise it answers with the stored list. A
+  read whose opened blob is no longer the current one (a preparation wrote
+  a working copy, or the document was sent again, meanwhile) opens the
+  current blob once more; if that changed too, the read answers
+  `PAGE_IMAGE_NOT_FOUND`. A preparation locks the document row before it
+  reads the stored list, keeps a list whose page count and sizes match what
+  it opened, and replaces it otherwise. `pageId`s are kept until the
+  document is sent again or deleted, the changes that delete the list in
+  §9.2's table; a document sent again gets new ones (D-0148).
 - **`imageBytes`.** The spec file and the public reference page describe it
   only as "the number of image bytes", while the operation "returns images".
   This plan carries the image, as the operation's purpose says (D-0148,
@@ -655,8 +847,21 @@ parameters unless the lowering of this operation (below) made it smaller.
   and `nextUri` say where to go on, and the first page of a window is always
   sent. So one answer holds at most about 22 MiB of base64 plus the JSON
   around it, and the server holds one such answer per request it serves.
-  The window is rendered in one worker request, which renders page by page
-  and stops when the parent's byte count is reached.
+  When the document's page list is stored, the window is rendered in one
+  worker request, with no `open`, for pages that exist only; the child
+  renders page by page, and the parent, which counts the bytes, does not
+  read an image that would pass the budget: it kills the child and ends the
+  window there. When it is not
+  stored yet, a worker request with `open` alone runs first, and its list
+  is stored as "Page list" says before the window is rendered.
+- **Errors** (D-0148). The call answers whole or not at all: when the
+  `open` of the document fails, or the render of any page of the window
+  fails or passes a worker limit, it answers `PAGE_IMAGE_NOT_FOUND` and no
+  page, as `page_image` does for that page (a caller can step past a bad
+  page with `count=1`). No free image slot in time is `503` with
+  `Retry-After: 5` and no body (§8.4); a protocol fault or a worker that
+  cannot start is `500` (§10.3). A parameter out of range is
+  `INVALID_REQUEST_PARAMETER`.
 
 ### 8.3 Cache
 
@@ -674,12 +879,19 @@ with a `page_image` row, only for the three widths of §8.1 and the default
   (`INSERT … SELECT … WHERE EXISTS`, `ON CONFLICT DO NOTHING`). A render
   that raced a preparation or a document change, or lost a race with the
   same render, inserts nothing and deletes its own object.
-- **Clean-up:** rows reference their rendered blob; when a working copy or
-  a replaced document's blob is deleted, its rows go with it (`ON DELETE
-  CASCADE`) and their objects are deleted after the commit, best effort; the
-  sweep of 1.3 design §8.3 catches the rest. Preparation that writes a
-  working copy deletes the rows of the original in its transaction. The
-  purge of a draft deletes them with the envelope.
+- **Clean-up:** rows reference their rendered blob without a cascade, so a
+  blob that still has images cannot be deleted: the transaction that
+  deletes a working copy or a replaced document's blob first locks the
+  document row, then deletes its rows and their images' `blob` rows, and
+  the objects are deleted after the commit, best effort; the sweep of 1.3
+  design §8.3 catches the rest. The lock comes first because the `EXISTS`
+  of an image insert reads that row under a share lock: an insert that
+  committed first is then seen and its image returned for deletion, and
+  one that comes later waits and then finds its blob no longer current, or
+  its document gone, and inserts nothing. Preparation that writes a
+  working copy updates the document row first and deletes the rows of the
+  original in its transaction. The purge of a draft locks the document
+  rows, then deletes them with the envelope.
 - A cached image is served without starting the worker.
 
 ### 8.4 Access and slots
@@ -711,12 +923,19 @@ the render worker. For an envelope it:
 3. computes, in `signxline-core`, the anchor tabs (§6), the transformed tabs
    (§7) and the check of every fixed tab against the page sizes;
 4. writes, in one transaction with a compare-and-set on the envelope's
-   version: the pages, the working copies, the placed and transformed tabs,
+   version: the pages (a stored list is kept when it matches, §8.2), the
+   working copies, the placed and transformed tabs,
    the documents' prepared mark with the server's build ID (§9.2), the
    cleared `preparation_error` and one audit event (`documents prepared`,
    naming document IDs only).
 
 The first error stops it: `(code, documentId)`, as 1.3's hook returns.
+The write fails closed: before it writes anything it checks that the
+preparer answered all of its work, i.e. that every document of the work
+has a result, that every anchor source of the work was either placed or
+reported absent, and that every fixed tab lies on a document that has
+pages, in its result or already stored for this build. If any of these fails, the call is a `500` and nothing is
+written, whatever the preparer was.
 
 ### 9.2 When
 
@@ -736,25 +955,37 @@ The first error stops it: `(code, documentId)`, as 1.3's hook returns.
   `ApiState`; the in-process test `Renderer` runs inside a test binary, so
   tests pass an ID of their own. On Linux the bytes are read through
   `/proc/self/exe`, which is the running file even after an upgrade
-  replaced it on disk. On macOS `current_exe()` gives a path, which after an
-  upgrade may hold the new binary, so the ID can name a build that is not
-  the one running; the matrix notes it. If the read fails, `serve` refuses
-  to start. After the send, a mark of any build counts as prepared (§9.4).
+  replaced it on disk, and the child is started from the same link
+  (§10.1), so the child is always the build the ID names. Elsewhere
+  `current_exe()` gives a path, which after an upgrade may hold the new
+  binary: the ID is read from it at start, and the pool refuses to start a
+  child once that file has changed (§10.1), so a result never comes from a
+  build other than the one the ID names; only a replacement between the
+  process's start and that read goes unseen, and the matrix notes it. If
+  the read fails, `serve` refuses to start. It reads the ID once, off the
+  async runtime, after every check that can refuse a start and before it
+  writes a signing key or binds a port, so a refusal leaves nothing behind. After the send, a mark of any build counts as prepared (§9.4).
 - **A draft:** a `prepare_envelope` job is enqueued in the transaction of the
   create and of every change of its documents, tabs or recipients, with the
   dedupe key
   `prepare:<envelopeId>:<version>`. The job prepares at that version; when
-  its compare-and-set loses, a newer job exists and it ends. A failure is
-  stored as the envelope's `preparation_error` (code and `documentId`), and
-  `GET` answers it in the envelope's and that document's `errorDetails`
-  (SP1 design §6.2). The next change clears it. A job error that is not the
+  its compare-and-set loses, a newer job exists and it ends. Only an error
+  that names a document is stored (every error preparation returns does,
+  §9.1): as the envelope's `preparation_error`, code and `documentId` both
+  set (§12), and
+  `GET` answers it in that document's `errorDetails` (SP1 design §6.2; the
+  spec file's `envelope` has no `errorDetails`, §4). The next change clears it. A job error that is not the
   document's (the store, a worker that cannot start) is retried by the
   queue, not stored.
 - Reads never wait for preparation: they answer what is stored.
 - **What a change clears.** This is the one place that says it; §6.6, §7.4
   and §7.5 describe the consequences.
 
-  A change clears the union of what every row it matches clears.
+  A change clears the union of what every row it matches clears. Only a
+  caller's change clears or enqueues anything: preparation's own writes
+  (the placed and transformed tabs, the values that `tabLabel` matching
+  gives to sender tabs, §7.3, pages, working copies, marks) clear nothing
+  and enqueue no job.
 
   | Change on a draft | Clears |
   |---|---|
@@ -762,23 +993,26 @@ The first error stops it: `(code, documentId)`, as 1.3's hook returns.
   | A tab that did not come from a transform (fixed or anchor) added or deleted, or its `tabLabel` or `value` changed, on an envelope with a document that has `transformPdfFields` | the mark of every such document, because `tabLabel` matching (§7.3) gives field values to sender tabs: its transformed tabs are made again, edits to them are lost and they get new `tabId`s (D-0147) |
   | A transformed tab changed or deleted by the caller | nothing: the change stands until a row above or below remakes the transformed tabs |
   | An anchor tab added | also its own source, which is pending |
-  | A fixed tab added or moved | nothing more; it is checked against the stored pages at once, or by the next preparation if its document has none |
-  | A recipient added or deleted, or its `routingOrder` changed | the mark of every document with `transformPdfFields` (§7.5) |
+  | A fixed tab added, or any tab moved, whatever its origin | nothing more; it is checked against the stored pages at once, or by the next preparation if its document has none |
+  | A recipient added or deleted, or its `routingOrder` changed | the mark, the transformed tabs and the working copy (with the images cached of it) of every document with `transformPdfFields`, in the change's own write (§7.5) |
   | Anything else (subject, custom fields, a tab's other fields) | nothing |
 
-  After the send, documents cannot change and only §9.4 runs.
+  After the send, documents cannot change and only §9.4 runs: for a
+  `POST …/tabs`, and for a `PUT …/tabs` that moves a tab, or changes its
+  `documentId`, onto a document without stored pages (§5.7).
 - **Envelopes from before this plan** (D-0149): the migration marks no
   document prepared and enqueues no job. A draft is prepared by the job of
   its next change, or at its send. A sent envelope stays as it is: its tabs
   were ignored by 1.3, so it has none; `GET …/documents` answers no `pages`
-  for it; page images work, as they open the document per request; a
+  for a document until a read has stored them (§8.2); page images work, as
+  they open the document, and the first one stores its page list; a
   `POST` of tabs to it runs `open` on each document without pages, inline,
   and stores only the pages (§9.4).
   1.3 stored `transformPdfFields` per envelope only (set when any document
   asked), so which documents asked is lost: the migration sets the new
   per-document flag to false everywhere, and gives each draft whose
-  envelope flag is set the `preparation_error` `INVALID_REQUEST_PARAMETER`
-  on its first document and the block `preparation_blocked`, so that the sender sends its documents again with
+  envelope flag is set and that has at least one document the
+  `preparation_error` `INVALID_REQUEST_PARAMETER` on its first document and the block `preparation_blocked`, so that the sender sends its documents again with
   the flag where it belongs, rather than having some forms silently not
   transformed or others transformed without asking. A sent envelope with
   the flag keeps its forms as they are; the matrix says so. While the block
@@ -798,17 +1032,21 @@ rewrites every document when it flattens.
 
 ### 9.4 Anchors after the send
 
-A `POST …/recipients/{recipientId}/tabs` on a sent envelope runs, inline, in
+A `POST …/recipients/{recipientId}/tabs` on a sent envelope, and a `PUT` of
+it that moves a tab or changes its `documentId` (§5.7), run, inline, in
 the preparation slots, under `api.send_budget_secs`, only this:
 
-- `open` on each document the new tabs need (a fixed tab's document, or
-  every document for an anchor) that has no pages at all (sent before this
-  plan), to store its pages;
+- `open` on each document the new or moved tabs need (a fixed or moved
+  tab's document, every document for an anchor, the group's document for
+  an anchored radio) that has no pages at all (sent before this plan), to
+  store its pages;
 - `find_anchors` for the new anchors, on the stored working copy or
   original;
-- the check of every new fixed tab against the pages, as on a draft.
+- the check of every new or moved fixed tab against the pages, as on a
+  draft.
 
-It writes only those pages and the new placed tabs, with an audit event. A
+It writes only those pages and the new placed tabs or the moved ones, with
+the call's audit event. A
 document's mark counts whatever build set it; no transform, stamp check or
 rewrite runs, no working copy is written and no transformed tab is made or
 remade, so §6.6 holds. A failure fails that item (`ANCHOR_STRING_NOT_FOUND`
@@ -848,16 +1086,33 @@ when the configuration asks for them, with a test. Otherwise 1.7 does.
   `signxline-api` trait `Renderer` (§11). `PR_SET_PDEATHSIG` fires when the
   *thread* that started the child ends, and tokio's blocking threads end
   when idle. So every child is started by one dedicated spawner thread that
-  lives as long as the process; the async side asks it over a channel and
+  lives as long as the pool. Dropping the pool ends the spawner, and its
+  children die with it (`PR_SET_PDEATHSIG`), also one an in-flight request
+  still holds; in the server the pool lives as long as the process. The
+  async side asks the spawner over a channel and
   gets the child back. `kill_on_drop` and the async pipes need tokio's
   `Command`, which must be spawned inside a runtime, so the spawner thread
   holds the runtime's `Handle` and enters it (`Handle::enter`) while it
   spawns. Each request takes a slot, starts
-  the child with `std::env::current_exe()`, an empty environment, the
+  the child from the running executable, an empty environment, the
   working directory `/`, stdin and stdout as pipes, stderr to `/dev/null`
   (a dependency's message could quote the document) and `kill_on_drop`.
-  It writes the request, closes stdin, reads the replies under the wall
-  clock, and kills the child when the clock runs out.
+  Under the wall clock, which starts when the child is started, it writes
+  the request, closes stdin and reads the replies, and it kills the child
+  when the clock runs out.
+- **The running executable.** On Linux the child is started from
+  `/proc/self/exe`: executing that link runs the same file as the parent
+  even after an upgrade renamed a new binary over it, whereas
+  `current_exe()` would then name `"… (deleted)"`, so that every start
+  failed until a restart, or, had the path been overwritten, would start the
+  new build under the old build's ID (§9.2). On other systems the pool uses
+  `current_exe()`, records the file's identity at start (on Unix its device,
+  inode, size and modification time; elsewhere its size and modification
+  time) and compares it before every start: a file that changed is not
+  started, and the request fails as `Unavailable` (`500`, logged as an
+  error) until the server is restarted. Guards fail closed: a result never
+  comes from a binary other than the one whose ID the marks record. Tests
+  give the pool an executable of their own, which is used as given.
 - One child per request. A request names one document and a list of calls
   on it, which the child runs in order, stopping at the first error. This
   refines 1.4 design §13 ("names one `Document` method"): sending a 25 MB
@@ -893,7 +1148,10 @@ refused), `B` frames raw bytes.
   `{"err": "TooManyFields"}` when the widgets pass the first or the reply
   it has built passes the second (a form with that much text is not one
   that can become tabs); both are `INVALID_REQUEST_PARAMETER` on the
-  document, as the tab limit is. `render` carries its byte cap. `open`'s
+  document, as the tab limit is. `render` carries no byte cap: the parent
+  alone enforces the caps of the table below (and, for `GET …/pages`, the
+  window's budget, §8.2), as it reads each frame's length before its body.
+  `open`'s
   page list has no bound in 1.4 design §3.5: with widths and heights
   written as full-precision floats (about 90 bytes a page) it stays within
   the 4 MiB cap up to about 45,000 pages, and a file with more gives `TooLarge`, which
@@ -925,13 +1183,19 @@ refused), `B` frames raw bytes.
 |---|---|---|
 | All replies, exit 0 | the results | — |
 | A `PdfError` reply | that error, mapped as §11.2 | variant |
-| Killed by `SIGXCPU` or `SIGKILL` after its CPU limit | `Limit(Cpu)` | warn |
+| Killed by `SIGXCPU` | `Limit(Cpu)` | warn |
 | Wall clock passed, killed by the parent | `Limit(Wall)` | warn |
 | Killed by `SIGABRT` | `Aborted`: Rust aborts both on an allocation that fails under `RLIMIT_AS` and on a stack overflow, and the parent cannot tell them apart | warn |
 | A frame over its cap (§10.2) | `TooLarge` | warn |
-| Any other exit or signal before `done` | `Crashed` | warn, with the signal or code |
+| Any other exit or signal before `done`, a `SIGKILL` the parent did not send included | `Crashed` | warn, with the signal or code |
 | A protocol fault after a normal exit | `Protocol`, answered as a server fault (`500`) | error |
-| The child cannot be started | `Unavailable`, `500` | error |
+| The child cannot be started, or (outside Linux) its executable changed since the start (§10.1) | `Unavailable`, `500` | error |
+
+The child installs no handler for `SIGXCPU`, so with the default action it
+ends at the soft CPU limit. If it inherited an ignored or blocked
+`SIGXCPU`, it runs on to the hard limit and the kernel's `SIGKILL` ends it;
+the parent does not read the child's CPU time to tell that `SIGKILL`
+apart, so it is `Crashed`, still the document's fault (D-0149).
 
 No log line holds bytes of the document or of a reply. A limit, an abort, an
 oversized reply or a crash is the document's fault, never the server's: the request fails, the slot is
@@ -958,8 +1222,9 @@ are per child; the send budget of 1.3 still bounds a whole preparation, and
 waiting for a slot counts against it. The three kinds of slot are separate,
 so page requests and background jobs cannot hold the slots a send waits
 for. Each process (`api`, `worker`, `all`) has its own slots (a process
-without the API role starts no `send_workers` or `image_workers`), so the
-memory children may use is at most the sum of its slots times `memory_mib`
+without the API role starts no `send_workers` or `image_workers`; in the
+role `all` the API and the `prepare_envelope` handler share the one pool),
+so the memory children may use is at most the sum of its slots times `memory_mib`
 per process (10 GiB with the defaults for `all`); the README says so.
 
 ### 10.5 Platforms
@@ -1017,7 +1282,7 @@ Codes the public pages list, used with their meaning there:
 
 | Code | When |
 |---|---|
-| `PDF_VALIDATION_FAILED` | `PasswordRequired`, `UnsupportedEncryption`, `Malformed`, `NoPages`, `CannotRewrite`, `UnsupportedText` in the stamp check, `TooComplex`, `Internal`, a worker limit, abort, oversized reply (`TooLarge`) or crash while opening or checking a document |
+| `PDF_VALIDATION_FAILED` | `PasswordRequired`, `UnsupportedEncryption`, `Malformed`, `NoPages`, `CannotRewrite`, `UnsupportedText` in the stamp check, `TooComplex`, `Internal` (and any variant the library adds later: its `PdfError` is `#[non_exhaustive]`, and the worker reports an unknown one as `Internal`), a worker limit, abort, oversized reply (`TooLarge`) or crash while opening or checking a document |
 | `UNABLE_TO_LOAD_DOCUMENT` | a signed document with `transformPdfFields` (§7.1); a preparation past the send budget (1.3, unchanged) |
 | `ANCHOR_TAG_PROCESSING_FAILURE` | the anchor search of a document fails or passes a limit (§6.4); `TooManyMatches` is `INVALID_REQUEST_PARAMETER` (§6.5), and so is `TooManyFields` (§10.2) |
 | `PAGE_IMAGE_NOT_FOUND` | no such page, or its render fails or passes a limit (§8.1) |
@@ -1028,7 +1293,7 @@ signxline's own codes, in D-0149, the matrix and `ALL_CODES`:
 | Code | When |
 |---|---|
 | `ANCHOR_STRING_NOT_FOUND` | an anchor with no match and without `anchorIgnoreIfNotPresent` |
-| `TAB_DOES_NOT_EXIST` | a `PUT` or `DELETE` of a `tabId` the recipient does not hold |
+| `TAB_DOES_NOT_EXIST` | a `PUT` or `DELETE` of a `tabId`, or of a radio group's `groupName` and `documentId`, that the recipient does not hold, or of a radio that the named group does not hold (on that radio); the message names the item by its path in the request, never by text it sent |
 
 Messages are signxline's own and name only IDs, the field path and the
 error kind ("exceeds the processing limits"), never an anchor string, a
@@ -1038,13 +1303,16 @@ plus `503` for §8.4.
 ## 12. Data
 
 One new migration, the same in both folders, **numbered at merge time**
-(CONTRIBUTING, "Migration numbers"): written as `NNNN_pdf_server.sql`
-while the work runs, renamed to the next free number before merging. No
+(CONTRIBUTING, "Migration numbers"): `NNNN_pdf_server.sql`, numbered as the
+next free number on `main` while the work runs (the store loads only
+numbered files) and renamed at merge if `main` has gained a migration
+meanwhile. No
 merged migration changes.
 
 - `envelope`: add `envelope_id_stamping` (bool, default false),
-  `preparation_error_code` and `preparation_error_document_id` (both null),
-  and `preparation_blocked` (bool, default false; §9.2).
+  `preparation_error_code` and `preparation_error_document_id` (both null,
+  and a `CHECK` that they are both null or both set: a stored error always
+  names a document, §9.2), and `preparation_blocked` (bool, default false; §9.2).
 - `document`: add `transform_pdf_fields` (bool, default false for every
   existing row: 1.3 kept only the envelope's flag, set when any document
   asked, so the per-document choice cannot be recovered; §9.2 says what
@@ -1052,17 +1320,19 @@ merged migration changes.
   `working_blob_id` (null, references `blob`, unique; the `pdf_blob` of SP1
   design §4), `prepared_build` (text, null: the build ID of the server that
   prepared it, §9.2; null is "not prepared") and `page_count` (null).
-- The same migration gives every draft whose envelope flag is set the
-  `preparation_error` and `preparation_blocked` of §9.2, and enqueues
-  nothing.
+- The same migration gives every draft whose envelope flag is set and that
+  has at least one document the `preparation_error` and
+  `preparation_blocked` of §9.2, and enqueues nothing.
 - `document_page`: envelope, document, page number, `page_id` (GUID,
   unique), displayed width and height in points (real), rotation. Primary
   key (envelope, document, page); deleted with its document. This is the
   `page_sizes` of SP1 design §4.
 - `tab_anchor`: the anchor sources of §6.6. Envelope, `source_id` (the
-  first tab's `tabId`), recipient, tab type, the anchor fields, the other
-  sent fields (JSON), state (`pending`, `placed`, `absent`). Deleted with
-  its recipient.
+  `tabId` its first match takes; a new one when the tab holding it is
+  detached, §6.6), recipient, the group's `tab_id` for an anchored radio
+  (deleted with its group), tab type, the anchor fields, the other
+  sent fields (JSON), state (`pending`, `placed`, `absent`, `deleted`;
+  §6.6). Deleted with its recipient.
 - `tab`: envelope, `tab_id` (GUID, unique), recipient, type, `parent_tab_id`
   (a radio's group), `origin` (`fixed`, `anchor`, `transform`),
   `anchor_source_id` (null unless `anchor`), `transform_document_id` (null
@@ -1072,7 +1342,7 @@ merged migration changes.
   with its recipient; indexes on (envelope, recipient) and (envelope,
   document, page).
 - `page_image`: envelope, document, `rendered_blob_id` (the working copy or
-  original that was rendered; references `blob`, `ON DELETE CASCADE`),
+  original that was rendered; references `blob`, without a cascade, §8.3),
   page, width in pixels, height, `blob_id` (the image, unique). Primary key
   (`rendered_blob_id`, page, width) (§8.3); deleted with its document too.
 
@@ -1080,7 +1350,10 @@ SQLite and PostgreSQL get the same columns with their own types, as 0004
 does. Every new `Tx` method takes the account and filters by it, and has
 `storetest` cases on both drivers, among them: the compare-and-set of a
 preparation racing a tab change, the reset of anchors on a document change,
-the cascade of a recipient's tabs, the page-image race, and the purge of a
+the cascade of a recipient's tabs, a detach that gives the source a new
+`source_id` and moves its other tabs with it, the page-image race with a
+preparation and with a document replaced or deleted, a page list stored
+by a read racing a document change or a preparation, and the purge of a
 draft with working copies and cached images. The purge and the blob sweep
 know the two new kinds of blob.
 
@@ -1106,8 +1379,13 @@ know the two new kinds of blob.
 - **Core (unit):** each tab type's checks, defaults and sizes (D-0003);
   units and rounding; anchor placement for both alignments, all units and
   negative offsets, on the four rotations; off-page refusal; the transform
-  mapping for every fragment (any case), every kind without a fragment, and
-  each refusal; recipient choice; `numericalValue` bounds, every listed
+  mapping for every fragment (any case after `Docusign`, after an exact
+  `eSign`; everyday words such as `DesignDate` give no type), every kind
+  without a fragment, and
+  each refusal; `tabLabel` matching (a value given to the sender's tab
+  only after the check of its type; two sender tabs with the label, a type
+  that takes no value, and a value that fails, each failing the document);
+  recipient choice, also with no signer at all; `numericalValue` bounds, every listed
   currency format, a mismatched pair, each culture and currency row and
   `useLongCurrencyFormat`.
 - **Worker (in `apps/signxline`, with the real binary,
@@ -1119,32 +1397,68 @@ know the two new kinds of blob.
   (`TooManyMatches`); `form_fields` on a built form of 10,002 widgets, and on
   one whose reply passes 8 MiB (`TooManyFields`); `open` on a built file of
   80,000 empty pages (`TooLarge`, the document refused, the next request
-  served); a child started by the spawner thread exits when the
+  served); on Linux the child started from `/proc/self/exe`, and
+  elsewhere a changed executable refused before a start (the identity check
+  tested on its own, on any Unix); a child started by the spawner thread
+  exits when the
   parent is killed, and one whose parent ID does not match exits at once;
   and the brief's limit test: a PDF the test builds that draws one form
   XObject a million times passes a 1-second CPU limit; the same file with a
   high CPU limit passes a 2-second wall clock; a render of 32 million pixels
-  under a 256 MiB memory limit passes it (`Aborted`). After each, the same pool renders
+  under a 256 MiB memory limit passes it (`Aborted`), after a normal page
+  rendered under the same limit has shown that the limit alone does not
+  stop the child. After each, the same pool renders
   a normal page. The panic hook prints nothing (unit test). Linux only; the
   tests say so with `cfg`.
 - **Store:** §12.
 - **HTTP:** each new operation's success and each error it can return; tabs
-  of all 18 types through every path of Done-when 1; anchors (found, not
+  of all 18 types through every path of Done-when 1, each answering only
+  the properties its definition declares (radio sizes read from the
+  store); a radio group changed and deleted by `groupName` and
+  `documentId`, a group item of a `DELETE` deleting only the radios it
+  lists, a radio outside the named group refused on that radio, a duplicate
+  pair refused (on create, on `POST …/tabs` and on `POST` and `PUT
+  …/recipients`), a group without `documentId` refused, and anchored
+  radios placed in the group's document only; a moved tab checked against
+  its page; a moved anchor tab detached from its source, and, between a
+  document change and the next preparation, the detached tab and its
+  source answered with distinct IDs, a `PUT` or `DELETE` of the detached
+  tab's ID touching only that tab; an unplaced anchor
+  tab changed and deleted, and a deleted source not placed again; anchors
+  (found, not
   found, ignored, hidden text, two documents, after the send); a transformed
   form with every field kind, `tabLabel` matching and
-  `assignTabsToRecipientId`; a signed form refused; preparation of a draft
-  by the job, its sticky error and its clearing; a draft's recipients
+  `assignTabsToRecipientId`; a signed form refused, also when a later call
+  fails; preparation of a draft by the job, its sticky error (on its
+  document) and its clearing, and no job enqueued by its own writes;
+  `envelopeIdStamping` on create and on a draft's `PUT`, stored and
+  answered, an equal value accepted on a sent envelope (a void that echoes
+  it included) and a different one refused; a recipient read with
+  `include_tabs=true` and sent back by `PUT …/recipients` with a new name
+  stores no tab twice, on a draft and after the send; a radio group's
+  `tooltip` accepted, logged once and not answered, and its `value`
+  refused when it disagrees with the selected radio; `senderRequired`
+  true refused and false accepted; `documents[].applyAnchorTabs` false
+  refused and true accepted; `envelopeIdStamping` of a wrong type refused
+  on create and on `PUT /envelopes`, and still logged as ignored on `PUT
+  …/documents`; an anchored radio group kept through a document change and
+  deleted with its document; `pageId`s kept from a page request through
+  the preparation; a draft's recipients
   changed after a transform (tabs made again for the new recipient); the
   migration's handling of drafts and sent envelopes from before it; a mark
   with another build ID: a draft is prepared again, a sent envelope is not;
-  a fixed tab added after the send to a document without pages is checked
-  against the pages `open` stores; page
+  a fixed tab added after the send to a document without pages, and a tab
+  moved after the send onto such a document, are checked against the pages
+  `open` stores; page
   images at each width, `dpi`, `max_width`/`max_height`, a page out of
   range, the cache hit, no stale image after a working copy is written or a
   document replaced, and a render racing a preparation; `GET …/pages` at its
   byte budget: a window of pages whose images pass 16 MiB together ends
   early with `nextUri`, one whose single first page passes it still returns
-  that page, and no answer holds more than the bound of §8.2; a page request
+  that page, and no answer holds more than the bound of §8.2; `GET
+  …/pages` failing as a whole with `PAGE_IMAGE_NOT_FOUND` when `open` or a
+  page of the window fails, `503` when no slot is free, and a
+  `{pageNumber}` that is not an integer refused; a page request
   while every image slot is busy does not delay a send.
   These use the in-process `Renderer` and the PDFs the 1.4a tests build.
 - **Contract:** every JSON response against `api/esignature.yaml` (1.3);
@@ -1188,8 +1502,11 @@ README's configuration section.
 - `docusign/OpenAPI-Specifications` (MIT), commit `858a3ae5`, the spec
   file: the seven operations of §4 and their parameters; the definitions
   `tabs`, `EnvelopeRecipientTabs`, `EnvelopeDocumentTabs`, the 18 tab
-  definitions, `radio`, `listItem`, `localePolicyTab`, `document`
-  (`transformPdfFields`, `assignTabsToRecipientId`), `envelopeDocument`,
+  definitions (among their fields `senderRequired`: "When **true,** the
+  sender must populate the tab before an envelope can be sent using the
+  template"), `radio`, `listItem`, `localePolicyTab`, `document`
+  (`transformPdfFields`, `assignTabsToRecipientId`, and `applyAnchorTabs`,
+  described only as "Reserved for Docusign."), `envelopeDocument`,
   `page` and `pageImages`. Read 2026-12-21 from the cache `make api` keeps.
 - developers.docusign.com, read 2026-12-21, summarised in our own words:
   `…/esign101/concepts/tabs/` (no default sizes, no limits),
@@ -1197,7 +1514,7 @@ README's configuration section.
   an error when not found, hidden anchors recommended, no limits, no code),
   `…/concepts/tabs/pdf-transform/` (name fragments, property mapping,
   `assignTabsToRecipientId` defaulting to 1, case-sensitive `tabLabel`
-  matching, the prefix written `Docusign`, a field without a fragment
+  matching, the prefixes written `Docusign` and `eSign`, a field without a fragment
   becoming a data field), `…/concepts/tabs/fixed/` (points from the top-left,
   integers, negative positions an error, no default sizes),
   `…/concepts/tabs/number-fields/` (§5.5), `…/esign101/error-codes/`
@@ -1236,11 +1553,11 @@ README's configuration section.
 | ID | Decision |
 |---|---|
 | D-0003 | Default tab sizes of §5.4: sign here 140 × 40 and initials 56 × 40, both times `scaleValue`; text types and lists 120 × line height; notes 200 × 3 lines; check boxes and radios 12 × 12; line height `ceil(1.5 × fontSize)` with `fontSize` 11 when none is sent. |
-| D-0145 | The tab model where the docs are silent: the 18 types and the fields stored, ignored and refused (§5.1, §5.2), `documents[].tabs` refused; integer positions whose top-left must lie on the page, the anchor winning over a position; tabs on signers only, refused on carbon copies, ignored on certified deliveries; after the send, tabs changed (`POST`, `PUT`, `DELETE`) only for recipients still `created`, as the update reference page allows, so narrower than D-0133 for recipients; the values of sign here, initial here, date signed, full, first and last name, email address, company and title ignored (the index page marks them as not settable), list items pre-selectable although that page contradicts itself on lists; `numericalValue` accepted plain or with comma groups and answered with them and two decimals; a `number` value in the sign style of the negative format; the limits of 10,000 tabs and 4000-byte values; `include_anchor_tab_locations` and `include_metadata` ignored, on `GET /envelopes/{envelopeId}` too, all tabs always answered; `include=tabs` without `recipients` changes nothing; `numericalTabs` values and bounds, mismatched formats refused, the culture table (`en`, `fr`, others as `en`, `en` standing in for the sender's locale policy) and the currency-symbol table of §5.5. |
-| D-0146 | Anchors: every document searched, `documentId` not limiting; `right` alignment at the right edge of the last glyph; `points` accepted as `pixels`; decimal offsets rounded once; off-page matches fail; 200 characters, 100 queries, 1000 matches; placed anchors reset when a draft's documents change, with new `tabId`s for later matches. |
-| D-0147 | `transformPdfFields`: the `Docusign`/`eSign` prefix and fragment compared without regard to case, anywhere in the name; a name without a fragment a `text` tab whatever the kind, push buttons and hidden fields left out; types outside the 18 refused; field value over default value; `tabLabel` matching gives the value to the sender's tab; other tabs to `assignTabsToRecipientId`, else recipient 1, else the first signer; transformed tabs made again when a draft's recipients change, and whenever a tab that did not come from a transform is added or deleted or its `tabLabel` or `value` changes (§9.2), while the caller's own changes to transformed tabs clear nothing: edits to transformed tabs are lost only on such a remake, and they get new `tabId`s, which the matrix row says too; signed documents refused; a working copy only for transformed documents (SP1 §7 asks it for all), kept beside the original; the per-document flag of drafts from before this plan. |
-| D-0148 | Page images: PNG only, WebP left to 1.5 (1.4 design §2 and §7 gave it to 1.4b), `prefer_svg` ignored; `dpi` 1–310, default 94, as documented for `Pages_GetPageImages` and applied to `Pages_GetPageImage` too; in `GET …/pages` the answered `dpi`, `width` and `height` are those of the image after its lowering; maxima and the library limit lower the scale instead of failing; `GET …/pages` carries base64 images in `imageBytes`, 10 a window, at most 1600 pixels wide and 4 million pixels each and 16 MiB a window; `start_position=thumbnail` refused; GUID `pageId`s; the cache keyed by the rendered blob, for the three widths and the default only; `nocache` and `show_changes` ignored; separate image slots and `503` when none is free in time. |
-| D-0149 | The worker and errors: the mapping of §11.2, oversized replies and aborts counted as the document's fault; the own codes `ANCHOR_STRING_NOT_FOUND` and `TAB_DOES_NOT_EXIST`; the stamp check at preparation; a send reusing what is still marked prepared, marks cleared by the changes of §9.2's table and, on a draft, valid only for the build (SHA-256 of the executable, read through `/proc/self/exe` on Linux; `serve` refuses to start if it cannot be read) that set them, after the send valid whatever build set them, with no re-preparation after the send (only `open` for documents without pages, anchors and the check of new fixed tabs) (SP1 §6.2 says a send always runs again); envelopes from before this plan, drafts with the envelope-level transform flag blocked until their documents change; `TooManyFields` (more than 10,001 widgets, or a reply over 8 MiB, which a legitimate form of 10,000 fields averaging more than about 800 bytes of JSON each also meets) and a page list over its cap (about 45,000 pages) refusing the document; the default limits and the three kinds of slot; `serve` refusing to start where memory cannot be limited unless the setting allows it. |
+| D-0145 | The tab model where the docs are silent: the 18 types and the fields stored, ignored and refused (§5.1, §5.2), `documents[].tabs` refused; integer positions whose top-left must lie on the page, the anchor winning over a position; tabs on signers only, refused on carbon copies, ignored on certified deliveries; after the send, tabs changed (`POST`, `PUT`, `DELETE`) only for recipients still `created`, as the update reference page allows, so narrower than D-0133 for recipients; the values of sign here, initial here, date signed, full, first and last name, email address, company and title ignored (the index page marks them as not settable), list items pre-selectable although that page contradicts itself on lists; `numericalValue` accepted plain or with comma groups and answered with them and two decimals; a `number` value in the sign style of the negative format; the limits of 10,000 tabs and 4000-byte values; `include_anchor_tab_locations` and `include_metadata` ignored, on `GET /envelopes/{envelopeId}` too, all tabs always answered; `include=tabs` without `recipients` changes nothing; `numericalTabs` values and bounds, mismatched formats refused, the culture table (`en`, `fr`, others as `en`, `en` standing in for the sender's locale policy) and the currency-symbol table of §5.5; each tab answering only the properties its definition declares, radio sizes stored but not answered; a radio group named by `groupName` and `documentId` in `PUT` and `DELETE`, a second group with the same pair on one recipient refused, a group without radios refused for the whole call, its item errors answered on its radios; a `radioGroup` requiring `documentId`; a `DELETE` of a group item deleting the radios it lists, the group going when the caller deletes its last radio and no source of its radios is pending or placed, kept through a document change, and deleted with its document together with its radios' sources; `groupName` compared byte for byte; a radio the named group does not hold `TAB_DOES_NOT_EXIST` on that radio, `groupName` and `documentId` not changed by `PUT`; after the send, a tab moved onto a document without stored pages opening that document first; `page_numbers` filtering radios by their page; every move of a tab checked against the stored pages at once; an unplaced anchor tab changed or deleted through its source's `tabId` (§5.6, §5.7); in a `PUT …/recipients` item, a tab whose `tabId` the recipient holds, and a group whose pair it holds with every radio of the item carrying a `tabId` of that group, left as they are (neither added nor changed), so that an echo of a recipient read with `include_tabs` stores no tab twice and, after the send, fails no item D-0133 allows (§4); `name` and `tooltip` stored for every type and answered where the type's definition declares them, except a `radioGroup`'s `tooltip`, which is accepted, ignored, logged as `radioGroupTabs.tooltip` and not answered, as signxline keeps no group-level properties beyond `groupName` and `documentId`; a group's `value` accepted only when empty or equal to the selected radio's `value` (else `INVALID_REQUEST_PARAMETER` on the item) and not answered, the selection being answered on the radios (§5.2, §5.6); `senderRequired` true refused, as the spec file makes it a duty of the sender before the send that signxline does not enforce, and false accepted; `documents[].applyAnchorTabs` accepted when absent or true and refused otherwise, as the spec file only reserves it ("Reserved for Docusign.") and no permitted source says what `false` asks (§4). |
+| D-0146 | Anchors: every document searched, `documentId` not limiting; `right` alignment at the right edge of the last glyph; `points` accepted as `pixels`; decimal offsets rounded once; off-page matches fail; 200 characters, 100 queries, 1000 matches; placed anchors reset when a draft's documents change, with new `tabId`s for later matches; a placed tab that is moved is detached from its source and stays a fixed tab, and when that tab holds its source's `tabId`, the source takes a new one in the same write, its other placed tabs following, so no detached tab shares an ID with a source; the anchored radios of a `radioGroup` searched and placed only in the group's `documentId`; a source whose last placed tab the caller deleted is `deleted` and never placed again (§6.6). |
+| D-0147 | `transformPdfFields`: the `Docusign` prefix and the fragment compared without regard to case, the `eSign` prefix exactly as the public page writes it (in any case it occurs in everyday words such as `DesignDate` or `ResignNumber`), anywhere in the name; a name without a fragment a `text` tab whatever the kind, push buttons and hidden fields left out; types outside the 18 refused; field value over default value; `tabLabel` matching gives the value to the sender's tab only after the check §5.3 runs on a sent value of that tab's type, and fails the document (`INVALID_REQUEST_PARAMETER`) when that check fails, when two or more of the sender's tabs carry the label, or when the tab's type takes no value from the sender (the nine of §5.3, `numerical`, `checkbox`), never storing an unchecked value (§7.3); other tabs to `assignTabsToRecipientId`, else recipient 1, else the first signer; transformed tabs made again when a draft's recipients change, and whenever a tab that did not come from a transform is added or deleted or its `tabLabel` or `value` changes (§9.2), while the caller's own changes to transformed tabs clear nothing: edits to transformed tabs are lost only on such a remake, and they get new `tabId`s, which the matrix row says too; a moved transformed tab stays transformed and is remade, its change lost, like the others; a transform that would give a recipient two radio groups with the same `groupName` and `documentId` fails its document; signed documents refused, whatever a later call of the same request answers; a working copy only for transformed documents (SP1 §7 asks it for all), kept beside the original; a transform always read from the original, a document transformed again losing its earlier working copy, the images cached of it and its transformed tabs in the same write, and a recipient change deleting them at once; the per-document flag of drafts from before this plan. |
+| D-0148 | Page images: PNG only, WebP left to 1.5 (1.4 design §2 and §7 gave it to 1.4b), `prefer_svg` ignored; `dpi` 1–310, default 94, as documented for `Pages_GetPageImages` and applied to `Pages_GetPageImage` too; in `GET …/pages` the answered `dpi`, `width` and `height` are those of the image after its lowering; maxima and the library limit lower the scale instead of failing; `GET …/pages` carries base64 images in `imageBytes`, 10 a window, at most 1600 pixels wide and 4 million pixels each and 16 MiB a window; `start_position=thumbnail` refused; GUID `pageId`s, stored by the first read or the preparation that opens the document and kept until the document is sent again or deleted, a read that opened a blob no longer current trying the current one once (§8.2); the cache keyed by the rendered blob, for the three widths and the default only; `nocache` and `show_changes` ignored; separate image slots and `503` when none is free in time; `GET …/pages` answering whole or `PAGE_IMAGE_NOT_FOUND` when its `open` or any page of its window fails; a `{pageNumber}` of `0` or past the last page `PAGE_IMAGE_NOT_FOUND`, one that is not a decimal integer `INVALID_REQUEST_PARAMETER`. |
+| D-0149 | The worker and errors: the mapping of §11.2, oversized replies and aborts counted as the document's fault; `Limit(Cpu)` only on `SIGXCPU`, any `SIGKILL` the parent did not send a crash, also one that follows an inherited ignored `SIGXCPU` (§10.3); drafts blocked by the migration only when they have a document; a preparation error stored only when it names a document (code and `documentId` both set, a `CHECK` of the migration) and answered on that document only, as the spec file's `envelope` has no `errorDetails`; the own codes `ANCHOR_STRING_NOT_FOUND` and `TAB_DOES_NOT_EXIST`; the stamp check at preparation; `envelopeIdStamping` stored on create and on a draft's `PUT /envelopes` and answered by `GET`, no longer an ignored field there, a value equal to the stored one no edit on any status, a value of the wrong type `INVALID_REQUEST_BODY` as for 1.3's other booleans, and still accepted, ignored and logged on `PUT …/documents`; a send reusing what is still marked prepared, marks cleared by a caller's changes of §9.2's table, never by preparation's own writes, and, on a draft, valid only for the build (SHA-256 of the executable, read through `/proc/self/exe` on Linux, from which the child is started too; elsewhere from `current_exe()`, whose file the pool refuses to start once it has changed; `serve` refuses to start if it cannot be read) that set them, after the send valid whatever build set them, with no re-preparation after the send (only `open` for documents without pages, anchors and the check of new or moved fixed tabs) (SP1 §6.2 says a send always runs again); envelopes from before this plan, drafts with the envelope-level transform flag blocked until their documents change; `TooManyFields` (more than 10,001 widgets, or a reply over 8 MiB, which a legitimate form of 10,000 fields averaging more than about 800 bytes of JSON each also meets) and a page list over its cap (about 45,000 pages) refusing the document; the default limits and the three kinds of slot; `serve` refusing to start where memory cannot be limited unless the setting allows it. |
 
 Each entry cites what the public pages say, or that they are silent
 (CLEAN_ROOM, "Provenance"). The six IDs are all this item has; a further
