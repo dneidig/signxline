@@ -8,8 +8,11 @@
 //! hand-written `Debug` that shows IDs, positions and lengths only, and an
 //! error names the field by its path, never by its value.
 
+pub mod numerical;
+
 use std::fmt;
 
+use self::numerical::{Numerical, NumericalInput, check_numerical, display};
 use crate::email::email_is_valid;
 use crate::envelope::{CALLER_ID_MAX, caller_id};
 use crate::geometry::{PageBox, on_page, round_px};
@@ -431,7 +434,8 @@ fn px(v: f64) -> u32 {
 /// The check of spec §5.3 on a sent `value`: at most [`MAX_VALUE_BYTES`];
 /// for `number` a decimal number, for `email` an address of the shape
 /// [`email_is_valid`] accepts. An empty value passes. Not asked for the
-/// types whose value the sender may not set.
+/// types whose value the sender may not set, nor for `numerical`, whose
+/// `value` is computed from `numericalValue` (spec §5.5).
 pub fn value_check(tab_type: TabType, value: &str) -> bool {
     if value.len() > MAX_VALUE_BYTES {
         return false;
@@ -478,6 +482,8 @@ pub struct TabInput {
     pub group_name: Option<String>,
     pub radios: Vec<RadioInput>,
     pub list_items: Vec<ListItemInput>,
+    /// The fields of `numericalTabs` (spec §5.5).
+    pub numerical: NumericalInput,
 }
 
 impl fmt::Debug for TabInput {
@@ -509,6 +515,7 @@ impl fmt::Debug for TabInput {
             .field("group_name", &OptLen(&self.group_name))
             .field("radios", &self.radios)
             .field("list_items", &self.list_items)
+            .field("numerical", &self.numerical)
             .finish()
     }
 }
@@ -758,6 +765,8 @@ pub struct TabProps {
     pub font_size: Option<FontSize>,
     pub bold: Option<bool>,
     pub max_length: Option<u32>,
+    /// `numerical`: the checked amounts and locale policy.
+    pub numerical: Option<Numerical>,
 }
 
 impl fmt::Debug for TabProps {
@@ -775,6 +784,7 @@ impl fmt::Debug for TabProps {
             .field("font_size", &self.font_size)
             .field("bold", &self.bold)
             .field("max_length", &self.max_length)
+            .field("numerical", &self.numerical)
             .finish()
     }
 }
@@ -951,9 +961,15 @@ pub fn check_tab(
             return Err(at.invalid("value"));
         }
         value
+    } else if tab_type == TabType::Numerical {
+        // A sent `value` is ignored: it is computed (spec §5.5).
+        let numerical = check_numerical(&input.numerical).map_err(|e| at.invalid(e.field()))?;
+        let value = display(&numerical);
+        props.numerical = Some(numerical);
+        value
     } else {
-        // The nine types the signer or completion fills, `checkbox` (whose
-        // definition has no `value`) and `numerical` (computed, Task 3).
+        // The nine types the signer or completion fills, and `checkbox`
+        // (whose definition has no `value`).
         String::new()
     };
 

@@ -6,7 +6,7 @@ use signxline_core::geometry::{PageBox, round_px};
 use signxline_core::tabs::{
     Alignment, AnchorInput, AnchorSpec, FontSize, ListItem, ListItemInput, Placement, Radio,
     RadioInput, Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
-    default_size, value_check,
+    default_size, numerical, value_check,
 };
 
 const DOCS: [u32; 2] = [1, 2];
@@ -819,6 +819,22 @@ fn tab_props_debug_hides_values() {
     let shown = format!("{props:?}");
     assert!(!shown.contains("MARKER-"), "{shown}");
     assert!(shown.contains("len(8)"), "{shown}");
+
+    let with_amount = TabProps {
+        numerical: Some(numerical::Numerical {
+            value: Some(numerical::Amount(42_424_242)),
+            min: numerical::MIN_AMOUNT,
+            max: numerical::MAX_AMOUNT,
+            validation_type: numerical::ValidationType::Number,
+            policy: numerical::LocalePolicy::default(),
+            currency_code: "USD",
+            positive_format: "CSym_1_Comma_234_Comma_567_Period_89",
+            negative_format: "OPar_CSym_1_Comma_234_Comma_567_Period_89_CPar",
+        }),
+        ..TabProps::default()
+    };
+    let shown = format!("{with_amount:?}");
+    assert!(!shown.contains("424242"), "{shown}");
 }
 
 #[test]
