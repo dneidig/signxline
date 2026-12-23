@@ -17,7 +17,9 @@
 //! merged with the OAuth router: each refusal (another account's path, a
 //! token without `signature`, an envelope of another account or of another
 //! sender, a non-admin writing the disclosure) changes nothing, and the same
-//! call with the right token succeeds.
+//! call with the right token succeeds. Until Plan 1.4b builds them (Tasks 11
+//! and 12), its seven tab and page operations are `Kind::Pending`: their
+//! refusals are checked, their success not yet.
 
 mod common;
 
@@ -1280,6 +1282,12 @@ enum Kind {
     /// The move, which names its envelopes in its body: one the caller may
     /// not see does not exist, and nothing moves.
     Move,
+    /// Temporary (Plan 1.4b, Tasks 1 to 12): an operation of the contract
+    /// whose handler is not built yet. Only the two refusals every
+    /// operation has are checked (another account's path, a token without
+    /// `signature`), and no success. Tasks 11 and 12 move each arm to its
+    /// full kind, and Task 12 deletes this one.
+    Pending,
 }
 
 /// What an operation's request carries beyond its path.
@@ -1343,7 +1351,7 @@ impl Case {
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
-    use Kind::{AccountRead, Create, DisclosureWrite, Envelope, Filtered, Move};
+    use Kind::{AccountRead, Create, DisclosureWrite, Envelope, Filtered, Move, Pending};
     match op {
         Operation::AccountsGetAccount => Case::new(Method::GET, "", AccountRead),
         Operation::ConsumerDisclosureGetConsumerDisclosure => {
@@ -1467,10 +1475,45 @@ fn case(op: Operation) -> Case {
         Operation::FoldersPutFolderById => Case::new(Method::PUT, "/folders/{folderId}", Move)
             .folder("recyclebin")
             .body(|id: &str| json!({"envelopeIds": [id]})),
+        Operation::RecipientsGetRecipientTabs => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Pending,
+        ),
+        Operation::RecipientsPostRecipientTabs => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Pending,
+        ),
+        Operation::RecipientsPutRecipientTabs => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Pending,
+        ),
+        Operation::RecipientsDeleteRecipientTabs => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+            Pending,
+        ),
+        Operation::TabsGetDocumentTabs => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/tabs",
+            Pending,
+        ),
+        Operation::PagesGetPageImages => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/pages",
+            Pending,
+        ),
+        Operation::PagesGetPageImage => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
+            Pending,
+        ),
     }
 }
 
-/// `c`'s path about the envelope `envelope`: document 1, recipient 1,
+/// `c`'s path about the envelope `envelope`: document 1, recipient 1, page 1,
 /// language `en` and `c`'s folder, then `c`'s query.
 fn fill(c: &Case, envelope: &str) -> String {
     let path = c
@@ -1479,6 +1522,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
+        .replace("{pageNumber}", "1")
         .replace("{folderId}", c.folder);
     format!("{path}{}", c.query)
 }
@@ -1600,7 +1644,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
             let what = format!("{name}: a2, not an admin");
             assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
         }
-        Kind::AccountRead | Kind::Create => {}
+        Kind::AccountRead | Kind::Create | Kind::Pending => {}
     }
     let after = snapshot(e, t, &ea, &eb).await;
     for ((what, was), (_, now)) in before.iter().zip(&after) {
@@ -1637,6 +1681,15 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         Kind::Create => {
             let res = call(e, c, e.a, &ea, &t.a1).await;
             assert_success(&res, &format!("{name}: a1 on A"));
+        }
+        // No handler yet: the right caller passes the guard and gets the
+        // placeholder's `500` with an empty body. Once a real handler is
+        // wired, this fails until the arm moves to its full kind.
+        Kind::Pending => {
+            let res = call(e, c, e.a, &ea, &t.a1).await;
+            let what = format!("{name}: a1 on ea, not served yet");
+            assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR, "{what}");
+            assert!(res.body.is_empty(), "{what}: a body");
         }
     }
 }

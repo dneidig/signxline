@@ -21,6 +21,7 @@ use crate::documents;
 use crate::envelopes;
 use crate::error::ApiError;
 use crate::folders;
+use crate::guard::Caller;
 use crate::host::require_rest_host;
 use crate::list;
 use crate::recipients;
@@ -70,6 +71,13 @@ pub enum Operation {
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
+    RecipientsGetRecipientTabs,
+    RecipientsPostRecipientTabs,
+    RecipientsPutRecipientTabs,
+    RecipientsDeleteRecipientTabs,
+    TabsGetDocumentTabs,
+    PagesGetPageImages,
+    PagesGetPageImage,
 }
 
 impl Operation {
@@ -115,6 +123,13 @@ impl Operation {
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
+            Operation::RecipientsGetRecipientTabs => "Recipients_GetRecipientTabs",
+            Operation::RecipientsPostRecipientTabs => "Recipients_PostRecipientTabs",
+            Operation::RecipientsPutRecipientTabs => "Recipients_PutRecipientTabs",
+            Operation::RecipientsDeleteRecipientTabs => "Recipients_DeleteRecipientTabs",
+            Operation::TabsGetDocumentTabs => "Tabs_GetDocumentTabs",
+            Operation::PagesGetPageImages => "Pages_GetPageImages",
+            Operation::PagesGetPageImage => "Pages_GetPageImage",
         }
     }
 }
@@ -256,6 +271,41 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/folders/{folderId}",
         Operation::FoldersPutFolderById,
     ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsGetRecipientTabs,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPostRecipientTabs,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPutRecipientTabs,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsDeleteRecipientTabs,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/tabs",
+        Operation::TabsGetDocumentTabs,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/pages",
+        Operation::PagesGetPageImages,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
+        Operation::PagesGetPageImage,
+    ),
 ];
 
 /// The REST routes, answering only on the REST hosts (D-0132). As the
@@ -352,7 +402,23 @@ fn handler_for(
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
+        // Served from Tasks 11 and 12 of Plan 1.4b; until then `500`.
+        Operation::RecipientsGetRecipientTabs => get(not_served_yet),
+        Operation::RecipientsPostRecipientTabs => post(not_served_yet).layer(small),
+        Operation::RecipientsPutRecipientTabs => put(not_served_yet).layer(small),
+        Operation::RecipientsDeleteRecipientTabs => delete(not_served_yet).layer(small),
+        Operation::TabsGetDocumentTabs => get(not_served_yet),
+        Operation::PagesGetPageImages => get(not_served_yet),
+        Operation::PagesGetPageImage => get(not_served_yet),
     }
+}
+
+/// The handler of an operation that is in the contract but not built yet
+/// (Plan 1.4b, Tasks 11 and 12 replace it). It takes [`Caller`], so the
+/// bearer check, the account guard and the `signature` scope run first, and
+/// then answers `500` with an empty body, reading nothing.
+pub async fn not_served_yet(_caller: Caller) -> ApiError {
+    ApiError::internal("route", &"not served yet")
 }
 
 /// No operation matches the path.
