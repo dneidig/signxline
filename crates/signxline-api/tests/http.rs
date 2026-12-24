@@ -29,6 +29,8 @@ fn fill(path: &str) -> String {
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
         .replace("{pageNumber}", "1")
+        .replace("{connectId}", "1")
+        .replace("{keyId}", "1")
 }
 
 fn uuid_like() -> String {
@@ -58,10 +60,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 36);
+    assert_eq!(ROUTES.len(), 44);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 36);
+    assert_eq!(ops.len(), 44);
 }
 
 #[tokio::test]

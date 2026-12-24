@@ -117,6 +117,7 @@ pub(crate) async fn schedule_purge(
         run_at: Some(run_at),
         max_attempts: PURGE_MAX_ATTEMPTS,
         dedupe_key: None,
+        lane: None,
     })
     .await?;
     Ok(())

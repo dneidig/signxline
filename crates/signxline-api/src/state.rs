@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use signxline_connect::ConnectConfig;
+use signxline_convert::{Converter, NoConverter};
 use signxline_oauth::OAuthState;
 use signxline_store::{Blobs, Store};
 
@@ -44,8 +46,12 @@ pub struct ApiState {
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
     pub config: ApiConfig,
+    pub connect: ConnectConfig,
     /// Preparation of documents on send (spec §8.4).
     pub preparer: Arc<dyn Preparer>,
+    /// Conversion of documents that are not PDFs. What it doesn't accept is
+    /// refused at intake.
+    pub converter: Arc<dyn Converter>,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
     /// The render worker (Plan 1.4b spec §10, §11.1).
@@ -56,12 +62,14 @@ pub struct ApiState {
 
 impl ApiState {
     /// The state with the render worker's [`WorkerPreparer`] as preparer
-    /// (Plan 1.4b Task 9c) and an empty [`IgnoredFieldLog`].
+    /// (Plan 1.4b Task 9c), [`NoConverter`] as converter and an empty
+    /// [`IgnoredFieldLog`].
     pub fn new(
         oauth: Arc<OAuthState>,
         store: Arc<dyn Store>,
         blobs: Blobs,
         config: ApiConfig,
+        connect: ConnectConfig,
         renderer: Arc<dyn Renderer>,
         build: BuildId,
     ) -> ApiState {
@@ -70,7 +78,9 @@ impl ApiState {
             store,
             blobs,
             config,
+            connect,
             preparer: Arc::new(WorkerPreparer::new(renderer.clone(), build.clone())),
+            converter: Arc::new(NoConverter),
             ignored: IgnoredFieldLog::default(),
             renderer,
             build,
@@ -82,6 +92,7 @@ impl fmt::Debug for ApiState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiState")
             .field("config", &self.config)
+            .field("connect", &self.connect)
             .field("build", &self.build)
             .finish_non_exhaustive()
     }

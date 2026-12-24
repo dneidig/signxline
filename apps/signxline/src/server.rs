@@ -16,6 +16,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use signxline_api::render::Renderer;
 use signxline_api::{ApiState, BuildId};
+use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -40,18 +41,26 @@ pub struct RenderSetup {
 
 /// The process's one REST state: one OAuth state (its keys, clock, hosts,
 /// rate limits and scope log), one [`IgnoredFieldLog`](signxline_api::IgnoredFieldLog),
-/// the setup's pool as its renderer and the setup's build.
+/// the setup's pool as its renderer, the setup's build and the converter
+/// of `convert` (Plan 1.7).
 pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
     let oauth = Arc::new(oauth_state(app));
     let renderer: Arc<dyn Renderer> = setup.pool.clone();
-    Arc::new(ApiState::new(
+    let mut state = ApiState::new(
         oauth,
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
+        app.config.connect,
         renderer,
         setup.build.clone(),
-    ))
+    );
+    match converter(&app.config.convert) {
+        Ok(converter) => state.converter = converter,
+        // `serve` has refused to start on it already.
+        Err(e) => tracing::error!(error = %e, "no document can be converted"),
+    }
+    Arc::new(state)
 }
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
@@ -76,6 +85,18 @@ pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
 pub fn router(app: Arc<App>, setup: &RenderSetup) -> Router {
     let state = api_state(&app, setup);
     router_with(app, state)
+}
+
+/// The converter of `convert`: a client of the sidecar, or one that accepts
+/// nothing without `convert.gotenberg_url`.
+fn converter(config: &ConvertConfig) -> anyhow::Result<Arc<dyn Converter>> {
+    Ok(match config.base_url()? {
+        Some(url) => {
+            let what = "convert.gotenberg_url: an https URL needs the system's root certificates";
+            Arc::new(Gotenberg::new(url, config).context(what)?)
+        }
+        None => Arc::new(NoConverter),
+    })
 }
 
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
@@ -166,10 +187,13 @@ async fn track(mut req: Request, next: Next) -> Response {
 }
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
-/// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
-/// any role it first refuses `api` ranges that
-/// [`check_api`](crate::config::check_api) refuses, `render` ranges that
-/// [`check_render`](crate::config::check_render) refuses and, outside
+/// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
+/// worker pool; the second sends webhook messages
+/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
+/// up to 30 s. With any role it first refuses the `api`, `connect` and
+/// `render` ranges that [`check_api`](crate::config::check_api),
+/// [`check_connect`](crate::config::check_connect) and
+/// [`check_render`](crate::config::check_render) refuse and, outside
 /// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read. After these checks,
@@ -211,6 +235,7 @@ async fn run(
     // Every role: the worker's jobs read `api` too, and every role starts
     // render children.
     crate::config::check_api(&app.config.api)?;
+    crate::config::check_connect(&app.config.connect)?;
     crate::config::check_render(&app.config.render)?;
     // Outside Linux the children's memory limit is not enforced (Plan 1.4b
     // spec §10.5): start only when the configuration says so on purpose.
@@ -230,6 +255,7 @@ async fn run(
     // The checks of the API roles. They return the TLS configuration.
     let tls = if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
+        converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
         // with nothing made or bound yet (spec §8.1).
         let tls = match &app.config.server.tls {
@@ -310,12 +336,23 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
-        let pool = WorkerPool::new(app.clone(), handlers, 4);
-        let stop = shutdown.clone();
-        tasks.spawn(async move {
-            pool.run(stop).await;
-            Ok(())
-        });
+        let connect = app.config.connect;
+        let pools = [
+            WorkerPool::new(app.clone(), handlers, 4),
+            WorkerPool::new(
+                app.clone(),
+                crate::worker::connect_handlers(&connect)?,
+                usize::try_from(connect.workers)?,
+            )
+            .per_lane(connect.workers.div_ceil(2)),
+        ];
+        for pool in pools {
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                pool.run(stop).await;
+                Ok(())
+            });
+        }
     }
     let signals = tokio::spawn(cancel_on_signal(shutdown.clone()));
     let mut result = Ok(());

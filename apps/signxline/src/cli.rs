@@ -360,6 +360,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 // starts render children too.
                 crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
                 crate::config::check_render(&app.config.render).map_err(Failure::startup)?;
+                crate::config::check_connect(&app.config.connect).map_err(Failure::startup)?;
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {

@@ -45,6 +45,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use signxline_api::{ApiConfig, ApiState, BuildId, HeaderCheck, Preparer, router};
 use signxline_apitool::Contract;
+use signxline_connect::ConnectConfig;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
@@ -58,12 +59,12 @@ use signxline_oauth::{
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs,
-    CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow,
-    Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow,
-    PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey,
-    SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
-    UserStatus, Viewer,
+    CodeUse, ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
+    Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter,
+    EnvelopePrepRow, EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job,
+    KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob, PageImageRow, PageRow,
+    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
+    SigningKey, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User, UserStatus, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -131,7 +132,13 @@ pub async fn env_with(config: ApiConfig) -> Env {
 /// (`signxline_api::prepare::WorkerPreparer`, Task 9c). [`env`] keeps
 /// [`signxline_api::HeaderCheck`].
 pub async fn env_pdf() -> Env {
-    build_env(ApiConfig::default(), Preparing::Worker).await
+    build_env(ApiConfig::default(), Preparing::Worker, |_| {}).await
+}
+
+/// [`env_pdf`] with `change` made to the REST state after it was built,
+/// for example another converter.
+pub async fn env_pdf_with(change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(ApiConfig::default(), Preparing::Worker, change).await
 }
 
 /// The environment with `config`, a [`renderer::LocalRenderer`], the build
@@ -139,23 +146,33 @@ pub async fn env_pdf() -> Env {
 /// [`signxline_api::HeaderCheck`], so that Plan 1.3's tests run as before
 /// (Plan 1.4b Task 9c).
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
-    let preparing = match preparer {
-        Some(preparer) => Preparing::Given(preparer),
-        None => Preparing::Header,
-    };
-    build_env(config, preparing).await
+    env_built(config, |state| {
+        if let Some(preparer) = preparer {
+            state.preparer = preparer;
+        }
+    })
+    .await
 }
 
-/// Which preparer the REST state gets.
+/// The environment with `config`, [`signxline_api::HeaderCheck`] as
+/// preparer (as [`env_full`]), and `change` made to the REST state.
+pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) -> Env {
+    build_env(config, Preparing::Header, change).await
+}
+
+/// Which preparer the REST state gets before `change`.
 enum Preparing {
     /// [`signxline_api::HeaderCheck`].
     Header,
     /// The one `ApiState::new` sets.
     Worker,
-    Given(Arc<dyn Preparer>),
 }
 
-async fn build_env(config: ApiConfig, preparing: Preparing) -> Env {
+async fn build_env(
+    config: ApiConfig,
+    preparing: Preparing,
+    change: impl FnOnce(&mut ApiState),
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -204,14 +221,15 @@ async fn build_env(config: ApiConfig, preparing: Preparing) -> Env {
         api_store,
         blobs,
         config,
+        ConnectConfig::default(),
         renderer.clone(),
         BuildId::new(TEST_BUILD),
     );
     match preparing {
         Preparing::Header => state.preparer = Arc::new(HeaderCheck),
         Preparing::Worker => {}
-        Preparing::Given(preparer) => state.preparer = preparer,
     }
+    change(&mut state);
     let api = Arc::new(state);
     let app = router(api.clone());
     let contract = Contract::load(&contract_path()).unwrap();
@@ -803,6 +821,11 @@ pub struct Faults {
     release: Notify,
     /// How many `insert_envelope` calls there were.
     pub insert_envelope_calls: AtomicUsize,
+    /// How many Connect deliveries were added, also in a transaction that
+    /// did not commit.
+    pub deliveries: AtomicUsize,
+    /// Calls of `lock_connect_config`.
+    pub config_locks: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
     /// Every job enqueued through the REST state's store, in order, with the
@@ -822,6 +845,8 @@ impl Faults {
             committed: Notify::new(),
             release: Notify::new(),
             insert_envelope_calls: AtomicUsize::new(0),
+            deliveries: AtomicUsize::new(0),
+            config_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
         }
@@ -923,7 +948,7 @@ fault_store! {
     ping() -> Result<(), StoreError>;
     instance() -> Result<Option<InstanceInfo>, StoreError>;
     init_instance(master_key_id: &str) -> Result<(), StoreError>;
-    claim_jobs(worker: &str, kinds: &[&str], max: u32, lease: StdDuration)
+    claim_jobs_shared(worker: &str, kinds: &[&str], max: u32, per_lane: u32, lease: StdDuration)
         -> Result<Vec<Job>, StoreError>;
     heartbeat(id: JobId, token: &str, lease: StdDuration) -> Result<(), StoreError>;
     complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
@@ -1015,6 +1040,62 @@ macro_rules! fault_tx {
     };
 }
 
+/// Writes the `ConnectTx` impl of [`FaultTx`]: it forwards, and counts the
+/// deliveries added.
+macro_rules! fault_connect_tx {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> ConnectTx for FaultTx<'a> {
+            /// Counted, committed or not.
+            async fn append_delivery(
+                &mut self,
+                delivery: &NewDelivery,
+            ) -> Result<Option<(Uuid, u64)>, StoreError> {
+                self.faults.deliveries.fetch_add(1, Ordering::SeqCst);
+                self.inner.append_delivery(delivery).await
+            }
+
+            async fn lock_connect_config(
+                &mut self,
+                account: AccountId,
+                connect_id: u32,
+            ) -> Result<Option<ConnectConfigRow>, StoreError> {
+                self.faults.config_locks.fetch_add(1, Ordering::SeqCst);
+                self.inner.lock_connect_config(account, connect_id).await
+            }
+
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_connect_tx! {
+    insert_connect_config(config: &ConnectConfigRow, max: u32) -> Result<Option<u32>, StoreError>;
+    update_connect_config(config: &ConnectConfigRow) -> Result<bool, StoreError>;
+    delete_connect_config(account: AccountId, connect_id: u32) -> Result<bool, StoreError>;
+    get_connect_config(account: AccountId, connect_id: u32) -> Result<Option<ConnectConfigRow>, StoreError>;
+    connect_configs(account: AccountId) -> Result<Vec<ConnectConfigRow>, StoreError>;
+    lock_connect_configs(account: AccountId) -> Result<Vec<ConnectConfigRow>, StoreError>;
+    holds_job(id: JobId, token: &str) -> Result<bool, StoreError>;
+    insert_hmac_key(key: &HmacKeyRow, max: u32) -> Result<bool, StoreError>;
+    hmac_keys(account: AccountId) -> Result<Vec<HmacKeyRow>, StoreError>;
+    delete_hmac_key(account: AccountId, index: u32) -> Result<bool, StoreError>;
+    insert_event_notification(account: AccountId, envelope: EnvelopeId, settings: &Value) -> Result<bool, StoreError>;
+    get_event_notification(account: AccountId, envelope: EnvelopeId) -> Result<Option<Value>, StoreError>;
+    insert_connect_snapshot(account: AccountId, envelope: EnvelopeId, summary: &Value) -> Result<Option<Uuid>, StoreError>;
+    get_connect_snapshot(account: AccountId, id: Uuid) -> Result<Option<Value>, StoreError>;
+    get_delivery(account: AccountId, id: Uuid) -> Result<Option<DeliveryRow>, StoreError>;
+    start_attempt(account: AccountId, id: Uuid) -> Result<Option<u32>, StoreError>;
+    record_failure(account: AccountId, id: Uuid, status: Option<u16>, error: &str) -> Result<bool, StoreError>;
+    finish_delivery(account: AccountId, id: Uuid, outcome: DeliveryStatus, status: Option<u16>, error: Option<&str>, at: OffsetDateTime) -> Result<bool, StoreError>;
+    repair_streams(max: u32) -> Result<u32, StoreError>;
+    delete_finished_deliveries(before: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
 fault_tx! {
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
@@ -1103,6 +1184,12 @@ fault_tx! {
         envelope: EnvelopeId,
         document: &DocumentRow,
     ) -> Result<Option<BlobMeta>, StoreError>;
+    store_converted_document(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<bool, StoreError>;
     delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
         -> Result<Option<BlobMeta>, StoreError>;
     custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)

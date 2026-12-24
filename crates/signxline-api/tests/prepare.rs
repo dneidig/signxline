@@ -20,8 +20,8 @@ use common::pdf::{
 };
 use common::renderer::{ScriptedRenderer, empty_output};
 use common::{
-    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_full, env_pdf, error_code,
-    inline_doc, item_code, person,
+    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_full, env_pdf, env_pdf_with,
+    error_code, inline_doc, item_code, person,
 };
 use serde_json::{Value, json};
 use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
@@ -31,6 +31,7 @@ use signxline_api::render::{
     Slot,
 };
 use signxline_api::{ApiConfig, BuildId, PreparedInput, Preparer};
+use signxline_convert::{ConvertError, ConvertInput, Converter};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::geometry::{PageBox, round_px};
 use signxline_core::tabs::TabType;
@@ -557,6 +558,119 @@ async fn transform_makes_tabs() {
     assert_code(&got, BAD);
     assert_eq!(e.envelope_count().await, envelopes);
     assert_eq!(e.blob_count(), blobs);
+}
+
+/// Converts a `.docx` to the PDF it holds, whatever the bytes sent.
+struct ToPdf(Vec<u8>);
+
+#[async_trait]
+impl Converter for ToPdf {
+    fn accepts(&self, file_extension: &str) -> bool {
+        file_extension == "docx"
+    }
+
+    async fn convert(
+        &self,
+        _input: &ConvertInput,
+        _max_bytes: u64,
+    ) -> Result<axum::body::Bytes, ConvertError> {
+        Ok(self.0.clone().into())
+    }
+}
+
+/// `doc` as a Word document, which the send converts.
+fn as_docx(mut doc: Value) -> Value {
+    doc["name"] = json!("doc1.docx");
+    doc
+}
+
+/// The pages stored of document 1 of `id`, as (page, width, height, rotation).
+async fn page_list(e: &Env, id: EnvelopeId) -> Vec<(u32, f64, f64, u16)> {
+    pages_of(e, id, 1)
+        .await
+        .iter()
+        .map(|p| (p.page, p.width, p.height, p.rotation))
+        .collect()
+}
+
+/// A send converts a document that is not a PDF, then prepares the PDF it
+/// became through the render worker, on create and by `PUT` (Plan 1.7
+/// merged with Plan 1.4b): its pages and mark are those of the PDF, and its
+/// row points at the PDF with the original as its source.
+#[tokio::test]
+async fn converted_documents_prepared_on_send() {
+    let e = env_pdf_with(|state| state.converter = Arc::new(ToPdf(two_pages()))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let two = vec![(1, 612.0, 792.0, 0), (2, 792.0, 612.0, 90)];
+    let word = || as_docx(inline_doc(1, b"PK\x03\x04word text"));
+
+    let got = create(&e, &token, &definition("sent", vec![word()], json!({}))).await;
+    let sent = created_id(&got);
+    assert_eq!(got.1["status"], "sent");
+    let draft =
+        created_id(&create(&e, &token, &definition("created", vec![word()], json!({}))).await);
+    let (status, got) = send(&e, &token, draft).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+
+    for id in [sent, draft] {
+        assert_eq!(page_list(&e, id).await, two);
+        let prep = &preps_of(&e, id).await[0];
+        assert_eq!(prep.prepared_build.as_deref(), Some(TEST_BUILD));
+        assert_eq!(prep.page_count, Some(2));
+        let document = &e.read_documents(id).await[0];
+        assert_eq!(document.file_extension, "pdf");
+        let source = document.source.as_ref().expect("the original is kept");
+        assert_eq!(source.file_extension, "docx");
+        assert_eq!(e.read_content(document).await, two_pages());
+        assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
+    }
+}
+
+/// A refusal of the preparation's write, after the converted PDF and the
+/// working copy were put, deletes both and stores nothing, on create and by
+/// `PUT`: the transformed radio group clashes with one its recipient holds
+/// on the document (spec §7.2), which only the write plan finds.
+#[tokio::test]
+async fn converted_send_refused_after_put_leaves_no_blob() {
+    let form = Doc::new(vec![Page::default()])
+        .field(radio_group(
+            "DocusignRadioColor",
+            &[
+                (1, [72.0, 520.0, 86.0, 534.0], "red"),
+                (1, [100.0, 520.0, 114.0, 534.0], "blue"),
+            ],
+            None,
+        ))
+        .build();
+    let e = env_pdf_with(|state| state.converter = Arc::new(ToPdf(form))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let clashing = |status: &str| {
+        let group = json!({"documentId": "1", "groupName": "DocusignRadioColor", "radios": [
+            {"pageNumber": "1", "xPosition": "10", "yPosition": "10", "value": "a"},
+        ]});
+        definition(
+            status,
+            vec![as_docx(transformed(1, b"PK\x03\x04word form"))],
+            json!({"radioGroupTabs": [group]}),
+        )
+    };
+
+    let got = create(&e, &token, &clashing("sent")).await;
+    assert_code(&got, BAD);
+    assert!(message(&got.1).contains("document 1"), "{}", got.1);
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+
+    let draft = created_id(&create(&e, &token, &clashing("created")).await);
+    let blobs = e.blob_count();
+    let got = send(&e, &token, draft).await;
+    assert_code(&got, BAD);
+    assert_eq!(e.blob_count(), blobs);
+    assert_eq!(e.read_envelope(draft).await.status, EnvelopeStatus::Created);
+    let document = &e.read_documents(draft).await[0];
+    assert_eq!(document.file_extension, "docx");
+    assert!(document.source.is_none());
+    assert!(page_list(&e, draft).await.is_empty());
 }
 
 /// Prepares the draft `id` (document 1, `form_pdf`, transformed) as a

@@ -4,16 +4,17 @@
 //! what preparing it gave ([`Preparation`]): per document its pages, the
 //! working copies of the documents transformed again, the placed anchor
 //! tabs, the transformed tabs and the values `tabLabel` matching gives to
-//! sender tabs; or an error with the `documentId`.
+//! sender tabs; or an error with the `documentId`. It gets PDFs only: what
+//! is not one has been converted (Plan 1.7).
 //!
 //! [`HeaderCheck`] only checks the PDF header and returns no pages: tests of
 //! Plan 1.3 keep it. [`WorkerPreparer`] is the server's: it runs spec §9.1
 //! steps 1 to 3 with the render worker and core; in
 //! [`PrepareMode::AfterSend`] (spec §9.4, Task 9d) only `Open` on a document
 //! without stored pages, `FindAnchors` and the fixed-tab check. A send runs it under
-//! `tokio::time::timeout` of `api.send_budget_secs`; a timeout answers
-//! `UNABLE_TO_LOAD_DOCUMENT` with the first document's `documentId` (Plan
-//! 1.3, D-0006).
+//! the send's budget (`api.send_budget_secs`, more with documents to
+//! convert); a timeout answers `UNABLE_TO_LOAD_DOCUMENT` with the first
+//! document's `documentId` (Plan 1.3, D-0006).
 //!
 //! Whatever the preparer, the send checks that the preparation answers the
 //! whole work before it writes anything ([`check_complete`]), and builds its

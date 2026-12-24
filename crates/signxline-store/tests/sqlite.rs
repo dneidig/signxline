@@ -295,6 +295,7 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
             blob_id: blob.id,
             size: blob.size,
             sha256: blob.sha256,
+            source: None,
         };
     let (a, v) = (account.id, viewer);
     let mut tx = store.begin().await.unwrap();

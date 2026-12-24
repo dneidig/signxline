@@ -6,8 +6,9 @@
 //! a [`Change`], and writes the envelope's row with a compare-and-set on its
 //! `version`, then its `envelopeIdStamping` if it changes, then what changes
 //! of its recipients, its documents and its custom fields, then
-//! one audit event per effect, and commits. So two concurrent writes cannot
-//! both win, and the audit chain cannot fork. [`write_envelope_with`] also
+//! one audit event per effect and the deliveries of its Connect events, and
+//! commits. So two concurrent writes cannot both win, and the audit chain
+//! cannot fork. [`write_envelope_with`] also
 //! reads, in the same transaction, the envelope's tabs, anchor sources and
 //! stored pages ([`Held`], Plan 1.4b Task 9b), and writes the tabs and
 //! sources a change adds after its custom fields.
@@ -59,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
+use signxline_core::connect::net_events;
 use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
@@ -72,6 +74,7 @@ use signxline_store::{
 };
 use time::OffsetDateTime;
 
+use crate::connect;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::guard::Caller;
@@ -368,6 +371,13 @@ pub(crate) enum DocumentWrite {
         meta: Box<BlobMeta>,
         flags: Option<DocumentFlags>,
     },
+    /// Points the document with the row's ID at the PDF it was converted to,
+    /// and keeps the original as its source. `meta` is the PDF's blob, whose
+    /// object is there already.
+    Convert {
+        row: DocumentRow,
+        meta: Box<BlobMeta>,
+    },
     /// Deletes the document with this ID.
     Delete(u32),
 }
@@ -385,6 +395,9 @@ pub(crate) enum CustomFieldWrite {
 pub(crate) struct Change<T> {
     /// The effects in order, each with the envelope's status after it.
     pub(crate) events: Vec<(Effect, EnvelopeStatus)>,
+    /// Whether [`take`](Self::take) made it of several transitions. Their
+    /// Connect events are then those of the whole (`net_events`).
+    several: bool,
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
     pub(crate) state: EnvelopeState,
@@ -461,6 +474,7 @@ impl<T> Change<T> {
         let status = state.status;
         Change {
             events: effects.into_iter().map(|e| (e, status)).collect(),
+            several: false,
             state,
             email_subject: None,
             email_blurb: None,
@@ -482,6 +496,7 @@ impl<T> Change<T> {
     pub(crate) fn with<U>(self, value: U) -> Change<U> {
         Change {
             events: self.events,
+            several: self.several,
             state: self.state,
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
@@ -500,12 +515,14 @@ impl<T> Change<T> {
     }
 
     /// Goes on with the core transition `next`, made from this change's
-    /// state: its state, and its effects after the ones so far.
+    /// state: its state, and its effects after the ones so far. Only for
+    /// transitions that no recipient makes.
     pub(crate) fn take(&mut self, next: Transition) {
         let status = next.state.status;
         self.events
             .extend(next.effects.into_iter().map(|e| (e, status)));
         self.state = next.state;
+        self.several = true;
     }
 
     /// An audit event of one item the core does not know, named by its ID
@@ -837,6 +854,7 @@ where
     // Only the audit effects go on to `audit_rows`, which refuses any other.
     let retention = crate::jobs::draft_retention(&target.state.config);
     let mut events = Vec::with_capacity(change.events.len());
+    let mut connect_events = Vec::new();
     for (effect, status) in change.events {
         match effect {
             Effect::SchedulePurge { deleted_at } => {
@@ -844,9 +862,17 @@ where
                     .await
                     .map_err(store_error)?;
             }
-            effect => events.push((effect, status)),
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => connect_events.push((event, recipient_id)),
+            effect @ Effect::Audit { .. } => events.push((effect, status)),
         }
     }
+    if change.several {
+        connect_events = net_events(&fresh.state(), &change.state);
+    }
+    connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     let last = tx
         .last_audit_event(account, &viewer, envelope_id)
         .await
@@ -951,6 +977,14 @@ async fn write_documents(
                 if let Some(flags) = flags {
                     states.push((row.document_id, *flags));
                 }
+            }
+            DocumentWrite::Convert { row, meta } => {
+                tx.insert_blob_meta(meta).await.map_err(store_error)?;
+                let written = tx
+                    .store_converted_document(account, &viewer, envelope_id, row)
+                    .await
+                    .map_err(store_error)?;
+                done(written, "a converted document was not written")?;
             }
             DocumentWrite::Delete(document_id) => {
                 let old = tx
@@ -1285,6 +1319,14 @@ pub(crate) fn audit_rows(
                 return Err(ApiError::internal(
                     "write",
                     &"a purge cannot be scheduled here",
+                ));
+            }
+            // Its callers enqueue it (`connect::enqueue`); dropped here, a
+            // receiver would never hear of it.
+            Effect::Connect { .. } => {
+                return Err(ApiError::internal(
+                    "write",
+                    &"a Connect event cannot be delivered here",
                 ));
             }
         };

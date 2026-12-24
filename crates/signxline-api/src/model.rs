@@ -21,6 +21,7 @@ use signxline_core::EnvelopeId;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
+use crate::connect::NotificationInput;
 use crate::custom_fields::{CustomFieldsInput, CustomFieldsResponse};
 use crate::error::{ApiError, ErrorDetails};
 use crate::json::{de_str_or_bool, de_str_or_num};
@@ -145,6 +146,8 @@ pub struct EnvelopeDefinition {
     /// Stored with the envelope; absent is `false` (spec §4, D-0149).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub envelope_id_stamping: Option<bool>,
+    #[serde(default)]
+    pub event_notification: Option<NotificationInput>,
 }
 
 /// One document of an envelope definition. `Debug` shows the length of

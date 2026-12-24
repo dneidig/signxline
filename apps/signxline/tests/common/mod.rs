@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod rest;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -75,4 +77,70 @@ pub fn render_setup() -> RenderSetup {
         ),
         build: BuildId::new(TEST_BUILD),
     }
+}
+
+/// A schema of its own in the database of `SIGNXLINE_TEST_PG_URL`.
+pub struct PgSchema {
+    base: String,
+    name: String,
+}
+
+impl PgSchema {
+    /// `None` without the variable, which skips the PostgreSQL part of a test.
+    pub async fn new() -> Option<PgSchema> {
+        let Ok(base) = std::env::var("SIGNXLINE_TEST_PG_URL") else {
+            println!("skipped: SIGNXLINE_TEST_PG_URL unset");
+            return None;
+        };
+        let name = format!("t_{}", uuid::Uuid::new_v4().simple());
+        let schema = PgSchema { base, name };
+        schema.run("CREATE SCHEMA", "").await;
+        Some(schema)
+    }
+
+    pub fn url(&self) -> String {
+        let sep = if self.base.contains('?') { '&' } else { '?' };
+        format!("{}{sep}options=-c%20search_path%3D{}", self.base, self.name)
+    }
+
+    pub async fn drop(self) {
+        self.run("DROP SCHEMA", "CASCADE").await;
+    }
+
+    async fn run(&self, before: &str, after: &str) {
+        use sqlx::Connection;
+        let mut c = sqlx::PgConnection::connect(&self.base).await.unwrap();
+        let sql = format!("{before} {} {after}", self.name);
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut c);
+        done.await.unwrap();
+    }
+}
+
+/// A valid one-page PDF (US Letter, no content) whose second line is the
+/// comment `%{note}`, so that the render worker prepares it on a send.
+/// `note` must not hold a line break.
+pub fn pdf_noting(note: &str) -> Vec<u8> {
+    assert!(!note.contains(['\r', '\n']), "a note is one line");
+    let mut out = format!("%PDF-1.7\n%{note}\n").into_bytes();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+    ];
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (number, body) in (1..).zip(objects) {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    let xref = out.len();
+    let size = objects.len() + 1;
+    let mut tail = format!("xref\n0 {size}\n0000000000 65535 f \n");
+    for offset in offsets {
+        tail.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    tail.push_str(&format!(
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ));
+    out.extend_from_slice(tail.as_bytes());
+    out
 }

@@ -310,9 +310,22 @@ fn redaction_drops_secret_fields() {
 /// draft retention, and `check_serve_config` runs for `api` and `all` only.
 #[tokio::test]
 async fn worker_checks_api_limits() {
+    worker_refuses("api.draft_retention_days", |config| {
+        config.api.draft_retention_days = 0;
+    })
+    .await;
+}
+
+/// It is the worker that sends webhooks.
+#[tokio::test]
+async fn worker_checks_connect_limits() {
+    worker_refuses("connect.workers", |config| config.connect.workers = 0).await;
+}
+
+async fn worker_refuses(key: &str, change: impl FnOnce(&mut signxline::config::Config)) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::config(dir.path());
-    config.api.draft_retention_days = 0;
+    change(&mut config);
     let mut app = bootstrap(config, Boot::Migrate).await.unwrap();
     common::set_render_for_tests(&mut app);
     let app = std::sync::Arc::new(app);
@@ -328,10 +341,7 @@ async fn worker_checks_api_limits() {
     )
     .await
     .unwrap_err();
-    assert!(
-        err.to_string().contains("api.draft_retention_days"),
-        "{err}"
-    );
+    assert!(err.to_string().contains(key), "{err}");
 }
 
 /// A build ID that cannot be read refuses the start before anything is
