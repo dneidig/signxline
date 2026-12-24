@@ -953,24 +953,6 @@ pub fn holds_tabs(tabs: &[TabRow], sources: &[AnchorSourceRow]) -> bool {
     !tabs.is_empty() || sources.iter().any(|s| s.state != SourceState::Deleted)
 }
 
-/// Until Task 9c (review round 8, S5): the send still runs 1.3's
-/// preparation, which places no anchor, checks no fixed tab against its
-/// page and transforms nothing, so a send of an envelope that would hold
-/// tabs is `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming `tabs`, and one with the
-/// envelope's or a document's `transformPdfFields` naming
-/// `transformPdfFields`.
-pub fn refuse_send_until_prepared(holds_tabs: bool, transform: bool) -> Result<(), ApiError> {
-    if holds_tabs {
-        return Err(ApiError::NotImplementedInThisRelease { field: "tabs" });
-    }
-    if transform {
-        return Err(ApiError::NotImplementedInThisRelease {
-            field: "transformPdfFields",
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1567,18 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn send_refusal_until_prepared() {
-        assert_eq!(refuse_send_until_prepared(false, false), Ok(()));
-        assert_eq!(
-            refuse_send_until_prepared(true, true),
-            Err(ApiError::NotImplementedInThisRelease { field: "tabs" })
-        );
-        assert_eq!(
-            refuse_send_until_prepared(false, true),
-            Err(ApiError::NotImplementedInThisRelease {
-                field: "transformPdfFields"
-            })
-        );
+    fn holds_tabs_ignores_deleted_sources() {
         let writes = planned(json!({"signHereTabs": [{"anchorString": "/a/"}]})).unwrap();
         assert!(holds_tabs(&[], &writes.sources));
         let mut deleted = writes.sources.clone();

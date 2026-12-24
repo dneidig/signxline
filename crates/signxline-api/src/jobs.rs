@@ -29,7 +29,11 @@
 //! before the transaction that adds its row, so the age must stay far longer
 //! than any transaction; no transaction stays open for anything near a day.
 //!
-//! Both jobs may run more than once and do the same. A store error, a
+//! **Prepare.** A draft's create, and a write that adds tabs to a draft,
+//! enqueue [`PREPARE_KIND`] at the envelope's new version in their own
+//! transaction ([`schedule_prepare`], Plan 1.4b spec §9.2); Task 10 runs it.
+//!
+//! The purge and the sweep may run more than once and do the same. A store error, a
 //! deadlock PostgreSQL broke included, is tried again; a payload that does
 //! not parse never is. Their errors and log lines carry IDs and the blob
 //! store's error text at most, never document bytes.
@@ -39,7 +43,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use signxline_core::{AccountId, EnvelopeId};
+use signxline_core::{AccountId, EnvelopeId, UserId};
 use signxline_store::{Blobs, NewJob, Purge, Store, StoreError, Tx};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -113,6 +117,38 @@ pub(crate) async fn schedule_purge(
         run_at: Some(run_at),
         max_attempts: PURGE_MAX_ATTEMPTS,
         dedupe_key: None,
+    })
+    .await?;
+    Ok(())
+}
+
+/// The job kind of the preparation of a draft (Plan 1.4b spec §9.2). Its
+/// body and handler are Task 10's.
+pub const PREPARE_KIND: &str = "prepare_envelope";
+
+/// Enqueues in `tx` the preparation of the draft `envelope` of `account` at
+/// `version`, the envelope's version once `tx` commits: the payload
+/// `{accountId, envelopeId, senderUserId, version}`, so that the job writes
+/// as the system with a `Viewer` of the sender, and the dedupe key
+/// `prepare:<envelopeId>:<version>` (spec §9.2, reading 3). The caller runs
+/// it in the write that leaves the work unprepared.
+pub(crate) async fn schedule_prepare(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    envelope: EnvelopeId,
+    sender: UserId,
+    version: u64,
+) -> Result<(), StoreError> {
+    tx.enqueue_job(NewJob {
+        kind: PREPARE_KIND.to_owned(),
+        payload: json!({
+            "accountId": account.to_string(),
+            "envelopeId": envelope.to_string(),
+            "senderUserId": sender.to_string(),
+            "version": version,
+        }),
+        dedupe_key: Some(format!("prepare:{envelope}:{version}")),
+        ..NewJob::default()
     })
     .await?;
     Ok(())

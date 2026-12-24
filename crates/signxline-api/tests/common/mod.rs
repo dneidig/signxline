@@ -43,7 +43,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use signxline_api::{ApiConfig, ApiState, BuildId, Preparer, router};
+use signxline_api::{ApiConfig, ApiState, BuildId, HeaderCheck, Preparer, router};
 use signxline_apitool::Contract;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
@@ -127,17 +127,35 @@ pub async fn env_with(config: ApiConfig) -> Env {
 
 /// The environment for the tests of Plan 1.4b that read PDFs: the default
 /// `api` configuration, a [`renderer::LocalRenderer`] and the build
-/// [`TEST_BUILD`], with the preparer `ApiState::new` sets. Until Task 9c
-/// that is the same as [`env`]; from then on [`env`] keeps
-/// [`signxline_api::HeaderCheck`] and this one the worker's preparer.
+/// [`TEST_BUILD`], with the preparer `ApiState::new` sets, the worker's
+/// (`signxline_api::prepare::WorkerPreparer`, Task 9c). [`env`] keeps
+/// [`signxline_api::HeaderCheck`].
 pub async fn env_pdf() -> Env {
-    env_full(ApiConfig::default(), None).await
+    build_env(ApiConfig::default(), Preparing::Worker).await
 }
 
 /// The environment with `config`, a [`renderer::LocalRenderer`], the build
-/// [`TEST_BUILD`], and `preparer` in place of the default
-/// [`signxline_api::HeaderCheck`] when given.
+/// [`TEST_BUILD`], and `preparer` when given, else
+/// [`signxline_api::HeaderCheck`], so that Plan 1.3's tests run as before
+/// (Plan 1.4b Task 9c).
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
+    let preparing = match preparer {
+        Some(preparer) => Preparing::Given(preparer),
+        None => Preparing::Header,
+    };
+    build_env(config, preparing).await
+}
+
+/// Which preparer the REST state gets.
+enum Preparing {
+    /// [`signxline_api::HeaderCheck`].
+    Header,
+    /// The one `ApiState::new` sets.
+    Worker,
+    Given(Arc<dyn Preparer>),
+}
+
+async fn build_env(config: ApiConfig, preparing: Preparing) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -189,8 +207,10 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         renderer.clone(),
         BuildId::new(TEST_BUILD),
     );
-    if let Some(preparer) = preparer {
-        state.preparer = preparer;
+    match preparing {
+        Preparing::Header => state.preparer = Arc::new(HeaderCheck),
+        Preparing::Worker => {}
+        Preparing::Given(preparer) => state.preparer = preparer,
     }
     let api = Arc::new(state);
     let app = router(api.clone());

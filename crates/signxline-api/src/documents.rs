@@ -30,7 +30,7 @@
 //! apply is deleted after it, and so are the ones replaced or deleted
 //! (`write.rs`). The sweep (Task 10) removes what is left.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -43,9 +43,11 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{CALLER_ID_MAX, caller_id};
-use signxline_store::{BlobError, BlobMeta, DocumentRow};
+use signxline_store::{BlobError, BlobMeta, DocumentRow, PageRow, Tx};
 
-use crate::envelopes::{client_ip, optional_json_body, path_envelope_id, path_param, store_error};
+use crate::envelopes::{
+    assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
+};
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_documents_fields;
 use crate::guard::Caller;
@@ -53,11 +55,14 @@ use crate::intake::{self, PDF, PDF_CONTENT_TYPE};
 use crate::json::{content_type_is, parse_json};
 use crate::model::{
     DocumentInput, DocumentQuery, DocumentRefs, DocumentsDefinition, EnvelopeDocumentResponse,
-    EnvelopeDocumentsResult, FailedDocument, Item, MAX_ITEMS, check_count, envelope_uri, failed_id,
+    EnvelopeDocumentsResult, FailedDocument, Item, MAX_ITEMS, PageResponse, check_count,
+    envelope_uri, failed_id,
 };
 use crate::prepare::PDF_HEADER;
 use crate::state::ApiState;
-use crate::write::{Change, DocumentWrite, Fresh, Retry, Target, WriteError, write_envelope};
+use crate::write::{
+    Change, DocumentFlags, DocumentWrite, Fresh, Retry, Target, WriteError, write_envelope,
+};
 
 /// The path parameter that names a document.
 const DOCUMENT_ID_PARAM: &str = "documentId";
@@ -84,6 +89,67 @@ pub fn response(rows: &[DocumentRow]) -> Vec<EnvelopeDocumentResponse> {
     rows.iter().map(document_response).collect()
 }
 
+/// [`response`], each document with its stored page list from `pages`
+/// (Plan 1.4b Task 9c), when it has one.
+pub(crate) fn response_with_pages(
+    rows: &[DocumentRow],
+    pages: &BTreeMap<u32, Vec<PageRow>>,
+) -> Vec<EnvelopeDocumentResponse> {
+    rows.iter()
+        .map(|row| {
+            let mut document = document_response(row);
+            document.pages = pages
+                .get(&row.document_id)
+                .filter(|list| !list.is_empty())
+                .map(|list| list.iter().map(page_response).collect());
+            document
+        })
+        .collect()
+}
+
+/// A stored page as the contract's `page`: its size rounded to whole points
+/// at 72 dpi (spec §8.2).
+fn page_response(page: &PageRow) -> PageResponse {
+    PageResponse {
+        page_id: page.page_id.to_string(),
+        sequence: page.page.to_string(),
+        width: round_points(page.width),
+        height: round_points(page.height),
+        dpi: "72".to_owned(),
+    }
+}
+
+/// A size in points as a whole number.
+fn round_points(points: f64) -> String {
+    format!("{}", points.round() as i64)
+}
+
+/// The stored page lists of `documents`, read in `tx` with the account and
+/// `Viewer` (brief point 7). A document without pages has none here.
+pub(crate) async fn read_pages(
+    tx: &mut (dyn Tx + '_),
+    caller: &Caller,
+    envelope_id: EnvelopeId,
+    documents: &[DocumentRow],
+) -> Result<BTreeMap<u32, Vec<PageRow>>, ApiError> {
+    let mut pages = BTreeMap::new();
+    for doc in documents {
+        let rows = tx
+            .pages(
+                caller.account.id,
+                &caller.viewer,
+                envelope_id,
+                doc.document_id,
+            )
+            .await
+            .map_err(store_error)?;
+        if !rows.is_empty() {
+            pages.insert(doc.document_id, rows);
+        }
+    }
+    Ok(pages)
+}
+
 /// One stored document's metadata, never its content.
 fn document_response(row: &DocumentRow) -> EnvelopeDocumentResponse {
     let uri = envelope_uri(row.envelope_id);
@@ -94,6 +160,7 @@ fn document_response(row: &DocumentRow) -> EnvelopeDocumentResponse {
         kind: "content".to_owned(),
         size_bytes: row.size.to_string(),
         uri: format!("{uri}/documents/{}", row.document_id),
+        pages: None,
     }
 }
 
@@ -122,10 +189,14 @@ pub async fn get_documents(
 ) -> Result<Json<EnvelopeDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let target = Target::new(&state, &caller, envelope_id, None);
-    let fresh = Fresh::load(&target).await?;
+    // One read transaction for the rows and their pages.
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let pages = read_pages(&mut *tx, &caller, envelope_id, &fresh.documents).await?;
+    tx.rollback().await.map_err(store_error)?;
     Ok(Json(EnvelopeDocumentsResult {
         envelope_id: envelope_id.to_string(),
-        envelope_documents: response(&fresh.documents),
+        envelope_documents: response_with_pages(&fresh.documents, &pages),
     }))
 }
 
@@ -252,12 +323,16 @@ pub async fn put_documents(
     state.ignored.note_all(caller.account.id, &ignored);
     let definition: DocumentsDefinition = parse_json(&raw)?;
     drop(raw);
+    // The create's check and refusals, for the whole body (Plan 1.4b spec
+    // §7.3): one in the order sent.
+    let assigned = assigned_recipients(definition.documents.as_deref())?;
     let mut seen = HashSet::new();
     let listed: Vec<Listed> = definition
         .documents
         .into_iter()
         .flatten()
-        .map(|document| Listed::new(document, &mut seen))
+        .zip(assigned)
+        .map(|(document, assigned)| Listed::new(document, assigned, &mut seen))
         .collect();
     check_count(&listed)?;
 
@@ -337,11 +412,14 @@ pub async fn put_document(
     if intake::file_extension(None, name.as_deref().unwrap_or_default()) != PDF {
         return Err(ApiError::UnsupportedFileType);
     }
+    // READING: the binary content carries no `transformPdfFields` or
+    // `assignTabsToRecipientId`, so a replaced document keeps its stored
+    // ones and an added one has the defaults.
     let spec = Spec {
         document_id,
         name,
         order: None,
-        transform_pdf_fields: false,
+        flags: None,
     };
     let bytes = binary_body(req).await?;
     let replaced = HashSet::from([document_id]);
@@ -417,13 +495,20 @@ struct Spec {
     name: Option<String>,
     /// `None`: the stored order, or the next one.
     order: Option<u32>,
-    transform_pdf_fields: bool,
+    /// The document's preparation state as sent; `None` keeps the stored
+    /// one (the binary `PUT`).
+    flags: Option<DocumentFlags>,
 }
 
 impl Spec {
     /// `document` checked as far as it can be without its content and the
-    /// envelope.
-    fn new(document: DocumentInput, seen: &mut HashSet<u32>) -> Result<Spec, ApiError> {
+    /// envelope; `assigned` is its `assignTabsToRecipientId`, checked as
+    /// the create checks it ([`assigned_recipients`]).
+    fn new(
+        document: DocumentInput,
+        assigned: Option<u32>,
+        seen: &mut HashSet<u32>,
+    ) -> Result<Spec, ApiError> {
         let document_id = checked_id(document.document_id.as_deref(), seen)?;
         let name = document.name.as_deref().unwrap_or_default();
         if intake::file_extension(document.file_extension.as_deref(), name) != PDF {
@@ -437,7 +522,10 @@ impl Spec {
             document_id,
             name: document.name,
             order,
-            transform_pdf_fields: document.transform_pdf_fields.unwrap_or(false),
+            flags: Some(DocumentFlags {
+                transform_pdf_fields: document.transform_pdf_fields.unwrap_or(false),
+                assign_tabs_to_recipient_id: assigned,
+            }),
         })
     }
 }
@@ -452,11 +540,11 @@ struct Listed {
 }
 
 impl Listed {
-    fn new(mut document: DocumentInput, seen: &mut HashSet<u32>) -> Listed {
+    fn new(mut document: DocumentInput, assigned: Option<u32>, seen: &mut HashSet<u32>) -> Listed {
         let base64 = document.document_base64.take();
         Listed {
             shown: failed_id(document.document_id.as_deref()),
-            spec: Spec::new(document, seen),
+            spec: Spec::new(document, assigned, seen),
             base64: base64.filter(|text| !text.is_empty()),
         }
     }
@@ -615,11 +703,12 @@ fn put(
             }
         };
         change.audit_item(action, DOCUMENT_ID_DETAIL, row.document_id);
-        change.transform_pdf_fields |= spec.transform_pdf_fields;
+        change.transform_pdf_fields |= spec.flags.is_some_and(|f| f.transform_pdf_fields);
         outcomes.push(Ok(document_response(&row)));
         change.documents.push(DocumentWrite::Put {
             row,
             meta: Box::new(meta.clone()),
+            flags: spec.flags,
         });
     }
     // Other documents may have come since the first check.
@@ -742,7 +831,7 @@ mod tests {
             json!({"documentId": "3", "order": "0"}),
         ] {
             let document = serde_json::from_value(document).unwrap();
-            errors.push(Spec::new(document, &mut seen).err());
+            errors.push(Spec::new(document, None, &mut seen).err());
         }
         assert_eq!(
             errors,

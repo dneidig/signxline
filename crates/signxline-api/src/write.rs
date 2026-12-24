@@ -29,20 +29,36 @@
 //! never tried again, and no blob is deleted for it. The objects of the
 //! documents a write replaces or deletes go only after its commit succeeded,
 //! as a best effort; the sweep (`jobs::sweep`), where it is on, removes what is left.
+//!
+//! **Preparation** (Plan 1.4b Task 9c). A change may carry the rows of a
+//! preparation ([`PreparationWrite`], made by `prepare::plan_write`), which
+//! [`write_preparation`] writes after its tabs, in the change's one
+//! transaction: for each document `take_derived_blobs`, the new working
+//! copy's `blob` row, the `UPDATE` of its preparation state, its pages and
+//! its transformed tabs (Task 6's lock order), then the sources' values,
+//! the placed anchor tabs, the sources' states and the sender tabs' values.
+//! The metas it takes are deleted after the commit, best effort. No
+//! preparation row is written outside such a write (brief point 2).
+//!
+//! **The prepare job** (spec §9.2, reading 3). A write that adds tabs to a
+//! draft with no stored preparation error or block enqueues the
+//! `prepare_envelope` job at the envelope's new version, in its own
+//! transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use signxline_core::EnvelopeId;
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
 use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
 };
 use signxline_core::geometry::PageBox;
+use signxline_core::{AccountId, EnvelopeId, TabId};
 use signxline_store::{
-    AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopePrepRow,
-    EnvelopeRow, RecipientRow, TabFilter, TabRow, Tx,
+    AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, Derived, Detach, DocumentPrepRow,
+    DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Placed, RecipientRow, SourceState,
+    TabFilter, TabRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
 
@@ -323,13 +339,24 @@ impl Held {
     }
 }
 
+/// A document's own `transformPdfFields` and `assignTabsToRecipientId`, as
+/// `PUT …/documents` sent them (Plan 1.4b spec §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DocumentFlags {
+    pub(crate) transform_pdf_fields: bool,
+    pub(crate) assign_tabs_to_recipient_id: Option<u32>,
+}
+
 /// One write of a document's row.
 pub(crate) enum DocumentWrite {
     /// Replaces the document with the row's ID if the envelope has one, else
     /// adds it. `meta` is the new blob's, whose object is there already.
+    /// `flags`, when given, become the document's preparation state; `None`
+    /// keeps the stored ones (a new document's are the defaults).
     Put {
         row: DocumentRow,
         meta: Box<BlobMeta>,
+        flags: Option<DocumentFlags>,
     },
     /// Deletes the document with this ID.
     Delete(u32),
@@ -373,6 +400,9 @@ pub(crate) struct Change<T> {
     /// The tabs and anchor sources added, in order (a radio group before
     /// its radios), written after the custom fields.
     pub(crate) tabs: TabWrites,
+    /// The rows of a preparation, written after the tabs
+    /// ([`write_preparation`]).
+    pub(crate) preparation: Option<PreparationWrite>,
     /// What [`write_envelope`] returns once the change is committed.
     pub(crate) value: T,
 }
@@ -395,6 +425,7 @@ impl<T> Change<T> {
             documents: Vec::new(),
             custom_fields: Vec::new(),
             tabs: TabWrites::default(),
+            preparation: None,
             value,
         }
     }
@@ -414,6 +445,7 @@ impl<T> Change<T> {
             documents: self.documents,
             custom_fields: self.custom_fields,
             tabs: self.tabs,
+            preparation: self.preparation,
             value,
         }
     }
@@ -447,10 +479,37 @@ impl<T> Change<T> {
         self.tabs.extend(writes);
     }
 
-    /// Whether anything of the envelope's documents, custom fields or tabs
-    /// is written.
+    /// Writes the preparation `write` with this change, with its `prepare`
+    /// audit event (when it has one) before the core's `send`, with the
+    /// status before it. Nothing for an empty one.
+    pub(crate) fn add_preparation(&mut self, write: PreparationWrite, before: EnvelopeStatus) {
+        if write.is_empty() {
+            return;
+        }
+        if let Some(details) = write.audit_details() {
+            let at = self
+                .events
+                .iter()
+                .position(|(e, _)| matches!(e, Effect::Audit { action, .. } if *action == "send"))
+                .unwrap_or(self.events.len());
+            self.events.insert(
+                at,
+                (
+                    audit_effect(crate::prepare::PREPARE_ACTION, details),
+                    before,
+                ),
+            );
+        }
+        self.preparation = Some(write);
+    }
+
+    /// Whether anything of the envelope's documents, custom fields, tabs or
+    /// preparation is written.
     fn writes_items(&self) -> bool {
-        !self.documents.is_empty() || !self.custom_fields.is_empty() || !self.tabs.is_empty()
+        !self.documents.is_empty()
+            || !self.custom_fields.is_empty()
+            || !self.tabs.is_empty()
+            || self.preparation.as_ref().is_some_and(|p| !p.is_empty())
     }
 
     /// The envelope's row after the change. `last_status_at` moves only with
@@ -673,6 +732,27 @@ where
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
     write_tabs(&mut *tx, target, &change.tabs).await?;
+    let mut taken = Vec::new();
+    if let Some(preparation) = &change.preparation {
+        taken = write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?;
+    }
+    // Reading 3: tabs added to a draft leave work unprepared.
+    let draft = envelope.status == EnvelopeStatus::Created;
+    if draft
+        && !change.tabs.is_empty()
+        && !fresh.prep.preparation_blocked
+        && fresh.prep.preparation_error.is_none()
+    {
+        crate::jobs::schedule_prepare(
+            &mut *tx,
+            account,
+            envelope_id,
+            fresh.envelope.sender_user_id,
+            fresh.envelope.version + 1,
+        )
+        .await
+        .map_err(store_error)?;
+    }
     // A move of a draft to the recycle bin enqueues its purge in this
     // transaction (spec §8.5), so a committed deletion always has its job.
     // Only the audit effects go on to `audit_rows`, which refuses any other.
@@ -704,6 +784,7 @@ where
         .await
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &replaced).await;
+    intake::discard(&target.state.blobs, &taken).await;
     Ok(change.value)
 }
 
@@ -753,6 +834,10 @@ async fn write_recipients(
 /// Writes documents in `tx`, in order; `stored` are the envelope's before.
 /// Returns the blobs the envelope no longer needs, for the caller to delete
 /// after the commit.
+///
+/// A document put with [`DocumentFlags`] then takes them as its
+/// preparation state, in the same transaction (Plan 1.4b spec §7.1). What a
+/// replace clears of a document's preparation is Task 10's (spec §9.2).
 async fn write_documents(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
@@ -763,11 +848,14 @@ async fn write_documents(
     let viewer = target.caller.viewer;
     let envelope_id = target.envelope_id;
     let mut replaced = Vec::new();
+    // The documents put with flags, and the flags sent.
+    let mut states: Vec<(u32, DocumentFlags)> = Vec::new();
     for write in writes {
         match write {
-            DocumentWrite::Put { row, meta } => {
+            DocumentWrite::Put { row, meta, flags } => {
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
-                if stored.iter().any(|d| d.document_id == row.document_id) {
+                let replacing = stored.iter().any(|d| d.document_id == row.document_id);
+                if replacing {
                     let old = tx
                         .replace_document(account, &viewer, envelope_id, row)
                         .await
@@ -781,6 +869,9 @@ async fn write_documents(
                         .map_err(store_error)?;
                     done(written, "a document was not added")?;
                 }
+                if let Some(flags) = flags {
+                    states.push((row.document_id, *flags));
+                }
             }
             DocumentWrite::Delete(document_id) => {
                 let old = tx
@@ -790,6 +881,31 @@ async fn write_documents(
                 done(old.is_some(), "a document was not deleted")?;
                 replaced.extend(old);
             }
+        }
+    }
+    if states.is_empty() {
+        return Ok(replaced);
+    }
+    let preps = tx
+        .document_preps(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    for (document_id, flags) in states {
+        let Some(stored) = preps.iter().find(|p| p.document_id == document_id) else {
+            return Err(ApiError::internal(
+                "documents",
+                &"a document has no preparation state",
+            ));
+        };
+        let mut prep = stored.clone();
+        prep.transform_pdf_fields = flags.transform_pdf_fields;
+        prep.assign_tabs_to_recipient_id = flags.assign_tabs_to_recipient_id;
+        if prep != *stored {
+            let written = tx
+                .set_document_prep(account, &viewer, envelope_id, &prep)
+                .await
+                .map_err(store_error)?;
+            done(written, "a document's preparation state was not written")?;
         }
     }
     Ok(replaced)
@@ -852,6 +968,156 @@ pub(crate) async fn write_tabs(
         done(written, "an anchor source was not added")?;
     }
     Ok(())
+}
+
+// ------------------------------------------------------------ preparation
+
+/// What a preparation writes of one document. `Debug` shows IDs, counts and
+/// what the rows' own `Debug` shows.
+#[derive(Clone, Debug)]
+pub(crate) struct DocumentPrepWrite {
+    /// Its preparation state after the write.
+    pub(crate) prep: DocumentPrepRow,
+    /// What `take_derived_blobs` takes first: `All` for a document
+    /// transformed again.
+    pub(crate) derived: Option<Derived>,
+    /// The new working copy's `blob` row, written before the state.
+    pub(crate) working: Option<BlobMeta>,
+    /// Its pages, when it is marked prepared.
+    pub(crate) pages: Option<Vec<PageRow>>,
+    /// Transformed again: its transformed tabs are deleted, then `tabs`
+    /// inserted.
+    pub(crate) transformed: bool,
+    pub(crate) tabs: Vec<TabRow>,
+}
+
+/// The rows of a preparation (spec §9.1 step 4), in the order
+/// [`write_preparation`] writes them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PreparationWrite {
+    pub(crate) documents: Vec<DocumentPrepWrite>,
+    /// The sources whose fields take a sender value, before their tabs are
+    /// placed.
+    pub(crate) source_updates: Vec<AnchorSourceRow>,
+    pub(crate) placed: Vec<TabRow>,
+    pub(crate) placed_sources: Vec<TabId>,
+    pub(crate) absent_sources: Vec<TabId>,
+    /// The fixed tabs that take a sender value.
+    pub(crate) tab_updates: Vec<TabRow>,
+    /// The documents marked prepared, in order.
+    pub(crate) marked: Vec<u32>,
+    /// The other documents that tabs were placed on.
+    pub(crate) placed_documents: Vec<u32>,
+}
+
+impl PreparationWrite {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+            && self.source_updates.is_empty()
+            && self.placed.is_empty()
+            && self.placed_sources.is_empty()
+            && self.absent_sources.is_empty()
+            && self.tab_updates.is_empty()
+    }
+
+    /// The details of its `prepare` audit event: the document IDs, when a
+    /// document was marked or a tab placed; else no event.
+    pub(crate) fn audit_details(&self) -> Option<BTreeMap<String, String>> {
+        if self.marked.is_empty() && self.placed.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = self
+            .marked
+            .iter()
+            .chain(&self.placed_documents)
+            .map(u32::to_string)
+            .collect();
+        Some(BTreeMap::from([("document_ids".to_owned(), ids.join(","))]))
+    }
+}
+
+/// Writes a preparation in `tx`, with the account and `Viewer` on every
+/// call (module documentation). Returns the metas `take_derived_blobs`
+/// took, for the caller to delete after the commit. A row the store did not
+/// write is a fault.
+pub(crate) async fn write_preparation(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    viewer: &Viewer,
+    envelope_id: EnvelopeId,
+    write: &PreparationWrite,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let mut taken = Vec::new();
+    for doc in &write.documents {
+        let document_id = doc.prep.document_id;
+        if let Some(derived) = doc.derived {
+            taken.extend(
+                tx.take_derived_blobs(account, viewer, envelope_id, document_id, derived)
+                    .await
+                    .map_err(store_error)?,
+            );
+        }
+        if let Some(meta) = &doc.working {
+            tx.insert_blob_meta(meta).await.map_err(store_error)?;
+        }
+        let written = tx
+            .set_document_prep(account, viewer, envelope_id, &doc.prep)
+            .await
+            .map_err(store_error)?;
+        done(written, "a document's preparation state was not written")?;
+        if let Some(pages) = &doc.pages {
+            // True when it replaced the stored list, false when it kept it.
+            tx.keep_or_replace_pages(account, viewer, envelope_id, document_id, pages)
+                .await
+                .map_err(store_error)?;
+        }
+        if doc.transformed {
+            tx.delete_placed_tabs(account, viewer, envelope_id, Placed::Transform(document_id))
+                .await
+                .map_err(store_error)?;
+        }
+        for tab in &doc.tabs {
+            let written = tx
+                .insert_tab(account, viewer, envelope_id, tab)
+                .await
+                .map_err(store_error)?;
+            done(written, "a transformed tab was not added")?;
+        }
+    }
+    for source in &write.source_updates {
+        let written = tx
+            .update_anchor_source(account, viewer, envelope_id, source.source_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not written")?;
+    }
+    for tab in &write.placed {
+        let written = tx
+            .insert_tab(account, viewer, envelope_id, tab)
+            .await
+            .map_err(store_error)?;
+        done(written, "a placed tab was not added")?;
+    }
+    for (ids, state) in [
+        (&write.placed_sources, SourceState::Placed),
+        (&write.absent_sources, SourceState::Absent),
+    ] {
+        for source_id in ids {
+            let written = tx
+                .set_anchor_source_state(account, viewer, envelope_id, *source_id, state)
+                .await
+                .map_err(store_error)?;
+            done(written, "an anchor source's state was not written")?;
+        }
+    }
+    for tab in &write.tab_updates {
+        let written = tx
+            .update_tab(account, viewer, envelope_id, tab, Detach::No)
+            .await
+            .map_err(store_error)?;
+        done(written, "a sender tab's value was not written")?;
+    }
+    Ok(taken)
 }
 
 /// An audit effect with these details.

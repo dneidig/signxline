@@ -8,7 +8,7 @@ use signxline_store::{Blobs, Store};
 
 use crate::config::ApiConfig;
 use crate::fields::IgnoredFieldLog;
-use crate::prepare::{HeaderCheck, Preparer};
+use crate::prepare::{Preparer, WorkerPreparer};
 use crate::render::Renderer;
 
 /// What identifies the server binary in a document's preparation mark
@@ -55,8 +55,8 @@ pub struct ApiState {
 }
 
 impl ApiState {
-    /// The state with [`HeaderCheck`] as preparer and an empty
-    /// [`IgnoredFieldLog`].
+    /// The state with the render worker's [`WorkerPreparer`] as preparer
+    /// (Plan 1.4b Task 9c) and an empty [`IgnoredFieldLog`].
     pub fn new(
         oauth: Arc<OAuthState>,
         store: Arc<dyn Store>,
@@ -70,7 +70,7 @@ impl ApiState {
             store,
             blobs,
             config,
-            preparer: Arc::new(HeaderCheck),
+            preparer: Arc::new(WorkerPreparer::new(renderer.clone(), build.clone())),
             ignored: IgnoredFieldLog::default(),
             renderer,
             build,

@@ -439,6 +439,22 @@ pub struct EnvelopeDocumentResponse {
     pub kind: String,
     pub size_bytes: String,
     pub uri: String,
+    /// The stored page list (Plan 1.4b Task 9c), on a document that has
+    /// one; none on another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<PageResponse>>,
+}
+
+/// The contract's `page`, as `envelopeDocument.pages` answers it: its ID,
+/// number and displayed size in whole points at 72 dpi, never an image.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageResponse {
+    pub page_id: String,
+    pub sequence: String,
+    pub width: String,
+    pub height: String,
+    pub dpi: String,
 }
 
 /// The contract's `envelopeDocumentsResult`: every document of the envelope,

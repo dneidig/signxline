@@ -562,6 +562,53 @@ pub fn form_pdf() -> Vec<u8> {
         .build()
 }
 
+/// The default page alone: Letter, "Hello" (Plan 1.4b Task 9c).
+pub fn letter_hello() -> Vec<u8> {
+    letter()
+}
+
+/// The default page with a text field and a signed signature field (Plan
+/// 1.4b Task 9c).
+pub fn signed_form() -> Vec<u8> {
+    Doc::new(vec![Page::default()])
+        .field(text_field(
+            "name",
+            1,
+            [72.0, 600.0, 272.0, 620.0],
+            Some("Ada"),
+        ))
+        .field(signature_field(
+            "sign",
+            1,
+            [72.0, 320.0, 272.0, 370.0],
+            true,
+        ))
+        .build()
+}
+
+/// A Letter page whose text `text` is drawn in white at 72, 720, which the
+/// white page hides (Plan 1.4b Task 9c, spec §14).
+pub fn hidden_text(text: &str) -> Vec<u8> {
+    pdf(&[Page::empty(LETTER).white_text(72.0, 720.0, 12.0, text)])
+}
+
+/// A Letter page with `count` letters `x` in Helvetica 6, separated by
+/// spaces, 50 to a line
+/// from 40, 760 down, all within the page (Plan 1.4b Task 9c).
+pub fn many_x(count: usize) -> Vec<u8> {
+    let mut page = Page::empty(LETTER);
+    let mut left = count;
+    let mut y = 760.0;
+    while left > 0 {
+        let n = left.min(50);
+        // One word each: a run of letters is one match (`find_anchors`).
+        page = page.text(40.0, y, 6.0, &vec!["x"; n].join(" "));
+        left -= n;
+        y -= 8.0;
+    }
+    pdf(&[page])
+}
+
 // ------------------------------------------------------------------ writer
 
 /// Objects by number from 1.

@@ -1,8 +1,8 @@
 //! Tab intake (Plan 1.4b Task 9b; spec §4, §5, §11.2; D-0005, D-0006): the
 //! refused tab lists and fields, who may hold tabs, fixed tabs
 //! and `pending` anchor sources on a draft, radio groups, `PUT …/recipients`
-//! leaving held tabs alone, `applyAnchorTabs`, the ignored `tooltip` of a
-//! radio group, and the refusal of sends with tabs until Task 9c.
+//! leaving held tabs alone, `applyAnchorTabs`, and the ignored `tooltip` of a
+//! radio group. Sends with tabs are Task 9c's (`tests/prepare.rs`).
 
 mod common;
 
@@ -23,10 +23,6 @@ const MARKER: &str = "MARKER-1b7a-9b";
 
 fn op_create() -> (&'static str, Method) {
     ("Envelopes_PostEnvelopes", Method::POST)
-}
-
-fn op_put_envelope() -> (&'static str, Method) {
-    ("Envelopes_PutEnvelope", Method::PUT)
 }
 
 fn op_post_recipients() -> (&'static str, Method) {
@@ -645,80 +641,6 @@ async fn sender_required_true_refused() {
 }
 
 #[tokio::test]
-async fn send_with_tabs_refused_until_9c() {
-    let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
-    let got = create(
-        &e,
-        &token,
-        &with_tabs("sent", json!({"textTabs": [fixed(10)]})),
-    )
-    .await;
-    assert_names(&got, NOT_BUILT, "tabs");
-    let anchored = json!({"signHereTabs": [{"anchorString": "/sn1/"}]});
-    let got = create(&e, &token, &with_tabs("sent", anchored)).await;
-    assert_names(&got, NOT_BUILT, "tabs");
-    let mut doc = inline_doc(1, &pdf(100));
-    doc["transformPdfFields"] = json!(true);
-    let definition = json!({
-        "status": "sent",
-        "documents": [doc],
-        "recipients": {"signers": [person(1, 1)]},
-    });
-    assert_names(
-        &create(&e, &token, &definition).await,
-        NOT_BUILT,
-        "transformPdfFields",
-    );
-    assert_eq!(e.envelope_count().await, 0);
-    assert_eq!(e.blob_count(), 0);
-
-    // A draft with a fixed tab, then a send.
-    let id = created_id(
-        &create(
-            &e,
-            &token,
-            &with_tabs("created", json!({"textTabs": [fixed(10)]})),
-        )
-        .await,
-    );
-    let before = e.read_envelope(id).await;
-    let records = e.audit_records(id).await.len();
-    let body = json!({"status": "sent"});
-    let got = e
-        .on_envelope(op_put_envelope(), id, "", &token, Some(&body))
-        .await;
-    assert_names(&got, NOT_BUILT, "tabs");
-    let after = e.read_envelope(id).await;
-    assert_eq!(after.status, EnvelopeStatus::Created);
-    assert_eq!(after.version, before.version);
-    assert_eq!(e.audit_records(id).await.len(), records);
-
-    // A draft with `transformPdfFields`, then a send.
-    let mut doc = inline_doc(1, &pdf(100));
-    doc["transformPdfFields"] = json!("true");
-    let definition = json!({"documents": [doc], "recipients": {"signers": [person(1, 1)]}});
-    let id = created_id(&create(&e, &token, &definition).await);
-    let got = e
-        .on_envelope(op_put_envelope(), id, "", &token, Some(&body))
-        .await;
-    assert_names(&got, NOT_BUILT, "transformPdfFields");
-    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
-
-    // Without either, a send is 1.3's.
-    let got = create(&e, &token, &with_tabs("sent", json!({}))).await;
-    let id = created_id(&got);
-    assert_eq!(got.1["status"], "sent");
-    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
-    let id = created_id(&create(&e, &token, &with_tabs("created", json!({}))).await);
-    let (status, got) = e
-        .on_envelope(op_put_envelope(), id, "", &token, Some(&body))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{got}");
-    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
-}
-
-#[tokio::test]
 async fn tabs_need_a_draft_until_9d() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -785,7 +707,6 @@ async fn error_messages_name_ids_only() {
             "created",
             json!({"textTabs": [marked(json!({"xPosition": [MARKER]}))]}),
         ),
-        with_tabs("sent", json!({"textTabs": [marked(json!({}))]})),
         json!({
             "documents": [inline_doc(1, &pdf(100))],
             "recipients": {"signers": [person(1, 1)], "carbonCopies": [copy.clone()]},

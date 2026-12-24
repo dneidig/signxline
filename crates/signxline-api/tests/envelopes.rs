@@ -21,6 +21,7 @@ use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, 
 use serde_json::{Value, json};
 use signxline_api::fields::{IGNORED_FIELDS, REFUSED_FIELDS};
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
+use signxline_api::prepare::{Preparation, PrepareWork};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
 use signxline_core::audit::{Actor, AuditRecord, verify_chain};
@@ -221,7 +222,8 @@ struct FailingPreparer;
 
 #[async_trait]
 impl Preparer for FailingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         let document_id = docs.last().map_or(0, |d| d.document_id);
         Err((ApiError::UnableToLoadDocument { document_id }, document_id))
     }
@@ -232,15 +234,17 @@ struct SlowPreparer;
 
 #[async_trait]
 impl Preparer for SlowPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         tokio::time::sleep(StdDuration::from_secs(2)).await;
-        Ok(docs
-            .iter()
-            .map(|d| Prepared {
-                document_id: d.document_id,
-                pages: Vec::new(),
-            })
-            .collect())
+        Ok(Preparation::of(
+            docs.iter()
+                .map(|d| Prepared {
+                    document_id: d.document_id,
+                    pages: Vec::new(),
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -1424,13 +1428,15 @@ fn details(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn prepared(docs: &[PreparedInput]) -> Vec<Prepared> {
-    docs.iter()
-        .map(|d| Prepared {
-            document_id: d.document_id,
-            pages: Vec::new(),
-        })
-        .collect()
+fn prepared(docs: &[PreparedInput]) -> Preparation {
+    Preparation::of(
+        docs.iter()
+            .map(|d| Prepared {
+                document_id: d.document_id,
+                pages: Vec::new(),
+            })
+            .collect(),
+    )
 }
 
 /// What a test needs to replace a document as another request would.
@@ -1514,7 +1520,8 @@ fn replacement(run: usize) -> Vec<u8> {
 
 #[async_trait]
 impl Preparer for ReplacingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         let run = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(docs[0].bytes.to_vec());
@@ -1524,7 +1531,7 @@ impl Preparer for ReplacingPreparer {
             let replacer = self.replacer.get().unwrap();
             replacer.replace(&replacement(run)).await;
         }
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 
@@ -1536,11 +1543,12 @@ struct MeetingPreparer {
 
 #[async_trait]
 impl Preparer for MeetingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         if self.runs.fetch_add(1, Ordering::SeqCst) < 2 {
             self.both.wait().await;
         }
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 
@@ -2133,9 +2141,10 @@ struct AdvancingPreparer {
 
 #[async_trait]
 impl Preparer for AdvancingPreparer {
-    async fn prepare(&self, docs: &[PreparedInput]) -> Result<Vec<Prepared>, (ApiError, u32)> {
+    async fn prepare(&self, work: &PrepareWork) -> Result<Preparation, (ApiError, u32)> {
+        let docs = work.inputs();
         self.clock.get().unwrap().advance(Duration::minutes(5));
-        Ok(prepared(docs))
+        Ok(prepared(&docs))
     }
 }
 
