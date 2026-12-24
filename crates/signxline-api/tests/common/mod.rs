@@ -36,7 +36,7 @@ use signxline_apitool::Contract;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
-    UserId,
+    TabId, UserId,
 };
 use signxline_oauth::token;
 use signxline_oauth::{
@@ -45,11 +45,13 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse, Consent,
-    CustomFieldRow, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge,
-    RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
-    StoreError, Tx, User, UserStatus, Viewer,
+    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs,
+    CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow,
+    Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
+    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow,
+    PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey,
+    SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
+    UserStatus, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -1073,6 +1075,109 @@ fault_tx! {
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
+    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Option<EnvelopePrepRow>, StoreError>;
+    set_envelope_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &EnvelopePrepRow,
+    ) -> Result<bool, StoreError>;
+    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<DocumentPrepRow>, StoreError>;
+    set_document_prep(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        prep: &DocumentPrepRow,
+    ) -> Result<bool, StoreError>;
+    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<Vec<PageRow>, StoreError>;
+    keep_or_replace_pages(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        pages: &[PageRow],
+    ) -> Result<bool, StoreError>;
+    insert_pages_if_none(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        opened_blob: BlobId,
+        pages: &[PageRow],
+    ) -> Result<InsertPages, StoreError>;
+    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<u64, StoreError>;
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+        -> Result<Vec<TabRow>, StoreError>;
+    find_radio_group(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+        group_name: &str,
+        document_id: u32,
+    ) -> Result<Option<TabRow>, StoreError>;
+    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow)
+        -> Result<bool, StoreError>;
+    update_tab(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab: &TabRow,
+        detach: Detach,
+    ) -> Result<bool, StoreError>;
+    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId)
+        -> Result<bool, StoreError>;
+    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed)
+        -> Result<u64, StoreError>;
+    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<AnchorSourceRow>, StoreError>;
+    insert_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    update_anchor_source(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        source: &AnchorSourceRow,
+    ) -> Result<bool, StoreError>;
+    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId)
+        -> Result<bool, StoreError>;
+    set_anchor_source_state(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        source_id: TabId,
+        state: SourceState,
+    ) -> Result<bool, StoreError>;
+    take_derived_blobs(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        derived: Derived,
+    ) -> Result<Vec<BlobMeta>, StoreError>;
+    page_image(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        rendered_blob: BlobId,
+        page: u32,
+        width: u32,
+    ) -> Result<Option<PageImageRow>, StoreError>;
+    insert_page_image_if_current(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        image: &PageImageRow,
+    ) -> Result<bool, StoreError>;
     purge_draft(
         account: AccountId,
         envelope: EnvelopeId,
