@@ -142,6 +142,9 @@ pub struct EnvelopeDefinition {
     /// Only `false` is allowed (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+    /// Stored with the envelope; absent is `false` (spec §4, D-0149).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub envelope_id_stamping: Option<bool>,
 }
 
 /// One document of an envelope definition. `Debug` shows the length of
@@ -232,6 +235,9 @@ pub struct EnvelopeUpdate {
     /// Only `false` is allowed, as on create (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub allow_reassign: Option<bool>,
+    /// Changes on a draft as `emailSubject` does (spec §4, D-0149).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub envelope_id_stamping: Option<bool>,
 }
 
 /// The query of `PUT /envelopes/{envelopeId}`: `resend_envelope` only; the
@@ -395,6 +401,8 @@ pub struct EnvelopeResponse {
     pub deleted_date_time: Option<String>,
     pub email_subject: String,
     pub email_blurb: String,
+    /// `"true"` or `"false"`, on every envelope (spec §4).
+    pub envelope_id_stamping: String,
     pub purge_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voided_reason: Option<String>,

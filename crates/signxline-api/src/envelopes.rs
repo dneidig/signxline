@@ -13,7 +13,8 @@
 //! are received within the limits and put as blobs; access codes are hashed
 //! with argon2id in `spawn_blocking`; a send prepares the documents under
 //! `tokio::time::timeout(api.send_budget_secs)`; then one transaction writes
-//! the envelope, its blob metas, documents, recipients and custom fields and
+//! the envelope, its `envelopeIdStamping` (its preparation state), its blob
+//! metas, documents, recipients and custom fields and
 //! the audit events of the core transitions (`create`, then `send`), and
 //! commits. Decoding, hashing, blob writes and preparation never run while a
 //! transaction is open.
@@ -33,9 +34,9 @@
 //!
 //! **Update.** `status=sent` sends a draft, `status=voided` voids,
 //! `resend_envelope=true` re-activates the current recipients (an audit event
-//! only, until there is mail), and `emailSubject` and `emailBlurb` change on a
-//! draft that is not in the recycle bin. Every write goes through
-//! `write.rs` (D-0137); a request that changes nothing writes nothing.
+//! only, until there is mail), and `emailSubject`, `emailBlurb` and
+//! `envelopeIdStamping` change on a draft that is not in the recycle bin.
+//! Every write goes through `write.rs` (D-0137); a request that changes nothing writes nothing.
 //! A send prepares the documents between two transactions: the first reads
 //! them at version `v`, the second commits only if the envelope still has
 //! version `v`. If it does not, the documents may have changed, so the whole
@@ -63,7 +64,8 @@ use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, StoreError, Tx,
+    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopePrepRow, EnvelopeRow,
+    RecipientRow, StoreError, Tx,
 };
 use time::{OffsetDateTime, UtcOffset};
 
@@ -74,7 +76,7 @@ use crate::intake::{self, DocumentSpec, Received};
 use crate::json::{content_type_is, json_body, parse_json};
 use crate::model::{
     EnvelopeDefinition, EnvelopeResponse, EnvelopeSummary, EnvelopeUpdate, EnvelopeUpdateSummary,
-    IncludeQuery, Includes, UpdateQuery, date_time, envelope_uri, opt_date_time,
+    IncludeQuery, Includes, UpdateQuery, bool_text, date_time, envelope_uri, opt_date_time,
 };
 use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
@@ -137,6 +139,7 @@ pub async fn create_envelope(
         recipients,
         custom_fields,
         transform_pdf_fields,
+        envelope_id_stamping,
     } = checked;
     let received = intake::receive(&state.config, documents, parts.as_mut()).await?;
     drop(parts);
@@ -148,6 +151,7 @@ pub async fn create_envelope(
         email_subject,
         email_blurb,
         transform_pdf_fields,
+        envelope_id_stamping,
         recipients,
         custom_fields,
         draft,
@@ -206,11 +210,13 @@ struct CheckedDefinition {
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     transform_pdf_fields: bool,
+    envelope_id_stamping: bool,
 }
 
 /// `status` (`created` when absent, or `sent`; anything else is
 /// `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
-/// documents, recipients and custom fields.
+/// documents, recipients and custom fields. An absent `envelopeIdStamping`
+/// is `false`.
 fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError> {
     let send = match d.status.as_deref() {
         None | Some("created") => false,
@@ -232,6 +238,7 @@ fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError
         recipients,
         custom_fields,
         transform_pdf_fields,
+        envelope_id_stamping: d.envelope_id_stamping.unwrap_or(false),
     })
 }
 
@@ -288,6 +295,7 @@ struct NewEnvelope {
     email_subject: String,
     email_blurb: String,
     transform_pdf_fields: bool,
+    envelope_id_stamping: bool,
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     draft: EnvelopeState,
@@ -377,6 +385,8 @@ async fn prepare(state: &ApiState, inputs: &[PreparedInput]) -> Result<(), ApiEr
 /// The rows of a new envelope.
 struct Rows {
     envelope: EnvelopeRow,
+    /// Its preparation state: `envelopeIdStamping`, nothing else yet.
+    prep: EnvelopePrepRow,
     documents: Vec<DocumentRow>,
     recipients: Vec<RecipientRow>,
     custom_fields: Vec<CustomFieldRow>,
@@ -473,8 +483,13 @@ impl Rows {
                 list_items: f.list_items.clone(),
             })
             .collect();
+        let prep = EnvelopePrepRow {
+            envelope_id_stamping: new.envelope_id_stamping,
+            ..EnvelopePrepRow::default()
+        };
         Ok(Rows {
             envelope,
+            prep,
             documents,
             recipients,
             custom_fields,
@@ -536,6 +551,11 @@ async fn write_rows(
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
+    written(
+        tx.set_envelope_prep(account, &viewer, envelope_id, &rows.prep)
+            .await
+            .map_err(store_error)?,
+    )?;
     for meta in metas {
         tx.insert_blob_meta(meta).await.map_err(store_error)?;
     }
@@ -595,8 +615,9 @@ pub async fn get_envelope(
     Ok(Json(response))
 }
 
-/// The contract's `envelope` of `row`, with what `includes` embeds read in
-/// `tx`.
+/// The contract's `envelope` of `row`, with its preparation state
+/// (`envelopeIdStamping`, on every envelope) and what `includes` embeds read
+/// in `tx`.
 pub(crate) async fn embedded_response(
     tx: &mut (dyn Tx + '_),
     caller: &Caller,
@@ -606,6 +627,14 @@ pub(crate) async fn embedded_response(
     let account = caller.account.id;
     let viewer = caller.viewer;
     let envelope_id = row.id;
+    // Every envelope row holds its preparation state, but under READ
+    // COMMITTED a purge may commit after `row` was read: then the envelope
+    // is gone (a list leaves it out).
+    let prep = tx
+        .envelope_prep(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let recipients = if includes.recipients {
         Some(
             tx.recipients(account, &viewer, envelope_id)
@@ -635,6 +664,7 @@ pub(crate) async fn embedded_response(
     };
     envelope_response(
         row,
+        &prep,
         recipients.as_deref(),
         documents.as_deref(),
         custom_fields.as_deref(),
@@ -669,9 +699,11 @@ pub(crate) fn path_envelope_id(params: &PathParams) -> Result<EnvelopeId, ApiErr
         .map_err(|_| ApiError::EnvelopeDoesNotExist)
 }
 
-/// The contract's `envelope` of `row`, embedding what is given.
+/// The contract's `envelope` of `row` and its preparation state `prep`,
+/// embedding what is given.
 pub(crate) fn envelope_response(
     row: &EnvelopeRow,
+    prep: &EnvelopePrepRow,
     recipients: Option<&[RecipientRow]>,
     documents: Option<&[DocumentRow]>,
     custom_fields: Option<&[CustomFieldRow]>,
@@ -690,6 +722,7 @@ pub(crate) fn envelope_response(
         deleted_date_time: opt_date_time(row.deleted_at)?,
         email_subject: row.email_subject.clone(),
         email_blurb: row.email_blurb.clone(),
+        envelope_id_stamping: bool_text(prep.envelope_id_stamping),
         purge_state: row.purge_state.clone(),
         voided_reason: row.voided_reason.clone(),
         recipients_uri: format!("{uri}/recipients"),
@@ -707,8 +740,8 @@ pub(crate) fn envelope_response(
 // ------------------------------------------------------------------ update
 
 /// `Envelopes_PutEnvelope`: sends, voids or resends the envelope, or changes
-/// a draft's subject and blurb (module documentation). Answers `200` with
-/// `envelopeUpdateSummary`.
+/// a draft's subject, blurb and `envelopeIdStamping` (module documentation).
+/// Answers `200` with `envelopeUpdateSummary`.
 pub async fn put_envelope(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
@@ -764,6 +797,7 @@ struct Update {
     expects_draft: bool,
     email_subject: Option<String>,
     email_blurb: Option<String>,
+    envelope_id_stamping: Option<bool>,
 }
 
 /// `status` is `created`, `sent` or `voided`, and goes with no resend, and
@@ -794,14 +828,15 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
         expects_draft: body.status.is_some_and(|s| s == "created"),
         email_subject: body.email_subject,
         email_blurb: body.email_blurb,
+        envelope_id_stamping: body.envelope_id_stamping,
     })
 }
 
 impl Update {
-    /// What the update does to the envelope as it is now. A subject or blurb
-    /// equal to the stored one is no edit; an edit needs a draft outside the
-    /// recycle bin (D-0004) and is audited by the names of the fields, never
-    /// their text (spec §8.6).
+    /// What the update does to the envelope as it is now. A subject, blurb
+    /// or `envelopeIdStamping` equal to the stored one is no edit; an edit
+    /// needs a draft outside the recycle bin (D-0004) and is audited by the
+    /// names of the fields, never their values (spec §8.6, §4).
     fn change(
         &self,
         fresh: &Fresh,
@@ -811,12 +846,18 @@ impl Update {
         let differs = |new: &Option<String>, old: &String| new.clone().filter(|n| n != old);
         let email_subject = differs(&self.email_subject, &row.email_subject);
         let email_blurb = differs(&self.email_blurb, &row.email_blurb);
+        let envelope_id_stamping = self
+            .envelope_id_stamping
+            .filter(|&new| new != fresh.prep.envelope_id_stamping);
         let mut fields = Vec::new();
         if email_subject.is_some() {
             fields.push("emailSubject");
         }
         if email_blurb.is_some() {
             fields.push("emailBlurb");
+        }
+        if envelope_id_stamping.is_some() {
+            fields.push("envelopeIdStamping");
         }
 
         let draft = row.status == EnvelopeStatus::Created;
@@ -846,6 +887,7 @@ impl Update {
                 .insert(0, (audit_effect(UPDATE_ACTION, details), row.status));
             change.email_subject = email_subject;
             change.email_blurb = email_blurb;
+            change.envelope_id_stamping = envelope_id_stamping;
         }
         Ok(change)
     }

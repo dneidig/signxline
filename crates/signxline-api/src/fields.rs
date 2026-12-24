@@ -29,10 +29,12 @@
 //!   of `documents`, then [`ASKED_ON_RECIPIENT`] on the same recipients as
 //!   above (its last [`ASKED_SIGNER_ONLY`] on a signer only).
 //! - A documented field outside sub-project 1 that changes only presentation
-//!   or notification ([`IGNORED_FIELDS`]; `eventNotification` and
-//!   `envelopeIdStamping` until 1.7 and 1.4b, matrix) is accepted, ignored
-//!   and logged at `info`, by its name only, once per account and field name
-//!   in each process. [`IgnoredFieldLog`] remembers which pairs were logged.
+//!   or notification ([`IGNORED_FIELDS`]; `eventNotification` until 1.7;
+//!   `envelopeIdStamping` on `PUT …/documents` only, as 1.4b stores it on
+//!   create and update ([`DOCUMENTS_IGNORED_FIELDS`]), matrix) is accepted,
+//!   ignored and logged at `info`, by its name only, once per account and
+//!   field name in each process. [`IgnoredFieldLog`] remembers which pairs
+//!   were logged.
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
@@ -50,7 +52,8 @@
 //! [`check_documents_fields`] refuses [`REFUSED_TOP`] and `recipients`, which
 //! `PUT …/documents` does not change, then by value `envelopeDocuments`,
 //! [`ASKED_TOP`] and
-//! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and [`IGNORED_FIELDS`].
+//! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and
+//! [`DOCUMENTS_IGNORED_FIELDS`].
 
 use std::collections::HashSet;
 use std::fmt;
@@ -188,8 +191,20 @@ pub const REFUSED_FIELDS: [&str; 22] = [
 ];
 
 /// The ignored fields that are logged, all at the top level of the
-/// definition.
-pub const IGNORED_FIELDS: [&str; 5] = [
+/// definition: the list of a create ([`check_fields`]) and of an update
+/// ([`check_update_fields`]). `envelopeIdStamping` is not in it: those two
+/// store it (spec §4, D-0149).
+pub const IGNORED_FIELDS: [&str; 4] = [
+    "brandId",
+    "notification",
+    "emailSettings",
+    "eventNotification",
+];
+
+/// The ignored fields that `PUT …/documents` ([`check_documents_fields`])
+/// logs, all at the top level of its body: [`IGNORED_FIELDS`], then
+/// `envelopeIdStamping`, which that operation does not store.
+pub const DOCUMENTS_IGNORED_FIELDS: [&str; 5] = [
     "brandId",
     "notification",
     "emailSettings",
@@ -243,7 +258,6 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
             probe.notification,
             probe.email_settings,
             probe.event_notification,
-            probe.envelope_id_stamping,
         ],
         IGNORED_FIELDS,
     ))
@@ -266,9 +280,11 @@ pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
 /// then `recipients`, then `envelopeDocuments` or a field of [`ASKED_TOP`] or
 /// of [`ASKED_ON_DOCUMENT`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
-/// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
-/// JSON object, or whose `documents` has the wrong shape, is
-/// `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// that are present, in the order of [`DOCUMENTS_IGNORED_FIELDS`]
+/// (`envelopeIdStamping` included: this operation does not store it, unlike
+/// a create or an update). A body that is not a JSON object, or whose
+/// `documents` has the wrong shape, is `INVALID_REQUEST_BODY` as
+/// [`parse_json`] answers it.
 pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DocumentsProbe = parse_json(body)?;
     let top = [
@@ -299,7 +315,7 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
             probe.event_notification,
             probe.envelope_id_stamping,
         ],
-        IGNORED_FIELDS,
+        DOCUMENTS_IGNORED_FIELDS,
     ))
 }
 
@@ -369,8 +385,6 @@ struct UpdateProbe {
     email_settings: bool,
     #[serde(default, deserialize_with = "present")]
     event_notification: bool,
-    #[serde(default, deserialize_with = "present")]
-    envelope_id_stamping: bool,
 }
 
 /// True whenever the key is there, whatever its value (`null` included).
@@ -511,8 +525,6 @@ struct DefinitionProbe {
     email_settings: bool,
     #[serde(default, deserialize_with = "present")]
     event_notification: bool,
-    #[serde(default, deserialize_with = "present")]
-    envelope_id_stamping: bool,
 }
 
 #[derive(Deserialize)]
@@ -721,7 +733,6 @@ impl DefinitionProbe {
                 self.notification,
                 self.email_settings,
                 self.event_notification,
-                self.envelope_id_stamping,
             ],
             IGNORED_FIELDS,
         )
@@ -855,9 +866,9 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, REFUSED_ON_UPDATE, REFUSED_TOP,
-        RecipientProbe, check_documents_fields, check_fields, check_recipients_fields,
-        check_update_fields,
+        DOCUMENTS_IGNORED_FIELDS, IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS,
+        REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe, check_documents_fields, check_fields,
+        check_recipients_fields, check_update_fields,
     };
     use crate::error::ApiError;
 
@@ -1083,6 +1094,24 @@ mod tests {
         }
         let body = json!({"brandId": "x", "documents": [{"documentBase64": "eA=="}], "y": 1});
         assert_eq!(check(body).unwrap(), vec!["brandId"]);
+    }
+
+    /// `PUT …/documents` does not store `envelopeIdStamping`: it still
+    /// ignores and notes it, last of its list (spec §4).
+    #[test]
+    fn documents_still_note_envelope_id_stamping() {
+        let mut body = serde_json::Map::new();
+        for field in DOCUMENTS_IGNORED_FIELDS.iter().rev() {
+            body.insert((*field).to_owned(), json!("true"));
+        }
+        body.insert("documents".into(), json!([{"documentId": "1"}]));
+        let noted = check_documents(Value::Object(body)).unwrap();
+        assert_eq!(noted, DOCUMENTS_IGNORED_FIELDS.to_vec());
+        assert_eq!(noted.last(), Some(&"envelopeIdStamping"));
+        // A create and an update store it instead: neither notes it.
+        let body = json!({"envelopeIdStamping": "true"});
+        assert!(check(body.clone()).unwrap().is_empty());
+        assert!(check_update(body).unwrap().is_empty());
     }
 
     // The fields refused only when their value asks for something, written

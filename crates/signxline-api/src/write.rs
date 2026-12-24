@@ -1,10 +1,11 @@
 //! The one way an existing envelope is written (spec §8.1, §8.6, D-0137).
 //!
 //! [`write_envelope`] runs one transaction: it reads the envelope, its
-//! recipients, its documents and its custom fields as the caller may see them
-//! (spec §7.3, D-0130), lets a pure function decide on a [`Change`], and
-//! writes the envelope's row with a compare-and-set on its `version`, then
-//! what changes of its recipients, its documents and its custom fields, then
+//! recipients, its documents, its custom fields and its preparation state as
+//! the caller may see them (spec §7.3, D-0130), lets a pure function decide on
+//! a [`Change`], and writes the envelope's row with a compare-and-set on its
+//! `version`, then its `envelopeIdStamping` if it changes, then what changes
+//! of its recipients, its documents and its custom fields, then
 //! one audit event per effect, and commits. So two concurrent writes cannot
 //! both win, and the audit chain cannot fork.
 //!
@@ -36,7 +37,8 @@ use signxline_core::envelope::{
     Transition,
 };
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, Tx,
+    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopePrepRow, EnvelopeRow,
+    RecipientRow, Tx,
 };
 use time::OffsetDateTime;
 
@@ -132,6 +134,8 @@ pub(crate) struct Fresh {
     pub(crate) recipients: Vec<RecipientRow>,
     pub(crate) documents: Vec<DocumentRow>,
     pub(crate) custom_fields: Vec<CustomFieldRow>,
+    /// The envelope's preparation state (`envelopeIdStamping`, spec §4).
+    pub(crate) prep: EnvelopePrepRow,
 }
 
 impl Fresh {
@@ -169,11 +173,20 @@ impl Fresh {
             .custom_fields(account, &viewer, target.envelope_id)
             .await
             .map_err(store_error)?;
+        // Every envelope row holds its preparation state, but under READ
+        // COMMITTED a purge may commit after the envelope was read: then
+        // it is gone, as one the caller may not see is.
+        let prep = tx
+            .envelope_prep(account, &viewer, target.envelope_id)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
         Ok(Fresh {
             envelope,
             recipients,
             documents,
             custom_fields,
+            prep,
         })
     }
 
@@ -282,6 +295,8 @@ pub(crate) struct Change<T> {
     pub(crate) email_blurb: Option<String>,
     /// Sets the envelope's `transformPdfFields`; `false` leaves it.
     pub(crate) transform_pdf_fields: bool,
+    /// The new `envelopeIdStamping`, when it changes (spec §4).
+    pub(crate) envelope_id_stamping: Option<bool>,
     /// New recipients.
     pub(crate) recipients_added: Vec<RecipientRow>,
     /// Recipients whose own fields (name, email, ...) change, as they will
@@ -308,6 +323,7 @@ impl<T> Change<T> {
             email_subject: None,
             email_blurb: None,
             transform_pdf_fields: false,
+            envelope_id_stamping: None,
             recipients_added: Vec::new(),
             recipients_changed: Vec::new(),
             recipients_removed: Vec::new(),
@@ -325,6 +341,7 @@ impl<T> Change<T> {
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
+            envelope_id_stamping: self.envelope_id_stamping,
             recipients_added: self.recipients_added,
             recipients_changed: self.recipients_changed,
             recipients_removed: self.recipients_removed,
@@ -385,6 +402,16 @@ impl<T> Change<T> {
             row.transform_pdf_fields = true;
         }
         row
+    }
+
+    /// The envelope's preparation state after the change, if it differs from
+    /// `old`.
+    fn prep(&self, old: &EnvelopePrepRow) -> Option<EnvelopePrepRow> {
+        let stamping = self.envelope_id_stamping?;
+        (stamping != old.envelope_id_stamping).then(|| EnvelopePrepRow {
+            envelope_id_stamping: stamping,
+            ..old.clone()
+        })
     }
 
     /// The rows of the recipients this change writes: of the old ones those
@@ -509,8 +536,10 @@ where
     let change = f(&fresh)?;
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
+    let prep = change.prep(&fresh.prep);
     if change.events.is_empty() {
         if envelope != fresh.envelope
+            || prep.is_some()
             || recipients != RecipientWrites::default()
             || !change.recipients_removed.is_empty()
             || change.writes_items()
@@ -527,6 +556,13 @@ where
         .map_err(store_error)?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    if let Some(prep) = &prep {
+        let written = tx
+            .set_envelope_prep(account, &viewer, envelope_id, prep)
+            .await
+            .map_err(store_error)?;
+        done(written, "the preparation state was not written")?;
     }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
