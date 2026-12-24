@@ -7,40 +7,61 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context as _;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use signxline_api::ApiState;
+use signxline_api::render::Renderer;
+use signxline_api::{ApiState, BuildId};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::build_id::{build_id, build_id_of};
 use crate::config::{check_serve_config, dev_http};
+use crate::render::pool::{RenderPool, WorkerExe};
 use crate::worker::{JobHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
 const REQUEST_ID: &str = "x-request-id";
 
-/// The API's routes, with request IDs and request metrics: `/healthz` and
-/// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
-/// REST routes (`/restapi`) on the REST hosts only. Both use one OAuth
-/// state (its keys, clock, hosts, rate limits and scope log).
-pub fn router(app: Arc<App>) -> Router {
-    telemetry::metrics_handle();
-    let shared = Arc::new(oauth_state(&app));
-    let api_state = Arc::new(ApiState::new(
-        shared.clone(),
+/// What one process renders with (Plan 1.4b spec §10.4): its one render
+/// pool and its build ID. `serve` builds it once, after every check that
+/// can refuse and before it creates or binds anything.
+pub struct RenderSetup {
+    pub pool: Arc<RenderPool>,
+    pub build: BuildId,
+}
+
+/// The process's one REST state: one OAuth state (its keys, clock, hosts,
+/// rate limits and scope log), one [`IgnoredFieldLog`](signxline_api::IgnoredFieldLog),
+/// the setup's pool as its renderer and the setup's build.
+pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
+    let oauth = Arc::new(oauth_state(app));
+    let renderer: Arc<dyn Renderer> = setup.pool.clone();
+    Arc::new(ApiState::new(
+        oauth,
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
-    ));
-    let oauth = signxline_oauth::router(shared);
-    let api = signxline_api::router(api_state);
+        renderer,
+        setup.build.clone(),
+    ))
+}
+
+/// The API's routes, with request IDs and request metrics: `/healthz` and
+/// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
+/// REST routes (`/restapi`) on the REST hosts only. Both use the one OAuth
+/// state of `state` (`state.oauth`).
+pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
+    telemetry::metrics_handle();
+    let oauth = signxline_oauth::router(state.oauth.clone());
+    let api = signxline_api::router(state);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -49,6 +70,12 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(api)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
+}
+
+/// [`router_with`] on a new [`api_state`] of `app` and `setup`.
+pub fn router(app: Arc<App>, setup: &RenderSetup) -> Router {
+    let state = api_state(&app, setup);
+    router_with(app, state)
 }
 
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
@@ -145,9 +172,11 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// [`check_render`](crate::config::check_render) refuses and, outside
 /// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
-/// `server.tls` certificate or key that cannot be read, before it creates
-/// or binds anything. The API is
-/// served over TLS when `server.tls` is set, else as plain HTTP.
+/// `server.tls` certificate or key that cannot be read. After these checks,
+/// and still before it creates or binds anything, it reads the build ID
+/// and builds the one render pool of the process ([`RenderSetup`]); a build
+/// ID or a worker executable that cannot be read refuses the start too.
+/// The API is served over TLS when `server.tls` is set, else as plain HTTP.
 pub async fn serve(
     app: Arc<App>,
     role: ServeRole,
@@ -198,7 +227,8 @@ async fn run(
              (render.allow_unenforced_memory_limit is true)"
         );
     }
-    if role != ServeRole::Worker {
+    // The checks of the API roles. They return the TLS configuration.
+    let tls = if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         // A certificate or key that cannot be read stops start-up here,
         // with nothing made or bound yet (spec §8.1).
@@ -219,6 +249,18 @@ async fn run(
                 );
             }
         }
+        tls
+    } else {
+        None
+    };
+    // Every check that can refuse has passed, the `render` ranges that
+    // `RenderPool::new` trusts among them. Now the one render setup and the
+    // one REST state of this process (Plan 1.4b spec §10.4), before anything
+    // is made or bound. The API serves this state; the worker's jobs get the
+    // same one (Plan 1.4b Task 10).
+    let setup = render_setup(&app, role).await?;
+    let state = api_state(&app, &setup);
+    if role != ServeRole::Worker {
         // The first token signing key, before the API listens (spec §7.6).
         // API processes starting at once leave one key between them.
         signxline_oauth::TokenKeys::ensure_first(
@@ -241,7 +283,7 @@ async fn run(
             "serving"
         );
         let stop = shutdown.clone();
-        let api_router = router(app.clone());
+        let api_router = router_with(app.clone(), state.clone());
         match tls {
             Some(tls) => {
                 let limits = crate::tls::ConnLimits::from_config(&app.config.server);
@@ -289,6 +331,40 @@ async fn run(
     }
     signals.abort();
     result
+}
+
+/// The build ID, then the render pool with the slots of `role`. The ID is
+/// `app.build` when set, else the hash of `app.build_from` when set (tests
+/// only), else [`build_id`]: read on the blocking pool, as hashing the
+/// executable would stall the runtime's thread. An ID that cannot be read,
+/// or an executable for the workers that cannot be, refuses the start; the
+/// messages name no path.
+async fn render_setup(app: &App, role: ServeRole) -> anyhow::Result<RenderSetup> {
+    let build = match (&app.build, &app.build_from) {
+        (Some(build), _) => build.clone(),
+        (None, from) => {
+            let from = from.clone();
+            let read = tokio::task::spawn_blocking(move || match from {
+                Some(path) => build_id_of(&path),
+                None => build_id(),
+            })
+            .await
+            .map_err(|_| "the hashing stopped".to_owned())
+            .and_then(|read| read);
+            read.map_err(|why| {
+                anyhow::anyhow!("the build ID cannot be read ({why}); signxline does not start")
+            })?
+        }
+    };
+    let exe = WorkerExe::for_app(app.render_exe.as_deref())
+        .context("the render worker's executable cannot be found; signxline does not start")?;
+    let pool = RenderPool::new(
+        &app.config.render,
+        exe,
+        app.config.api.document_max_bytes,
+        role,
+    );
+    Ok(RenderSetup { pool, build })
 }
 
 async fn cancel_on_signal(shutdown: CancellationToken) {

@@ -9,11 +9,36 @@ use signxline_store::{Blobs, Store};
 use crate::config::ApiConfig;
 use crate::fields::IgnoredFieldLog;
 use crate::prepare::{HeaderCheck, Preparer};
+use crate::render::Renderer;
+
+/// What identifies the server binary in a document's preparation mark
+/// (Plan 1.4b spec §9.2): the SHA-256 of the running executable, in
+/// lower-case hex, as `apps/signxline` computes it at start. Tests use a
+/// fixed text. It holds nothing of a document, so `Debug` shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BuildId(String);
+
+impl BuildId {
+    pub fn new(id: impl Into<String>) -> BuildId {
+        BuildId(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for BuildId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// What the REST routes need. One state serves the whole process. The
 /// OAuth state is the one the OAuth router uses (its keys, clock, hosts and
 /// store); the extractors of Plan 1.2 read it as `state.oauth`. `Debug`
-/// shows the configuration only, nothing of the store, blobs or keys.
+/// shows the configuration and the build ID only, nothing of the store,
+/// blobs, keys or renderer.
 pub struct ApiState {
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
@@ -23,6 +48,10 @@ pub struct ApiState {
     pub preparer: Arc<dyn Preparer>,
     /// The ignored fields already logged in this process (D-0005).
     pub ignored: IgnoredFieldLog,
+    /// The render worker (Plan 1.4b spec §10, §11.1).
+    pub renderer: Arc<dyn Renderer>,
+    /// This binary's build (Plan 1.4b spec §9.2).
+    pub build: BuildId,
 }
 
 impl ApiState {
@@ -33,6 +62,8 @@ impl ApiState {
         store: Arc<dyn Store>,
         blobs: Blobs,
         config: ApiConfig,
+        renderer: Arc<dyn Renderer>,
+        build: BuildId,
     ) -> ApiState {
         ApiState {
             oauth,
@@ -41,6 +72,8 @@ impl ApiState {
             config,
             preparer: Arc::new(HeaderCheck),
             ignored: IgnoredFieldLog::default(),
+            renderer,
+            build,
         }
     }
 }
@@ -49,6 +82,7 @@ impl fmt::Debug for ApiState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiState")
             .field("config", &self.config)
+            .field("build", &self.build)
             .finish_non_exhaustive()
     }
 }

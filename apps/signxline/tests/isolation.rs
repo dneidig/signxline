@@ -40,10 +40,11 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use signxline::App;
+use signxline::render::pool::{RenderPool, WorkerExe};
 use signxline::server::oauth_state;
+use signxline::{App, ServeRole};
 use signxline_api::routes::ACCOUNT_PREFIX;
-use signxline_api::{ApiError, ApiState, Operation, ROUTES};
+use signxline_api::{ApiError, ApiState, BuildId, Operation, ROUTES};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
@@ -1071,11 +1072,19 @@ async fn api_env() -> ApiEnv {
             .unwrap()
     );
     let state = Arc::new(state);
+    let pool = RenderPool::new(
+        &app.config.render,
+        WorkerExe::given(common::EXE),
+        app.config.api.document_max_bytes,
+        ServeRole::All,
+    );
     let api = Arc::new(ApiState::new(
         state.clone(),
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
+        pool,
+        BuildId::new(common::TEST_BUILD),
     ));
     let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     let http = signxline_oauth::router(state.clone())

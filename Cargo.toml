@@ -37,7 +37,10 @@ argon2 = "0.6"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a float parses back to the same bits it was written
+# from. Without it a render worker's reply (JSON over a pipe) can move an
+# anchor box by one bit (Plan 1.4b Task 9a, `render_parity`).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1"
 serde_norway = "0.9"
 figment = { version = "0.10", features = ["yaml", "env"] }
@@ -69,3 +72,9 @@ lopdf = { version = "0.47", default-features = false }
 tempfile = "3"
 assert_cmd = "2"
 tracing-test = "0.2"
+
+# The build ID hashes the whole executable once at start (Plan 1.4b Task
+# 9a): unoptimised, SHA-256 of a debug binary took 45 s on the build
+# machine.
+[profile.dev.package.sha2]
+opt-level = 3

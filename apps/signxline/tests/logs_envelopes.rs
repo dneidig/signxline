@@ -322,7 +322,7 @@ async fn create_logs_no_document_or_code() {
 
     // The full API router, as `serve` runs it, from one client address.
     let peer = SocketAddr::from(([127, 0, 0, 1], 40000));
-    let http = router(app.clone()).layer(MockConnectInfo(peer));
+    let http = router(app.clone(), &common::render_setup()).layer(MockConnectInfo(peer));
 
     // A `signature` token from the JWT grant.
     let iat = OffsetDateTime::now_utc().unix_timestamp();

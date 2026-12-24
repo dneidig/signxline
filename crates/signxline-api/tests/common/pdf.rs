@@ -498,6 +498,70 @@ pub fn empty_pages(count: usize, media_box: [f64; 4]) -> Vec<u8> {
     Doc::new(vec![Page::empty(media_box); count]).build()
 }
 
+/// Page 1 Letter with `Sign /sn1/ here`, page 2 Letter turned by 90
+/// degrees with `/sn1/`, each in Helvetica 12 at 72, 720 (Plan 1.4b Tasks
+/// 9a and 9c).
+pub fn two_pages() -> Vec<u8> {
+    pdf(&[
+        Page::with_text("Sign /sn1/ here"),
+        Page::with_text("/sn1/").rotate(90),
+    ])
+}
+
+/// The default page with one form field of each kind: a text field, a
+/// multi-line text field, a check box, a radio group of two buttons, a
+/// combo box, a list box, a push button and an unsigned signature field
+/// (Plan 1.4b Tasks 9a and 9c).
+pub fn form_pdf() -> Vec<u8> {
+    Doc::new(vec![Page::default()])
+        .field(text_field(
+            "name",
+            1,
+            [72.0, 600.0, 272.0, 620.0],
+            Some("Ada"),
+        ))
+        .field(multiline_field(
+            "notes",
+            1,
+            [300.0, 560.0, 500.0, 620.0],
+            Some("First line"),
+            Some(200),
+        ))
+        .field(check_box("agree", 1, [72.0, 560.0, 86.0, 574.0], true))
+        .field(radio_group(
+            "pick",
+            &[
+                (1, [72.0, 520.0, 86.0, 534.0], "a"),
+                (1, [100.0, 520.0, 114.0, 534.0], "b"),
+            ],
+            Some("b"),
+        ))
+        .field(choice_field(
+            "color",
+            1,
+            [72.0, 480.0, 172.0, 500.0],
+            &[("r", "Red"), ("g", "Green")],
+            Some("g"),
+            true,
+        ))
+        .field(choice_field(
+            "size",
+            1,
+            [300.0, 440.0, 400.0, 500.0],
+            &[("s", "Small"), ("l", "Large")],
+            Some("s"),
+            false,
+        ))
+        .field(push_button("reset", 1, [72.0, 400.0, 172.0, 420.0]))
+        .field(signature_field(
+            "sign",
+            1,
+            [72.0, 320.0, 272.0, 370.0],
+            false,
+        ))
+        .build()
+}
+
 // ------------------------------------------------------------------ writer
 
 /// Objects by number from 1.

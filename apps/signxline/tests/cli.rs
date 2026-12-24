@@ -959,11 +959,11 @@ async fn serve_refuses_config_before_first_key() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     config.server.listen = port.local_addr().unwrap();
     config.server.mode = signxline::config::Mode::Prod;
-    let app = std::sync::Arc::new(
-        signxline::bootstrap(config, signxline::Boot::Migrate)
-            .await
-            .unwrap(),
-    );
+    let mut app = signxline::bootstrap(config, signxline::Boot::Migrate)
+        .await
+        .unwrap();
+    common::set_render_for_tests(&mut app);
+    let app = std::sync::Arc::new(app);
     for role in [signxline::ServeRole::All, signxline::ServeRole::Api] {
         let err = signxline::server::serve(
             app.clone(),

@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use signxline_api::BuildId;
 use signxline_core::{KeyRing, MasterKey};
 use signxline_store::{BlobError, Blobs, SchemaState, Store, StoreError, store_from_url};
 
@@ -22,6 +23,15 @@ pub struct App {
     /// `signxline` binary, before the `App` goes into its `Arc`, as a test
     /// binary is not `signxline`.
     pub render_exe: Option<PathBuf>,
+    /// The build ID, used as given. `None` (what [`bootstrap`] sets) makes
+    /// `serve` compute it from the running executable
+    /// ([`build_id`](crate::build_id::build_id), Plan 1.4b spec §9.2).
+    /// Tests set it, as hashing a test binary would only cost time.
+    pub build: Option<BuildId>,
+    /// For tests only: when `build` is `None`, the build ID is the hash of
+    /// this file instead of the running executable's.
+    #[doc(hidden)]
+    pub build_from: Option<PathBuf>,
 }
 
 /// What start-up does to the database schema.
@@ -154,5 +164,7 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         blobs,
         keys,
         render_exe: None,
+        build: None,
+        build_from: None,
     })
 }

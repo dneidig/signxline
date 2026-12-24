@@ -9,7 +9,8 @@
 //! documents, custom fields and audit events (spec §8.2, §8.3, §8.6), and
 //! the account's consumer disclosure (spec §8.7). It depends on
 //! `signxline-core`, `signxline-store` and `signxline-oauth`, never on
-//! `apps/signxline` or `signxline-pdf`.
+//! `apps/signxline` or `signxline-pdf` (its tests use `signxline-pdf` and
+//! `png` for an in-process renderer, as dev-dependencies only).
 
 pub mod account;
 pub mod audit;
@@ -42,4 +43,4 @@ pub use guard::{Caller, CallerRejection};
 pub use json::{ApiJson, de_str_or_bool, de_str_or_num};
 pub use prepare::{HeaderCheck, PageSize, Prepared, PreparedInput, Preparer};
 pub use routes::{Operation, ROUTES, router};
-pub use state::ApiState;
+pub use state::{ApiState, BuildId};

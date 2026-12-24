@@ -5,10 +5,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use signxline::config::{Config, HostsConfig, Mode};
-use signxline::{App, Boot, bootstrap};
+use signxline::config::{Config, HostsConfig, Mode, RenderConfig};
+use signxline::render::pool::{RenderPool, WorkerExe};
+use signxline::server::RenderSetup;
+use signxline::{App, Boot, ServeRole, bootstrap};
+use signxline_api::{ApiConfig, BuildId};
 use signxline_core::{MasterKey, Secret};
 use signxline_store::BlobConfig;
+
+/// The `signxline` binary: the running executable of a test is the test
+/// binary, which is not `signxline`.
+pub const EXE: &str = env!("CARGO_BIN_EXE_signxline");
+
+/// The build the tests' apps and render setups use, so that no test hashes
+/// a test binary.
+pub const TEST_BUILD: &str = "test-build-1";
 
 /// A configuration that `serve` accepts: `dev` mode, both listeners on
 /// loopback with a port the system picks, and the dev hosts.
@@ -36,10 +47,32 @@ pub fn config(dir: &Path) -> Config {
     c
 }
 
-/// A migrated app whose render pool starts the `signxline` binary: the
-/// running executable of a test is the test binary.
+/// Makes `app`'s render pool start the `signxline` binary, and gives it the
+/// build [`TEST_BUILD`]. Call it before the `App` goes into its `Arc`.
+pub fn set_render_for_tests(app: &mut App) {
+    app.render_exe = Some(PathBuf::from(EXE));
+    app.build = Some(BuildId::new(TEST_BUILD));
+}
+
+/// A migrated app whose render pool starts the `signxline` binary, with the
+/// build [`TEST_BUILD`] ([`set_render_for_tests`]).
 pub async fn app(dir: &Path) -> Arc<App> {
     let mut app = bootstrap(config(dir), Boot::Migrate).await.unwrap();
-    app.render_exe = Some(PathBuf::from(env!("CARGO_BIN_EXE_signxline")));
+    set_render_for_tests(&mut app);
     Arc::new(app)
+}
+
+/// A render setup whose pool starts the `signxline` binary with the slots
+/// of every role, under the default `render` and `api` limits, and the
+/// build [`TEST_BUILD`]. Call it inside a Tokio runtime.
+pub fn render_setup() -> RenderSetup {
+    RenderSetup {
+        pool: RenderPool::new(
+            &RenderConfig::default(),
+            WorkerExe::given(EXE),
+            ApiConfig::default().document_max_bytes,
+            ServeRole::All,
+        ),
+        build: BuildId::new(TEST_BUILD),
+    }
 }

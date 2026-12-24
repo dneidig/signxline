@@ -24,6 +24,10 @@ tracing.workspace = true
 [dev-dependencies]
 # The contract checker, in tests only (plan 1.3, "Global Constraints").
 signxline-apitool.workspace = true
+# The in-process renderer of the tests (`tests/common/renderer.rs`), which
+# runs the app's `render/convert.rs` (plan 1.4b, "Global Constraints").
+signxline-pdf.workspace = true
+png.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 # FaultStore spells the Tx methods that take a `Uuid` (tests/common).

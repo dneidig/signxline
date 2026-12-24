@@ -13,8 +13,20 @@
 //! them. It also records every job enqueued through it
 //! ([`Faults::enqueued`]). `Env::store` is the real store, for the test's own
 //! reads.
+//!
+//! The REST state's renderer is a [`renderer::LocalRenderer`], which runs
+//! the render worker's calls in this process, and its build is
+//! [`TEST_BUILD`].
 
 #![allow(dead_code)]
+
+/// The conversions and the call runner of the render worker, compiled here
+/// too, so that [`renderer::LocalRenderer`] runs the calls as the child
+/// does (Plan 1.4b Task 7).
+#[path = "../../../../apps/signxline/src/render/convert.rs"]
+pub mod convert;
+pub mod pdf;
+pub mod renderer;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
@@ -31,7 +43,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use signxline_api::{ApiConfig, ApiState, Preparer, router};
+use signxline_api::{ApiConfig, ApiState, BuildId, Preparer, router};
 use signxline_apitool::Contract;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
@@ -97,7 +109,12 @@ pub struct Env {
     pub blob_dir: PathBuf,
     /// The hooks of the REST state's [`FaultStore`].
     pub faults: Arc<Faults>,
+    /// The REST state's renderer, with its log of requests.
+    pub renderer: Arc<renderer::LocalRenderer>,
 }
+
+/// The build of the REST state in tests.
+pub const TEST_BUILD: &str = "test-build-1";
 
 /// The environment with the default `api` configuration.
 pub async fn env() -> Env {
@@ -108,7 +125,17 @@ pub async fn env_with(config: ApiConfig) -> Env {
     env_full(config, None).await
 }
 
-/// The environment with `config`, and `preparer` in place of the default
+/// The environment for the tests of Plan 1.4b that read PDFs: the default
+/// `api` configuration, a [`renderer::LocalRenderer`] and the build
+/// [`TEST_BUILD`], with the preparer `ApiState::new` sets. Until Task 9c
+/// that is the same as [`env`]; from then on [`env`] keeps
+/// [`signxline_api::HeaderCheck`] and this one the worker's preparer.
+pub async fn env_pdf() -> Env {
+    env_full(ApiConfig::default(), None).await
+}
+
+/// The environment with `config`, a [`renderer::LocalRenderer`], the build
+/// [`TEST_BUILD`], and `preparer` in place of the default
 /// [`signxline_api::HeaderCheck`] when given.
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
     let dir = tempfile::tempdir().unwrap();
@@ -153,7 +180,15 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         inner: store.clone(),
         faults: faults.clone(),
     });
-    let mut state = ApiState::new(oauth.clone(), api_store, blobs, config);
+    let renderer = renderer::LocalRenderer::new();
+    let mut state = ApiState::new(
+        oauth.clone(),
+        api_store,
+        blobs,
+        config,
+        renderer.clone(),
+        BuildId::new(TEST_BUILD),
+    );
     if let Some(preparer) = preparer {
         state.preparer = preparer;
     }
@@ -182,6 +217,7 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         sender_a,
         blob_dir,
         faults,
+        renderer,
     }
 }
 
