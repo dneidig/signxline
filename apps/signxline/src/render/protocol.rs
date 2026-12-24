@@ -107,6 +107,9 @@ pub enum FrameError {
     OverCap {
         len: u64,
     },
+    /// A known tag where the caller required the other one; checked before
+    /// the length, so the frame's cap does not decide its outcome.
+    UnexpectedTag(u8),
     Io(io::Error),
 }
 
@@ -117,6 +120,7 @@ impl fmt::Display for FrameError {
             FrameError::Truncated => f.write_str("the stream ended inside a frame"),
             FrameError::UnknownTag(tag) => write!(f, "unknown frame tag {tag}"),
             FrameError::OverCap { len } => write!(f, "a frame of {len} bytes passes its cap"),
+            FrameError::UnexpectedTag(tag) => write!(f, "frame tag {tag} where another was due"),
             FrameError::Io(e) => write!(f, "frame I/O: {e}"),
         }
     }
@@ -151,13 +155,21 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin>(
 }
 
 /// The tag and length of a header of `filled` bytes, or why it is none.
-fn parse_header(header: &[u8; 5], filled: usize, cap: u64) -> Result<(u8, u64), FrameError> {
+fn parse_header(
+    header: &[u8; 5],
+    filled: usize,
+    cap: u64,
+    expected: Option<u8>,
+) -> Result<(u8, u64), FrameError> {
     if filled == 0 {
         return Err(FrameError::Closed);
     }
     let tag = header[0];
     if tag != TAG_JSON && tag != TAG_BYTES {
         return Err(FrameError::UnknownTag(tag));
+    }
+    if expected.is_some_and(|expected| expected != tag) {
+        return Err(FrameError::UnexpectedTag(tag));
     }
     if filled < header.len() {
         return Err(FrameError::Truncated);
@@ -193,7 +205,7 @@ pub fn read_frame_sync(reader: &mut impl Read, cap: u64) -> Result<Frame, FrameE
             Err(e) => return Err(FrameError::Io(e)),
         }
     }
-    let (tag, len) = parse_header(&header, filled, cap)?;
+    let (tag, len) = parse_header(&header, filled, cap, None)?;
     let mut body = Vec::new();
     Read::read_to_end(&mut Read::take(reader, len), &mut body).map_err(FrameError::Io)?;
     if body.len() as u64 != len {
@@ -208,6 +220,25 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     cap: u64,
 ) -> Result<Frame, FrameError> {
+    read_frame_inner(reader, cap, None).await
+}
+
+/// [`read_frame`] for a frame that must carry `tag`: a frame with the
+/// other known tag is `UnexpectedTag` before its length is compared with
+/// the cap (the parent, inside an image window, Plan 1.4b spec §10.2).
+pub async fn read_frame_tagged<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: u64,
+    tag: u8,
+) -> Result<Frame, FrameError> {
+    read_frame_inner(reader, cap, Some(tag)).await
+}
+
+async fn read_frame_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: u64,
+    expected: Option<u8>,
+) -> Result<Frame, FrameError> {
     let mut header = [0; 5];
     let mut filled = 0;
     while filled < header.len() {
@@ -218,7 +249,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
             Err(e) => return Err(FrameError::Io(e)),
         }
     }
-    let (tag, len) = parse_header(&header, filled, cap)?;
+    let (tag, len) = parse_header(&header, filled, cap, expected)?;
     let mut body = Vec::new();
     AsyncReadExt::read_to_end(&mut AsyncReadExt::take(reader, len), &mut body)
         .await

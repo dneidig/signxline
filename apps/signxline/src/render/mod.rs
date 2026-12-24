@@ -7,7 +7,11 @@
 //! - [`child`]: the child's guards, limits and loop.
 //! - [`convert`]: the conversions and the call runner the child and the
 //!   in-process test renderer share.
+//! - [`pool`]: the parent's `RenderPool`, its slots, limits and outcomes.
+//! - [`config`]: the `render` section of the configuration.
 
 pub mod child;
+pub mod config;
 pub mod convert;
+pub mod pool;
 pub mod protocol;

@@ -1,6 +1,7 @@
 //! Start-up: the master key, the store and its schema checks, the blobs.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use signxline_core::{KeyRing, MasterKey};
@@ -14,6 +15,13 @@ pub struct App {
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
     pub keys: KeyRing,
+    /// The executable the render pool starts its children from, used as
+    /// given with no identity check (`WorkerExe::given`). `None` (what
+    /// [`bootstrap`] sets) starts the running executable
+    /// (`WorkerExe::running`, Plan 1.4b spec §10.1). Tests set it to the
+    /// `signxline` binary, before the `App` goes into its `Arc`, as a test
+    /// binary is not `signxline`.
+    pub render_exe: Option<PathBuf>,
 }
 
 /// What start-up does to the database schema.
@@ -145,5 +153,6 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
         store,
         blobs,
         keys,
+        render_exe: None,
     })
 }

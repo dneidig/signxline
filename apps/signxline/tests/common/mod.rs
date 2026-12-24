@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use signxline::config::{Config, HostsConfig, Mode};
@@ -27,9 +27,19 @@ pub fn config(dir: &Path) -> Config {
         path: dir.join("blobs"),
     };
     c.crypto.master_key = Some(Secret(MasterKey::generate().to_base64()));
+    // Outside Linux the render worker's memory limit is not enforced, and
+    // `serve` refuses to start unless this says so on purpose (Plan 1.4b
+    // spec §10.5). On Linux the test configs leave it unset.
+    if cfg!(not(target_os = "linux")) {
+        c.render.allow_unenforced_memory_limit = true;
+    }
     c
 }
 
+/// A migrated app whose render pool starts the `signxline` binary: the
+/// running executable of a test is the test binary.
 pub async fn app(dir: &Path) -> Arc<App> {
-    Arc::new(bootstrap(config(dir), Boot::Migrate).await.unwrap())
+    let mut app = bootstrap(config(dir), Boot::Migrate).await.unwrap();
+    app.render_exe = Some(PathBuf::from(env!("CARGO_BIN_EXE_signxline")));
+    Arc::new(app)
 }

@@ -141,7 +141,9 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
 /// any role it first refuses `api` ranges that
-/// [`check_api`](crate::config::check_api) refuses; with role `api` or
+/// [`check_api`](crate::config::check_api) refuses, `render` ranges that
+/// [`check_render`](crate::config::check_render) refuses and, outside
+/// Linux, a `render.allow_unenforced_memory_limit` that is not `true`; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read, before it creates
 /// or binds anything. The API is
@@ -177,8 +179,25 @@ async fn run(
     listeners: Option<(TcpListener, TcpListener)>,
 ) -> anyhow::Result<()> {
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
-    // Every role: the worker's jobs read `api` too.
+    // Every role: the worker's jobs read `api` too, and every role starts
+    // render children.
     crate::config::check_api(&app.config.api)?;
+    crate::config::check_render(&app.config.render)?;
+    // Outside Linux the children's memory limit is not enforced (Plan 1.4b
+    // spec §10.5): start only when the configuration says so on purpose.
+    // On Linux the setting changes nothing.
+    if !cfg!(target_os = "linux") {
+        if !app.config.render.allow_unenforced_memory_limit {
+            anyhow::bail!(
+                "the render worker's memory limit is not enforced on this system; set \
+                 render.allow_unenforced_memory_limit to true to start anyway"
+            );
+        }
+        tracing::warn!(
+            "the render worker's memory limit is not enforced on this system \
+             (render.allow_unenforced_memory_limit is true)"
+        );
+    }
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         // A certificate or key that cannot be read stops start-up here,
