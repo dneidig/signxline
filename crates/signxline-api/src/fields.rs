@@ -28,6 +28,11 @@
 //!   order is: `envelopeId`, `envelopeDocuments`, [`ASKED_TOP`], [`ASKED_ON_DOCUMENT`] on the items
 //!   of `documents`, then [`ASKED_ON_RECIPIENT`] on the same recipients as
 //!   above (its last [`ASKED_SIGNER_ONLY`] on a signer only).
+//! - After all of those (Plan 1.4b spec §4), on the items of
+//!   `documents` of a create and of `PUT …/documents`: `tabs` that hold a
+//!   tab, naming `tabs`, then an `applyAnchorTabs` other than absent, `null`,
+//!   `true` or `"true"` in any case, naming `applyAnchorTabs`. A signer's own
+//!   `tabs` are read by [`crate::tabs`].
 //! - A documented field outside sub-project 1 that changes only presentation
 //!   or notification ([`IGNORED_FIELDS`]; `eventNotification` until 1.7;
 //!   `envelopeIdStamping` on `PUT …/documents` only, as 1.4b stores it on
@@ -224,7 +229,10 @@ pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "do
 /// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DefinitionProbe = parse_json(body)?;
-    if let Some(field) = probe.refused() {
+    let refused = probe
+        .refused()
+        .or_else(|| later_on_documents(probe.documents.as_deref()));
+    if let Some(field) = refused {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(probe.ignored())
@@ -304,6 +312,7 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
         .or_else(|| first([probe.envelope_documents], ["envelopeDocuments"]))
         .or_else(|| first(asked, ASKED_TOP))
         .or_else(|| asked_on_documents(probe.documents.as_deref()))
+        .or_else(|| later_on_documents(probe.documents.as_deref()))
     {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
@@ -651,6 +660,12 @@ impl RecipientProbe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentProbe {
+    /// `tabs` that hold a tab ([`tabs_asks`]).
+    #[serde(default, deserialize_with = "tabs_asks")]
+    tabs: bool,
+    /// `applyAnchorTabs` other than absent, `null`, `true` or `"true"`.
+    #[serde(default, deserialize_with = "refused_unless_true")]
+    apply_anchor_tabs: bool,
     #[serde(default, deserialize_with = "asks")]
     doc_gen_form_fields: bool,
     #[serde(default, deserialize_with = "asks")]
@@ -797,6 +812,156 @@ fn asked_on_documents(documents: Option<&[DocumentItem]>) -> Option<&'static str
         add(&mut on_any, asked);
     }
     first(on_any, ASKED_ON_DOCUMENT)
+}
+
+/// The refusals on `documents` that come after every other one (Plan 1.4b
+/// spec §4): a document's `tabs` that hold a tab, naming `tabs`,
+/// then an `applyAnchorTabs` that is not true, naming it.
+// READING: the spec names these two for `POST /envelopes` (and
+// `applyAnchorTabs` for `PUT …/documents` too); `documents[].tabs` is
+// refused on `PUT …/documents` as well, as leaving it out would change what
+// is signed there just the same (fail closed).
+fn later_on_documents(documents: Option<&[DocumentItem]>) -> Option<&'static str> {
+    let documents = documents.unwrap_or_default();
+    if documents.iter().any(|DocumentItem(d)| d.tabs) {
+        return Some("tabs");
+    }
+    if documents.iter().any(|DocumentItem(d)| d.apply_anchor_tabs) {
+        return Some("applyAnchorTabs");
+    }
+    None
+}
+
+/// Whether a document's `tabs` hold a tab: an object one of whose lists
+/// asks for something as [`Asks`] reads it (a list with an item, `true`, a
+/// string that is not blank or `false` …). `null`, and an object whose
+/// every value asks for nothing (`{}`, `{"signHereTabs": []}`), hold none.
+/// Any other value asks, as [`Asks`] reads it.
+fn tabs_asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(TabsAsks)
+}
+
+struct TabsAsks;
+
+/// One value of a `tabs` object, read as [`Asks`] reads it.
+struct AsksValue(bool);
+
+impl<'de> Deserialize<'de> for AsksValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        asks(deserializer).map(AsksValue)
+    }
+}
+
+impl<'de> Visitor<'de> for TabsAsks {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+        Asks { neutral: None }.visit_bool(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        Asks { neutral: None }.visit_str(v)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+        Asks { neutral: None }.visit_seq(seq)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut asks = false;
+        while let Some((_, AsksValue(value))) = map.next_entry::<IgnoredAny, AsksValue>()? {
+            asks |= value;
+        }
+        Ok(asks)
+    }
+}
+
+/// `applyAnchorTabs` (Plan 1.4b spec §4): absent, `null`, `true` and
+/// `"true"` in any ASCII case ask for nothing; every other value is refused.
+// READING: `null` is read as absent, as everywhere in a request body; a
+// string with white space around `true` is refused (fail closed).
+fn refused_unless_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(UnlessTrue)
+}
+
+struct UnlessTrue;
+
+impl<'de> Visitor<'de> for UnlessTrue {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+        Ok(!v)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        Ok(!v.eq_ignore_ascii_case("true"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(true)
+    }
 }
 
 /// Sets each flag of `any` that is set in `found`.
@@ -1372,6 +1537,68 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// Plan 1.4b spec §4: a document's `tabs` that hold a tab, then
+    /// an `applyAnchorTabs` that is not true, after every other refusal, on
+    /// a create and on `PUT …/documents`.
+    #[test]
+    fn document_tabs_and_apply_anchor_tabs_come_last() {
+        let docs = |doc: Value| json!({"documents": [{"documentId": "1"}, doc]});
+        for value in [
+            json!({"textTabs": [{}]}),
+            json!({"signHereTabs": [], "zipTabs": [{"x": 1}]}),
+            json!({"x": true}),
+            json!("x"),
+            json!([1]),
+        ] {
+            let body = docs(json!({ "tabs": value }));
+            assert_eq!(check(body.clone()).unwrap_err(), refused("tabs"), "{body}");
+            assert_eq!(check_documents(body).unwrap_err(), refused("tabs"));
+        }
+        for value in [
+            Value::Null,
+            json!({}),
+            json!({"signHereTabs": [], "textTabs": null}),
+            json!([]),
+        ] {
+            let body = docs(json!({ "tabs": value }));
+            assert_eq!(check(body.clone()), Ok(vec![]), "{body}");
+            assert_eq!(check_documents(body), Ok(vec![]));
+        }
+        for value in [
+            json!(false),
+            json!("false"),
+            json!("FALSE"),
+            json!("x"),
+            json!(" true "),
+            json!(1),
+            json!([]),
+            json!({}),
+        ] {
+            let body = docs(json!({ "applyAnchorTabs": value }));
+            let refused = refused("applyAnchorTabs");
+            assert_eq!(check(body.clone()).unwrap_err(), refused, "{body}");
+            assert_eq!(check_documents(body).unwrap_err(), refused);
+        }
+        for value in [json!(true), json!("true"), json!("True"), Value::Null] {
+            let body = docs(json!({ "applyAnchorTabs": value }));
+            assert_eq!(check(body.clone()), Ok(vec![]), "{body}");
+            assert_eq!(check_documents(body), Ok(vec![]));
+        }
+        // Every refusal of today comes first.
+        let body = json!({
+            "documents": [{"tabs": {"textTabs": [{}]}, "applyAnchorTabs": false}],
+            "recipients": {"signers": [{"deliveryMethod": "SMS"}]},
+        });
+        assert_eq!(check(body).unwrap_err(), refused("deliveryMethod"));
+        let body = json!({"documents": [{"remoteUrl": "x", "tabs": {"textTabs": [{}]}}]});
+        assert_eq!(check(body.clone()).unwrap_err(), refused("remoteUrl"));
+        assert_eq!(check_documents(body).unwrap_err(), refused("remoteUrl"));
+        // `tabs` before `applyAnchorTabs`, on whichever document.
+        let body = json!({"documents": [{"applyAnchorTabs": false}, {"tabs": {"textTabs": [{}]}}]});
+        assert_eq!(check(body.clone()).unwrap_err(), refused("tabs"));
+        assert_eq!(check_documents(body).unwrap_err(), refused("tabs"));
     }
 
     /// Lead 2 of the Task 6 review, for the probe's own types.

@@ -34,6 +34,7 @@ pub mod recipients;
 pub mod render;
 pub mod routes;
 pub mod state;
+pub mod tabs;
 mod write;
 
 pub use config::ApiConfig;

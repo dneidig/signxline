@@ -346,6 +346,11 @@ fn listed(e: &ApiError) {
         | ApiError::UnsupportedFileType
         | ApiError::RequestTooLarge
         | ApiError::NotImplementedInThisRelease { .. }
+        | ApiError::AnchorTagProcessingFailure { .. }
+        | ApiError::PageImageNotFound
+        | ApiError::AnchorTabStringNotFound { .. }
+        | ApiError::TabDoesNotExist { .. }
+        | ApiError::InvalidParameterAt { .. }
         | ApiError::Internal => {}
     }
 }
@@ -493,10 +498,35 @@ async fn error_codes_listed() {
             "NOT_IMPLEMENTED_IN_THIS_RELEASE",
             bad,
         ),
+        (
+            ApiError::AnchorTagProcessingFailure { document_id: 2 },
+            "ANCHOR_TAG_PROCESSING_FAILURE",
+            bad,
+        ),
+        (ApiError::PageImageNotFound, "PAGE_IMAGE_NOT_FOUND", bad),
+        (
+            ApiError::AnchorTabStringNotFound { document_id: 1 },
+            "ANCHOR_TAB_STRING_NOT_FOUND",
+            bad,
+        ),
+        (
+            ApiError::TabDoesNotExist {
+                path: "textTabs[2]".to_owned(),
+            },
+            "TAB_DOES_NOT_EXIST",
+            bad,
+        ),
+        (
+            ApiError::InvalidParameterAt {
+                path: "radioGroupTabs[0].value".to_owned(),
+            },
+            "INVALID_REQUEST_PARAMETER",
+            bad,
+        ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 25);
-    assert_eq!(distinct.len(), 25);
+    assert_eq!(ALL_CODES.len(), 29);
+    assert_eq!(distinct.len(), 29);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

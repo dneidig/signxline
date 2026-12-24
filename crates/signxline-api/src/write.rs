@@ -7,7 +7,10 @@
 //! `version`, then its `envelopeIdStamping` if it changes, then what changes
 //! of its recipients, its documents and its custom fields, then
 //! one audit event per effect, and commits. So two concurrent writes cannot
-//! both win, and the audit chain cannot fork.
+//! both win, and the audit chain cannot fork. [`write_envelope_with`] also
+//! reads, in the same transaction, the envelope's tabs, anchor sources and
+//! stored pages ([`Held`], Plan 1.4b Task 9b), and writes the tabs and
+//! sources a change adds after its custom fields.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
 //! locks the envelope's row ahead of its children's, the order the purge
@@ -36,9 +39,10 @@ use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
 };
+use signxline_core::geometry::PageBox;
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopePrepRow, EnvelopeRow,
-    RecipientRow, Tx,
+    AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopePrepRow,
+    EnvelopeRow, RecipientRow, TabFilter, TabRow, Tx,
 };
 use time::OffsetDateTime;
 
@@ -47,6 +51,7 @@ use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::intake;
 use crate::state::ApiState;
+use crate::tabs::{ADD_TABS_ACTION, TabWrites};
 
 /// How often a write is run at most. A write loses only to one that won, so
 /// this many writes of one envelope at the same time all succeed.
@@ -261,6 +266,63 @@ impl Fresh {
     }
 }
 
+/// The envelope's tabs and anchor sources, every one, and the stored pages
+/// of its documents (those that have any), read in the transaction of the
+/// write after [`Fresh::read`], with the same account and `Viewer`. Empty
+/// for a write that does not ask for them.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    pub(crate) tabs: Vec<TabRow>,
+    pub(crate) sources: Vec<AnchorSourceRow>,
+    pub(crate) pages: BTreeMap<u32, Vec<PageBox>>,
+}
+
+impl Held {
+    /// Reads what `fresh` holds of tabs in `tx`.
+    pub(crate) async fn read(
+        tx: &mut (dyn Tx + '_),
+        target: &Target<'_>,
+        fresh: &Fresh,
+    ) -> Result<Held, ApiError> {
+        let account = target.caller.account.id;
+        let viewer = target.caller.viewer;
+        let envelope_id = target.envelope_id;
+        let tabs = tx
+            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .await
+            .map_err(store_error)?;
+        let sources = tx
+            .anchor_sources(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let mut pages = BTreeMap::new();
+        for doc in &fresh.documents {
+            let rows = tx
+                .pages(account, &viewer, envelope_id, doc.document_id)
+                .await
+                .map_err(store_error)?;
+            if rows.is_empty() {
+                continue;
+            }
+            let boxes = rows
+                .iter()
+                .map(|p| PageBox {
+                    number: p.page,
+                    width: p.width,
+                    height: p.height,
+                    rotation: p.rotation,
+                })
+                .collect();
+            pages.insert(doc.document_id, boxes);
+        }
+        Ok(Held {
+            tabs,
+            sources,
+            pages,
+        })
+    }
+}
+
 /// One write of a document's row.
 pub(crate) enum DocumentWrite {
     /// Replaces the document with the row's ID if the envelope has one, else
@@ -308,6 +370,9 @@ pub(crate) struct Change<T> {
     pub(crate) documents: Vec<DocumentWrite>,
     /// The writes of custom fields, in order.
     pub(crate) custom_fields: Vec<CustomFieldWrite>,
+    /// The tabs and anchor sources added, in order (a radio group before
+    /// its radios), written after the custom fields.
+    pub(crate) tabs: TabWrites,
     /// What [`write_envelope`] returns once the change is committed.
     pub(crate) value: T,
 }
@@ -329,6 +394,7 @@ impl<T> Change<T> {
             recipients_removed: Vec::new(),
             documents: Vec::new(),
             custom_fields: Vec::new(),
+            tabs: TabWrites::default(),
             value,
         }
     }
@@ -347,6 +413,7 @@ impl<T> Change<T> {
             recipients_removed: self.recipients_removed,
             documents: self.documents,
             custom_fields: self.custom_fields,
+            tabs: self.tabs,
             value,
         }
     }
@@ -368,10 +435,22 @@ impl<T> Change<T> {
             .push((audit_effect(action, details), self.state.status));
     }
 
-    /// Whether anything of the envelope's documents or custom fields is
-    /// written.
+    /// Adds the tabs `writes` adds to the recipient `holder`, with their
+    /// audit event (by `tabId` and type only, spec §5.7). Nothing for none.
+    pub(crate) fn add_tabs(&mut self, holder: u32, writes: TabWrites) {
+        if writes.is_empty() {
+            return;
+        }
+        let details = writes.audit_details(holder);
+        self.events
+            .push((audit_effect(ADD_TABS_ACTION, details), self.state.status));
+        self.tabs.extend(writes);
+    }
+
+    /// Whether anything of the envelope's documents, custom fields or tabs
+    /// is written.
     fn writes_items(&self) -> bool {
-        !self.documents.is_empty() || !self.custom_fields.is_empty()
+        !self.documents.is_empty() || !self.custom_fields.is_empty() || !self.tabs.is_empty()
     }
 
     /// The envelope's row after the change. `last_status_at` moves only with
@@ -499,14 +578,30 @@ where
     T: Send,
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
 {
+    write_envelope_with(target, retry, false, |fresh: &Fresh, _: &Held| f(fresh)).await
+}
+
+/// [`write_envelope`], whose `f` also sees what the envelope holds of tabs
+/// ([`Held`]), read in the same transaction when `read_held` is set (else
+/// empty).
+pub(crate) async fn write_envelope_with<T, F>(
+    target: &Target<'_>,
+    retry: Retry,
+    read_held: bool,
+    f: F,
+) -> Result<T, WriteError>
+where
+    T: Send,
+    F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
+{
     match retry {
-        Retry::Never { version } => attempt(target, Some(version), &f).await,
+        Retry::Never { version } => attempt(target, Some(version), read_held, &f).await,
         Retry::Fresh => {
             for run in 0..ATTEMPTS {
                 if run > 0 {
                     tokio::time::sleep(RETRY_WAIT * run).await;
                 }
-                match attempt(target, None, &f).await {
+                match attempt(target, None, read_held, &f).await {
                     Err(WriteError::Lost) => {}
                     done => return done,
                 }
@@ -518,10 +613,15 @@ where
 
 /// One transaction. Every return before the commit drops it, which rolls it
 /// back.
-async fn attempt<T, F>(target: &Target<'_>, version: Option<u64>, f: &F) -> Result<T, WriteError>
+async fn attempt<T, F>(
+    target: &Target<'_>,
+    version: Option<u64>,
+    read_held: bool,
+    f: &F,
+) -> Result<T, WriteError>
 where
     T: Send,
-    F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
+    F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
 {
     let caller = target.caller;
     let account = caller.account.id;
@@ -533,7 +633,12 @@ where
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
     }
-    let change = f(&fresh)?;
+    let held = if read_held {
+        Held::read(&mut *tx, target, &fresh).await?
+    } else {
+        Held::default()
+    };
+    let change = f(&fresh, &held)?;
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     let prep = change.prep(&fresh.prep);
@@ -567,6 +672,7 @@ where
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
+    write_tabs(&mut *tx, target, &change.tabs).await?;
     // A move of a draft to the recycle bin enqueues its purge in this
     // transaction (spec §8.5), so a committed deletion always has its job.
     // Only the audit effects go on to `audit_rows`, which refuses any other.
@@ -716,6 +822,34 @@ async fn write_custom_fields(
         }
         .map_err(store_error)?;
         done(written, "a custom field was not written")?;
+    }
+    Ok(())
+}
+
+/// Inserts tabs, then anchor sources, in `tx`, in order: a radio group
+/// before its radios, and before a source of one of them. Used by the
+/// writes here; a create writes its tabs in its own transaction.
+pub(crate) async fn write_tabs(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    writes: &TabWrites,
+) -> Result<(), ApiError> {
+    let account = target.caller.account.id;
+    let viewer = target.caller.viewer;
+    let envelope_id = target.envelope_id;
+    for tab in &writes.tabs {
+        let written = tx
+            .insert_tab(account, &viewer, envelope_id, tab)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not added")?;
+    }
+    for source in &writes.sources {
+        let written = tx
+            .insert_anchor_source(account, &viewer, envelope_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not added")?;
     }
     Ok(())
 }

@@ -164,6 +164,10 @@ pub struct DocumentInput {
     pub document_base64: Option<String>,
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub transform_pdf_fields: Option<bool>,
+    /// The signer the document's transformed tabs go to (Plan 1.4b spec
+    /// §7.3), stored per document on create.
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    pub assign_tabs_to_recipient_id: Option<String>,
 }
 
 impl fmt::Debug for DocumentInput {
@@ -178,6 +182,10 @@ impl fmt::Debug for DocumentInput {
                 &self.document_base64.as_ref().map(String::len),
             )
             .field("transform_pdf_fields", &self.transform_pdf_fields)
+            .field(
+                "assign_tabs_to_recipient_id",
+                &self.assign_tabs_to_recipient_id.as_ref().map(String::len),
+            )
             .finish()
     }
 }
@@ -519,6 +527,25 @@ mod tests {
         assert_eq!(d.order.as_deref(), Some("2"));
         assert_eq!(d.transform_pdf_fields, Some(true));
         assert!(d.document_base64.is_none());
+    }
+
+    /// Plan 1.4b Task 9b: `assignTabsToRecipientId` is read as a string or
+    /// an integer; the other document fields of 1.4b stay unknown here.
+    #[test]
+    fn document_input_reads_assign_tabs_to_recipient_id() {
+        let d: DocumentInput = serde_json::from_value(json!({
+            "documentId": "1",
+            "assignTabsToRecipientId": 2,
+            "applyAnchorTabs": "true",
+            "tabs": {"textTabs": []},
+        }))
+        .unwrap();
+        assert_eq!(d.assign_tabs_to_recipient_id.as_deref(), Some("2"));
+        let d: DocumentInput =
+            serde_json::from_value(json!({"assignTabsToRecipientId": "3"})).unwrap();
+        assert_eq!(d.assign_tabs_to_recipient_id.as_deref(), Some("3"));
+        let d: DocumentInput = serde_json::from_value(json!({})).unwrap();
+        assert!(d.assign_tabs_to_recipient_id.is_none());
     }
 
     #[test]
