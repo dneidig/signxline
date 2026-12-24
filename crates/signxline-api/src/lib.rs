@@ -30,6 +30,7 @@ pub mod list;
 pub mod model;
 pub mod prepare;
 pub mod recipients;
+pub mod render;
 pub mod routes;
 pub mod state;
 mod write;
