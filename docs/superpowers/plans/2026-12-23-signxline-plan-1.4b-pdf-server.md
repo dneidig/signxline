@@ -18,7 +18,7 @@ size rule, all pure functions on plain numbers and strings. `signxline-store`
 gains one migration, new row types read and written by new `Tx` methods (the
 rows of Plan 1.3 keep their fields), and `storetest` cases. `signxline-api`
 gains the trait `Renderer` with its request and result types, the new
-`Preparer`, the seven operations, the tab parts of the existing ones, the
+`Preparer`, the eight operations, the tab parts of the existing ones, the
 `prepare_envelope` job body and the page-image cache. `apps/signxline` gains
 the hidden `render-worker` subcommand, the frame protocol, `RenderPool`, the
 `render` configuration, the build ID, the metrics and the job handler.
@@ -28,8 +28,8 @@ used.
 **Tech Stack:** as Plan 1.3 (Rust as `rust-toolchain.toml` pins it, edition
 2024; tokio, axum 0.8, sqlx 0.9, serde, serde_json, time, tracing, metrics).
 New direct dependencies, all already in `Cargo.lock` and under licences of
-the first bullet of "Approved licences" in `CLEAN_ROOM.md` (spec §18
-question 3):
+the first bullet of "Approved licences" in `CLEAN_ROOM.md`, and accepted
+by the maintainer on 2026-12-24 (spec §18 question 3):
 
 | Crate | Version in the lock | Licence | Where | Why |
 |---|---|---|---|---|
@@ -59,7 +59,9 @@ corrected; the points where the plan had to read the spec are listed under
 
 **How this was written:** without the Superpowers plugin, on Claude Opus 5.5,
 from the spec and the code on upstream `main` at `2f6c2f4`. It is reviewed by
-a separate strong-model pass before Task 1 starts.
+a separate strong-model pass before Task 1 starts. It was amended after
+Task 8 for the maintainer's answers of 2026-12-24 (spec §18): Task 11a
+(form data) and the code `ANCHOR_TAB_STRING_NOT_FOUND`.
 
 ## Global Constraints
 
@@ -177,11 +179,14 @@ Never stacked or partial pull requests.
    `sigkill_not_sent_is_crashed`), Task 7 (`orphan_child_exits_at_once`,
    `open_of_80000_pages_is_too_large`).
 2. **A tab or a page image across accounts or senders.** Task 6
-   (`tabs_filter_by_viewer`, `page_image_rows_filter_by_viewer`), Task 13
+   (`tabs_filter_by_viewer`, `page_image_rows_filter_by_viewer`), Task 11a
+   (`form_data` in `every_api_operation_isolated`), Task 13
    (`every_api_operation_isolated`, `cached_image_not_served_across_accounts`).
 3. **A value, an anchor string, a field name or pixels in a log, an error
    or `Debug`.** Task 13 (`create_with_tabs_logs_no_values`), Tasks 2 to 5
-   and 7 to 9c (`*_debug_hides_*`), Tasks 9b and 9c (`error_messages_name_ids_only`).
+   and 7 to 9c (`*_debug_hides_*`), Task 11a
+   (`form_data_item_debug_hides_values`), Tasks 9b and 9c
+   (`error_messages_name_ids_only`).
 4. **An envelope sent with an anchor that was not found.** Task 9b
    (`send_with_tabs_refused_until_9c`, the interim refusal), Task 9c
    (`anchor_not_found_fails_send`), Task 11 (`after_send_anchor_not_found_fails_item`).
@@ -213,6 +218,7 @@ task that changes it.
 | Test or helper | File | Change | Why |
 |---|---|---|---|
 | `routes_match_contract` | `crates/signxline-api/tests/http.rs` | `assert_eq!(ROUTES.len(), 29)` and `assert_eq!(ops.len(), 29)` become 36 | spec §4: seven new operations, 36 in all (Task 1). The test still compares every route with the contract. |
+| `routes_match_contract` | `crates/signxline-api/tests/http.rs` | the two assertions, 36 after Task 1, become 37 | spec §4 and §5.8: `FormData_GetFormData`, 37 in all (Task 11a). The test still compares every route with the contract. |
 | `fill` | `crates/signxline-api/tests/http.rs`, `apps/signxline/tests/isolation.rs` | each gains `.replace("{pageNumber}", "1")` | the new path parameter of `Pages_GetPageImage` (Task 1); the other replacements stay |
 | `listed` | `crates/signxline-api/tests/http.rs` | its exhaustive `match` gains the five new `ApiError` variants | it does not compile otherwise; it exists to force this (Task 9b) |
 | `error_codes_listed` | `crates/signxline-api/tests/http.rs` | `ALL_CODES.len()` and `distinct.len()` 25 become 29; five cases added: one for each new code and one for `InvalidParameterAt` (code `INVALID_REQUEST_PARAMETER`, `400`) | four new codes and one new variant, spec §11.2 (Task 9b); the existing cases do not change |
@@ -283,8 +289,9 @@ Calls that change without any assertion changing:
   (`pub use signxline_core::email::{MAX_EMAIL_LEN, email_is_valid};`), so its
   callers and its unit tests stay where they are, unchanged.
 - `apps/signxline/tests/isolation.rs`: `case()` gains seven arms (Task 1;
-  made full in Tasks 11 and 12); in Task 11 `draft_definition` gives
-  signer 1 a fixed `textTabs` tab and a radio group (inputs only), a
+  made full in Tasks 11 and 12) and one for `form_data` (Task 11a);
+  in Task 11 `draft_definition` gives signer 1 a fixed `textTabs` tab and a
+  radio group (inputs only), a
   new `Payload::Tabs` builds the `PUT` and `DELETE …/tabs` bodies from the
   tab IDs the store holds, `snapshot` gains one more read (signer 1's tabs
   of each envelope) and the tab writes' success check one more assertion
@@ -2026,7 +2033,11 @@ the commit.
 - `ApiError` gains five variants (spec §11.2):
   - `AnchorTagProcessingFailure { document_id }`;
   - `PageImageNotFound`;
-  - `AnchorStringNotFound { document_id }`;
+  - `AnchorTabStringNotFound { document_id }`: code
+    `ANCHOR_TAB_STRING_NOT_FOUND`, status `400` (spec §6.4, §11.2: the code
+    and status from issues #6 and #8 of DocuSign's MIT-licensed
+    `docusign/sample-app-emr-java`); its message is signxline's own words,
+    naming the document only;
   - `TabDoesNotExist { path }`: the item's path in the request, such as
     `textTabs[2]`, never the `tabId` or `groupName` it sent, which is
     request text (spec §11.2);
@@ -2036,7 +2047,8 @@ the commit.
 - `ALL_CODES` gains four codes:
   - `ANCHOR_TAG_PROCESSING_FAILURE` and `PAGE_IMAGE_NOT_FOUND`, which the
     public pages list;
-  - `ANCHOR_STRING_NOT_FOUND` and `TAB_DOES_NOT_EXIST`, signxline's own.
+  - `ANCHOR_TAB_STRING_NOT_FOUND`, which a public DocuSign repository
+    shows (spec §11.2), and `TAB_DOES_NOT_EXIST`, signxline's own.
   - The later tasks use these variants. A public enum's unused variant is
     not dead code under clippy.
 - `RecipientInput` gains `tabs: Option<Value>`, parsed by `tabs.rs`.
@@ -2369,8 +2381,9 @@ before the commit.
       same bytes in the test.
     - Size 140 × 40.
   - `anchor_not_found_fails_send`:
-    - anchor `/zz/`: `ANCHOR_STRING_NOT_FOUND`, the message naming document
-      1 and not `/zz/`; no envelope stored, no blob object left;
+    - anchor `/zz/`: `ANCHOR_TAB_STRING_NOT_FOUND` (`400`), the message
+      naming document 1 and not `/zz/`; no envelope stored, no blob object
+      left;
     - with `anchorIgnoreIfNotPresent`: sent, that tab dropped.
   - `anchors_search_every_document`: documents 1 and 2 both hold `/sn1/`,
     and the tab is sent with `documentId "2"`. Expected: tabs on both
@@ -2656,7 +2669,7 @@ system writer and its `Viewer`). Strong review before the commit.
     recipient while the job's worker request runs → the job writes
     nothing and succeeds; the job of the new version prepares.
   - `job_error_is_stored_and_answered`: anchor `/zz/` on a draft →
-    `preparation_error` `ANCHOR_STRING_NOT_FOUND` on document 1, version
+    `preparation_error` `ANCHOR_TAB_STRING_NOT_FOUND` on document 1, version
     up by one, a `prepare` audit event with `error_code` and `document_id`;
     `GET …/documents` and `GET /envelopes/{id}?include=documents` answer it
     in document 1's `errorDetails`, and the envelope object holds no
@@ -2779,6 +2792,11 @@ before the commit.
   `required` and anchor fields, among others), and no size (stored, not
   answered). `page_numbers` filters radios by their own page and leaves
   out a group none of whose radios is left.
+- Order (spec §5.6, "Order"): within a recipient the lists follow
+  `TabType::ALL`, the order of spec §5.1's table; within a list, tabs in
+  their stored order, a type's unplaced anchor sources after its placed
+  tabs, by `tabId` (`Tx::anchor_sources` order). Task 11a's form data
+  follows the same order.
 - `POST` → `201`, `PUT` and `DELETE` → `200`, each answering the request's
   tabs with `errorDetails` on each failed item (D-0006): `PUT` changes
   tabs named by `tabId` in their own list (`TAB_DOES_NOT_EXIST` otherwise),
@@ -2938,7 +2956,7 @@ before the commit.
   - `after_send_anchor_inline`: `POST` an anchor tab `/sn1/` to a created
     recipient of a sent `two_pages` envelope → placed on both pages at
     once; `after_send_anchor_not_found_fails_item` → that item
-    `ANCHOR_STRING_NOT_FOUND`, the other items committed.
+    `ANCHOR_TAB_STRING_NOT_FOUND`, the other items committed.
   - `after_send_fixed_tab_on_doc_without_pages`: a sent envelope with no
     pages stored (as before this plan) → `POST` a fixed tab with
     `xPosition "700"` → item `INVALID_REQUEST_PARAMETER`, the pages now
@@ -3017,6 +3035,166 @@ before the commit.
 - [ ] **Step 4:** `cargo test -p signxline-api`, `cargo test -p signxline --test isolation`,
   `make test-pg`, `make lint`, `make deny`, `make test`. Expected: PASS.
 - [ ] **Step 5: Review and commit** `feat(api): recipient and document tab operations`.
+
+### Task 11a: Envelope form data
+
+Added after the maintainer's answer of 2026-12-24 (spec §18, question 1).
+It needs Task 11's tab reads and comes right after Task 11.
+
+**Safety-critical:** yes (a new row in the route table and a new
+authenticated handler, as in Tasks 1 and 11; it reuses the existing
+bearer check, `AccountGuard` and D-0130 visibility and adds no
+authentication code). Strong review before the commit.
+
+**Files:**
+- Modify: `api/operations.yaml` (one row), `api/esignature.yaml`
+  (generated), `crates/signxline-api/src/routes.rs` (the variant and the
+  row), `crates/signxline-api/src/tabs.rs` (the handler and the item
+  builder), `crates/signxline-api/tests/http.rs` (`routes_match_contract`,
+  "Existing assertions affected"), `apps/signxline/tests/isolation.rs` (one
+  arm)
+- Test: `crates/signxline-api/tests/tabs.rs`
+
+**Interfaces** (spec §5.8):
+- `api/operations.yaml` gains, after `Pages_GetPageImage`,
+  `FormData_GetFormData` (`get`,
+  `/v2.1/accounts/{accountId}/envelopes/{envelopeId}/form_data`), with
+  `docs` set to
+  `https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeformdata/get/`
+  and no `sdk` entry. The file's leading comment adds the date that page
+  was read (2026-12-24).
+- `Operation` gains `FormDataGetFormData`, with `operation_id()`
+  `"FormData_GetFormData"`; `ROUTES` gains its row under
+  `ACCOUNT_PREFIX`, with the body limit of the other reads, and its handler
+  is `tabs::get_form_data` (no `not_served_yet` stage). The `match` in
+  `handler_for` stays exhaustive.
+- `GET …/envelopes/{envelopeId}/form_data` → `200` `envelopeFormData`:
+  `envelopeId`; `emailSubject`, `status` and `sentDateTime` as
+  `GET /envelopes/{envelopeId}` answers them (`sentDateTime` left out on a
+  draft); `recipientFormData`, one item per recipient in the order
+  `GET …/recipients` answers them, with `recipientId`, `name`, `email`,
+  `SentTime`, `DeliveredTime`, `SignedTime` and `DeclinedTime` from the
+  recipient row's `sent_at`, `delivered_at`, `completed_at` and
+  `declined_at` (each through `model::opt_date_time`, left out when
+  `None`),
+  and `formData`; the envelope's `formData`, every recipient's items in
+  turn. No `prefillFormData`. Every string as a string.
+- `fn form_data_items(…) -> Vec<FormDataItem>` in `tabs.rs`, new, the one
+  place that builds items (1.5 changes it): its input is a recipient's tabs
+  as Task 11 builds them for `GET …/recipients/{recipientId}/tabs`, read
+  in the same transaction, and it keeps their order, the order of spec
+  §5.6 ("Order"): lists in the order of `TabType::ALL`, within a list the
+  stored order, a type's unplaced anchor sources after its placed tabs,
+  by `tabId`.
+  An
+  item per tab, unplaced anchor source and radio group: `name` the
+  `tabLabel` as stored (a group's `groupName`); `value` and
+  `originalValue` the stored value (the text-like types' `value`; a
+  `numerical` tab's `value` as `display`; a `checkbox` `"true"` or
+  `"false"` from `selected`; a radio group the `value` of its selected
+  radio; a `list` the `value` of its selected item; `""` when nothing is
+  stored or selected, and for the nine types whose value cannot be set);
+  `listSelectedValue` on a `list` only, equal to its `value`;
+  `numericalValue` and `originalNumericalValue` on a `numerical` tab only,
+  as `stored_text`. No `errorDetails`.
+- `FormDataItem` (new) holds values, so its `Debug` is hand-written and
+  shows lengths only (Global Constraints).
+- The read runs in one read transaction, as `GET /envelopes/{envelopeId}`
+  does, writes nothing, and starts no worker request. An envelope that does
+  not exist, is purged or is not visible to the caller is
+  `ENVELOPE_DOES_NOT_EXIST`, through the same lookup the other envelope
+  reads use; no other error is new.
+- [ ] **Step 1: Read the reference page to its end** (a web read, no
+  account), as Task 1 step 1 does, and the how-to page it links
+  (`https://developers.docusign.com/docs/esign-rest-api/how-to/get-envelope-tab-values/`,
+  spec §16). Anything on them that changes what spec
+  §5.8 says goes into a change of the spec, reviewed like the spec itself
+  and committed before this task's commit (spec §16, "Rule for the rest").
+  Nothing found: say so in this task's commit message.
+- [ ] **Step 2: Write the failing tests** (`env_pdf()`, `letter_hello`
+  unless said):
+  - In `routes_match_contract`, `36` becomes `37` in both assertions
+    ("Existing assertions affected").
+  - `form_data_answers_stored_values`: a draft whose signer 1 holds a
+    `textTabs` tab `tabLabel "company_name"`, `value "Acme"`; a
+    `checkboxTabs` tab `tabLabel "agree"`, `selected "true"`; a second
+    `checkboxTabs` tab `tabLabel "optin"`, not selected; a `radioGroupTabs`
+    group `groupName "plan"`, `documentId "1"`, radios `value "a"` and
+    `value "b"`, `"b"` selected; a `listTabs` tab `tabLabel "colour"` with
+    `listItems` `{text "Red", value "r"}` and
+    `{text "Blue", value "b", selected "true"}`; a `numericalTabs` tab
+    `tabLabel "amount"`, `numericalValue "-50000"`, `validationType
+    "currency"`; a `signHereTabs` tab with no `tabLabel`; and a carbon copy
+    as recipient 2. Every tab and radio is fixed on page 1 at
+    `xPosition "100"`, each with its own `yPosition` from `"100"` in steps
+    of 40 (any integer positions on the page will do). Expected: `200`;
+    `envelopeId`
+    the draft's; `emailSubject` and `status` (`"created"`) as
+    `GET /envelopes/{id}` answers them; no `sentDateTime`, no
+    `prefillFormData`. `recipientFormData` has two items: recipient `"1"`
+    and recipient `"2"`, each with the `name` and `email`
+    `GET …/recipients` answers, no time field, and recipient 2's
+    `formData` `[]`. Recipient 1's `formData` holds exactly these items,
+    in this order (spec §5.6, "Order": `signHere`, `text`, `numerical`,
+    `checkbox` in the order sent, `radioGroup`, `list`), each with exactly
+    these keys:
+    - `{name "signHere", value "", originalValue ""}`;
+    - `{name "company_name", value "Acme", originalValue "Acme"}`;
+    - `{name "amount", value "($50,000.00)", originalValue "($50,000.00)",
+      numericalValue "-50,000.00", originalNumericalValue "-50,000.00"}`;
+    - `{name "agree", value "true", originalValue "true"}`;
+    - `{name "optin", value "false", originalValue "false"}`;
+    - `{name "plan", value "b", originalValue "b"}`;
+    - `{name "colour", value "b", originalValue "b", listSelectedValue "b"}`.
+    The names in this order also equal those taken, list by list, from
+    `GET …/recipients/1/tabs`.
+    The envelope's `formData` equals recipient 1's items followed by
+    recipient 2's (none).
+  - `form_data_unplaced_and_placed_anchors` (`two_pages`, which holds
+    `/sn1/` on both pages): a draft whose signer 1 holds a `textTabs`
+    anchor tab `anchorString "/sn1/"`, `tabLabel "a1"`, `value "v"`, and a
+    second one `anchorString "/zz/"`, `tabLabel "gone"`,
+    `anchorIgnoreIfNotPresent "true"`. Before `run_jobs()`: two items,
+    `{name "a1", value "v", originalValue "v"}` and
+    `{name "gone", value "", originalValue ""}`, each once. After
+    `run_jobs()`: two items `{name "a1", value "v", originalValue "v"}`
+    (one per placed match), none named `"gone"`. After a `DELETE …/tabs`
+    of both placed `"a1"` tabs (source `deleted`): recipient 1's
+    `formData` is `[]`.
+  - `form_data_sent_envelope`: created with `status=sent`, signer 1
+    holding the `textTabs` tab of the first test. Expected: `status
+    "sent"`; `sentDateTime` equal to that of `GET /envelopes/{id}`;
+    recipient 1's `SentTime` equal to the `sentDateTime` that
+    `GET …/recipients` answers for signer 1; no `DeliveredTime`,
+    `SignedTime` or `DeclinedTime`; the item
+    `{name "company_name", value "Acme", originalValue "Acme"}`.
+  - `form_data_unknown_envelope`: a GUID no envelope has →
+    `ENVELOPE_DOES_NOT_EXIST`, the same answer `GET /envelopes/{id}` gives
+    for it.
+  - `form_data_item_debug_hides_values` (unit test in `tabs.rs`): an item
+    whose `name` and `value` are `MARKER-11` → its `Debug` holds no
+    `MARKER-11`.
+  - In `apps/signxline/tests/isolation.rs`, the `FormData_GetFormData` arm:
+    `Kind::Envelope`, `GET`, empty body, on the draft of
+    `draft_definition` (whose signer 1 holds Task 11's text tab and radio
+    group), so the refusals of `check_operation` (another account's
+    token, a non-admin who is not the sender, a token without
+    `signature`) are paired with a success, and the snapshot shows that
+    nothing changed.
+  Expected: FAIL.
+- [ ] **Step 3: Generate.** `make api` (needs `raw.githubusercontent.com`;
+  the SHA-256 in `api/README.md` is unchanged). Read the diff of
+  `api/esignature.yaml` in full: names and schemas only, no prose; the new
+  definitions are `envelopeFormData`, `recipientFormData`, `formDataItem`
+  and `prefillFormData` (`errorDetails` is there already). `make
+  api-check`: no differences.
+- [ ] **Step 4: Implement** the row, the variant, the handler, the item
+  builder and the isolation arm.
+- [ ] **Step 5:** `cargo test -p signxline-api --test tabs --test http`,
+  `cargo test -p signxline --test isolation`, then `make lint`,
+  `make deny`, `make test`. Expected: PASS. (No store code changes, so no
+  `make test-pg`.)
+- [ ] **Step 6: Review and commit** `feat(api): envelope form data`.
 
 ### Task 12: The page operations and the image cache
 
@@ -3218,8 +3396,9 @@ Strong review before the commit.
 
 **Interfaces:** none new.
 - `every_api_operation_isolated` now covers the seven operations with
-  `Kind::Envelope` (Tasks 11 and 12), with the real one-page PDF (Task 12)
-  and the `RenderPool` over the real binary (Task 9a). Added: `cached_image_not_served_across_accounts` (a
+  `Kind::Envelope` (Tasks 11 and 12), and `form_data` (Task 11a), with
+  the real one-page PDF (Task 12) and the `RenderPool` over the real binary
+  (Task 9a). Added: `cached_image_not_served_across_accounts` (a
   cached image of A's envelope; B's token on A's path → `401`; B's token on
   its own path with A's envelope ID → `ENVELOPE_DOES_NOT_EXIST`, no PNG
   bytes in either answer); `other_senders_tabs_hidden` (a non-admin who is
@@ -3230,16 +3409,20 @@ Strong review before the commit.
   with `status=sent` and tabs whose values and labels are random tokens,
   an anchor string that is a random token placed in the PDF, and a
   transformed document whose field value is a random token, then a `POST`
-  of tabs, a `page_image` and a `GET …/pages`. It first asserts that the
+  of tabs, a `GET …/form_data`, a `page_image` and a `GET …/pages`. It
+  first asserts that the
   work happened (the anchor tab placed, the transformed tab present in
   `GET …/recipients/1/tabs`), then fails if any token, or any 32-byte
   window of a returned PNG or its base64, appears in the logs.
 - SDK smoke (spec §14): per SDK (Node, Python, Java, C#), create an envelope
   with a PDF made in the script that holds the text `/sn1/`, a fixed and an
   anchor `signHereTabs` and a `textTabs`; list recipients with
-  `include_tabs`; read the recipient's tabs; fetch page 1's image and
-  check its PNG signature. The same SDK images as 1.3's smoke run.
-- [ ] **Step 1: Write the tests.** Expected: PASS once Tasks 9, 9a to 9d, 10, 11 and 12 are in;
+  `include_tabs`; read the recipient's tabs; read the envelope's form
+  data (`getFormData`, conformance scenario 9) and check that it holds
+  the `textTabs` value; fetch page 1's image and check its PNG
+  signature. The same SDK images as 1.3's smoke run; no new image.
+- [ ] **Step 1: Write the tests.** Expected: PASS once Tasks 9, 9a to 9d,
+  10, 11, 11a and 12 are in;
   a failure is a bug in those tasks' code, never a test to loosen.
 - [ ] **Step 2:** `cargo test -p signxline --test isolation --test logs_envelopes`,
   `make test-pg`, `make lint`, `make deny`, `make test`. Expected: PASS.
@@ -3251,7 +3434,7 @@ Strong review before the commit.
     The earlier sign-off covered Plan 1.3's smoke run only.
   - With the sign-off: run the SDK smoke by hand as its README says, and
     record each SDK's result, commands and exit codes for the pull
-    request. A failure is a bug in Tasks 9, 9a to 9d, 10, 11 or 12, fixed
+    request. A failure is a bug in Tasks 9, 9a to 9d, 10, 11, 11a or 12, fixed
     there, or a difference recorded in the matrix.
   - Without it: Steps 1, 2 and 4 still run. The pull request names the SDK
     smoke as not run, with the reason (no sign-off for the images), and the
@@ -3293,6 +3476,23 @@ Strong review before the commit.
   …/documents` in D-0149), and those of the ninth (a radio group's
   `tooltip` and `value` in D-0145). The points the
   spec now holds (reading 15) go into the entries the spec's §17 names.
+  From the maintainer's answers of 2026-12-24 (spec §18): D-0145 the
+  form-data readings of spec §5.8 (states, who may read, the item for each
+  tab and its `name` and values, the envelope's `formData`, what is left
+  out) and the order of spec §5.6 that the tab reads share, with the
+  reference page, the how-to page it links (read 2026-12-24; its example
+  answer has empty `formData` lists, so it settles none of these points)
+  and the spec file's four definitions as sources; D-0148 `imageBytes`
+  holding the image, kept as an inference
+  the maintainer agreed to (question 8); D-0149
+  `ANCHOR_TAB_STRING_NOT_FOUND` with status `400`, its **Sources** naming
+  issues #6 and #8 of DocuSign's MIT-licensed `docusign/sample-app-emr-java`
+  (https://github.com/docusign/sample-app-emr-java/issues/6 and
+  …/issues/8, read 2026-12-24) for the code, its status and its meaning,
+  and the auto-place page for the error without a code; the entry says
+  that the message is signxline's own words and that the maintainer chose
+  the code and accepted the text of those issues as its source (on #6,
+  2026-12-24; question 4).
 - [ ] **Step 2: Matrix.** Rows for tabs (the 18 types, refused lists and
   fields, signers only), anchors, `transformPdfFields` (with the sentence
   spec §15 asks for: adding or deleting a tab that did not come from a
@@ -3300,8 +3500,18 @@ Strong review before the commit.
   transformed tabs again, so edits to them are lost and they get new
   `tabId`s; and that the `eSign` prefix is matched only in that case),
   pages and page images (PNG only, `imageBytes`, `GET …/pages` failing as a
-  whole), the two own
-  codes, the `en` stand-in for the sender's locale policy, the build ID
+  whole), the own
+  code `TAB_DOES_NOT_EXIST`, form data (spec §5.8: no account setting for
+  downloading form data and no sharing, and every caller who sees the
+  envelope, its sender or any admin of the account, may read it, where
+  the reference page names the sender, callers the envelope is shared
+  with, and full admins who are its recipients; `prefillFormData` never
+  answered, as prefill tabs are refused; `DeliveredTime`, `SignedTime`
+  and `DeclinedTime` answered only from the times signxline stores, so
+  left out until 1.5 records viewing, signing and declining; `value` and
+  `originalValue` the same stored value until 1.5; `errorDetails` never
+  set on an item), the `en` stand-in for the sender's locale policy, the
+  build ID
   outside Linux (spec §9.2, §10.1: once the binary has changed on disk the
   server starts no worker child, so renders and sends fail with `500` until
   a restart; a replacement between the process's start and the hashing at
@@ -3313,9 +3523,10 @@ Strong review before the commit.
   and not answered, and its `value` not answered and refused when it
   disagrees with the selected radio (spec §5.2, §5.6, review round 9).
 - [ ] **Step 3: Design owners.** The rows this plan settles (preparation,
-  `pdf_blob`, the `tab` table, render metrics), form data as the maintainer
-  answers (spec §18 question 1), and the note on page images that WebP
-  moves to 1.5 if the maintainer agrees to question 2.
+  `pdf_blob`, the `tab` table, render metrics), the form-data row given to
+  1.4b, as the maintainer answered (spec §18 question 1; its status no
+  longer `proposed`), and the note on page images that WebP moves to 1.5,
+  as the maintainer agreed (question 2).
 - [ ] **Step 4: README.** The `render` section: the keys and defaults, the
   memory bound (the sum of a process's slots times `memory_mib`; 10 GiB
   with the defaults for `all`), Linux as the platform, and that
@@ -3336,8 +3547,8 @@ Strong review before the commit.
 - [ ] The pull request text: `Closes #6`; how the spec and plan were made
   and reviewed; each task's strong-model review; each new direct
   dependency with licence and reason; the readings of the spec and the
-  answers to spec §18 so far; the SDK smoke results; the clean-room
-  checklist.
+  maintainer's answers recorded in spec §18; the SDK smoke results; the
+  clean-room checklist.
 
 ## Open points for the builder
 
@@ -3355,18 +3566,19 @@ check.
 | §1 Done when 2 | 4, 5, 9c, 10 |
 | §1 Done when 3 | 12 |
 | §1 Done when 4 | 7, 8 |
-| §1 Done when 5 | 1, 11, 12, 13 |
+| §1 Done when 5 | 1, 11, 11a, 12, 13 |
 | §1 Done when 6 | every task; "Before the pull request" |
 | §2 Non-goals | Global Constraints (`signxline-pdf` unchanged), 12 (PNG only) |
 | §3 Approaches | 7, 8 |
-| §4 Operations | 1, 9, 9b to 9d, 10, 11, 12 |
+| §4 Operations | 1, 9, 9b to 9d, 10, 11, 11a, 12 |
 | §5.1, §5.2 Types and fields | 2, 9b |
 | §5.3 Checks | 2, 9b, 9c, 11 |
 | §5.4 Sizes and units | 2 |
 | §5.5 Numerical | 3, 11 |
-| §5.6 Reading back | 11 |
+| §5.6 Reading back | 11, 11a (the order) |
 | §5.7 Changing tabs | 10, 11 |
-| §6 Anchors | 4, 9c, 10, 11 |
+| §5.8 Form data | 11a, 13, 14 |
+| §6 Anchors | 4, 9b (the code), 9c, 10, 11 |
 | §7 `transformPdfFields` | 5, 9c, 10 |
 | §8.1, §8.2 Page images, pages | 7 (size rule), 12 |
 | §8.3 Cache | 6, 12 |
@@ -3386,5 +3598,5 @@ check.
 | §15 Delivery | Delivery, 14 |
 | §16 Sources | 1, Global Constraints |
 | §17 Decisions | 14 |
-| §18 Open questions | "Before the pull request"; 14 |
+| §18 Questions and answers | 11a (question 1), 9b (question 4), 14; "Before the pull request" |
 | §19 Risks | 8 (limits), 10 (send reuse), 12 (cache) |
