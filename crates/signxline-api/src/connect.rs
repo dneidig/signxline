@@ -460,7 +460,7 @@ pub(crate) async fn store_notification(
     target: &Target<'_>,
     settings: &Settings,
 ) -> Result<(), ApiError> {
-    let account = target.caller.account.id;
+    let account = target.account().id;
     let stored = tx
         .insert_event_notification(account, target.envelope_id, &to_json(settings)?)
         .await
@@ -489,7 +489,7 @@ pub(crate) async fn enqueue(
     if events.is_empty() {
         return Ok(());
     }
-    let account = target.caller.account.id;
+    let account = target.account().id;
     let envelope_id = target.envelope_id;
     let mut receivers = Vec::new();
     for row in tx.connect_configs(account).await.map_err(store_error)? {
@@ -522,9 +522,15 @@ pub(crate) async fn enqueue(
         // The documents as `GET` embeds them, with their page lists read in
         // this transaction (Plan 1.4b Task 9c).
         let documents = if any(Settings::wants_documents) {
-            let pages =
-                crate::documents::read_pages(&mut *tx, target.caller, envelope_id, &now.documents)
-                    .await?;
+            let pages = crate::documents::read_pages(
+                &mut *tx,
+                target
+                    .caller()
+                    .ok_or_else(|| ApiError::internal("connect", &"a summary without a caller"))?,
+                envelope_id,
+                &now.documents,
+            )
+            .await?;
             Some(crate::documents::response_with_pages(
                 &now.documents,
                 &pages,

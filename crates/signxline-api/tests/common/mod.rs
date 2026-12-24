@@ -785,6 +785,62 @@ impl Env {
         self.add_member(user.id, self.a.id, Role::Sender).await;
         self.token_a(&user).await
     }
+
+    /// Runs the `prepare_envelope` jobs queued now once each, in the order
+    /// they were enqueued (Plan 1.4b Task 10): claims them on the real
+    /// store, runs `prepare_job` on the REST state, then completes each job
+    /// or fails it as the worker pool would (a retried one waits for its
+    /// backoff, so a later call does not claim it again at once). Returns
+    /// each job's result, in that order.
+    pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
+        use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
+        let lease = StdDuration::from_secs(60);
+        let mut jobs = self
+            .store
+            .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap();
+        let order: Vec<JobId> = self
+            .faults
+            .enqueued(PREPARE_KIND)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        jobs.sort_by_key(|job| order.iter().position(|id| *id == job.id));
+        let mut results = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let token = job.lease.clone().unwrap();
+            let result = prepare_job(&self.api, &job.payload).await;
+            match &result {
+                Ok(()) => self.store.complete_job(job.id, &token).await.unwrap(),
+                Err(JobFailure::Retry(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, false)
+                    .await
+                    .unwrap(),
+                Err(JobFailure::Permanent(error)) => self
+                    .store
+                    .fail_job(job.id, &token, error, true)
+                    .await
+                    .unwrap(),
+            }
+            results.push(result);
+        }
+        results
+    }
+
+    /// How many `prepare_envelope` jobs are due on the real store now. It
+    /// claims them to count them, so a test calls it only where it expects
+    /// none, or last.
+    pub async fn due_prepare_jobs(&self) -> usize {
+        use signxline_api::jobs::PREPARE_KIND;
+        let lease = StdDuration::from_secs(60);
+        self.store
+            .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
+            .await
+            .unwrap()
+            .len()
+    }
 }
 
 // ------------------------------------------------------------ fault store

@@ -42,12 +42,11 @@ use signxline_core::tabs::transform::{
 use signxline_core::tabs::{AnchorSpec, MAX_TABS_PER_ENVELOPE, Placement, Tab, TabProps, TabType};
 use signxline_core::{BlobId, EnvelopeId, PageId, TabId};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, Derived, DocumentPrepRow, PageRow, SourceState, TabKind, TabOrigin,
-    TabPosition, TabRow,
+    Account, AnchorSourceRow, BlobMeta, Derived, DocumentPrepRow, PageRow, SourceState, TabKind,
+    TabOrigin, TabPosition, TabRow,
 };
 
 use crate::error::ApiError;
-use crate::guard::Caller;
 use crate::intake::PDF_CONTENT_TYPE;
 use crate::render::{
     Call, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
@@ -1063,13 +1062,14 @@ pub(crate) fn check_complete(work: &PrepareWork, prep: &Preparation) -> Result<(
 
 // ---------------------------------------------------------- the write plan
 
-/// Puts each working copy of `prep` as a blob of the caller's account,
-/// with no transaction open. On a failure the copies already put are
-/// deleted again (best effort). The caller deletes them when its write does
-/// not commit (brief point 8).
+/// Puts each working copy of `prep` as a blob of `account`, the envelope's
+/// (the caller's, or for the prepare job the one its payload names), with
+/// no transaction open. On a failure the copies already put are deleted
+/// again (best effort). The caller deletes them when its write does not
+/// commit (brief point 8).
 pub(crate) async fn put_working_copies(
     state: &ApiState,
-    caller: &Caller,
+    account: &Account,
     prep: &Preparation,
 ) -> Result<Vec<(u32, BlobMeta)>, ApiError> {
     let mut put: Vec<(u32, BlobMeta)> = Vec::new();
@@ -1077,11 +1077,7 @@ pub(crate) async fn put_working_copies(
         let Some(bytes) = bytes else {
             continue;
         };
-        match state
-            .blobs
-            .put(&caller.account, PDF_CONTENT_TYPE, bytes)
-            .await
-        {
+        match state.blobs.put(account, PDF_CONTENT_TYPE, bytes).await {
             Ok(meta) => put.push((*document_id, meta)),
             Err(e) => {
                 let err = ApiError::internal("blob put", &e);

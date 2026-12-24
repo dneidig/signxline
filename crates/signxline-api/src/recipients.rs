@@ -802,14 +802,14 @@ async fn place_items<I: CallItem>(
     items: &[I],
 ) -> Result<PlacedItems, ApiError> {
     let state = target.state;
-    let caller = target.caller;
+    let viewer = target.viewer();
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, target).await?;
     let held = Held::read(&mut *tx, target, &fresh).await?;
     let mut sent = SentEnvelope::read(
         &mut *tx,
-        caller.account.id,
-        &caller.viewer,
+        target.account().id,
+        &viewer,
         target.envelope_id,
         &fresh.documents,
         &held.pages,
@@ -902,7 +902,10 @@ impl AfterSend<'_> {
         };
         let writes = crate::tabs::plan(&envelope, &change.tabs, holder, parsed, I::LEAVE_HELD)?;
         let state = self.target.state;
-        let caller = self.target.caller;
+        // Only a caller's request places tabs after the send (fail closed).
+        let caller = self.target.caller().ok_or_else(|| {
+            ApiError::internal("recipients", &"tabs placed after the send without a caller")
+        })?;
         let others = self.stored + counted;
         place_after_send(state, caller, sent, holder, writes, others, self.deadline).await
     }

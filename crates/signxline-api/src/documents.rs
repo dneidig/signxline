@@ -1,7 +1,10 @@
 //! The operations on an envelope's documents (spec §8.3, plan Task 9):
 //! `…/documents` and `…/documents/{documentId}`.
 //!
-//! **Read.** The list gives metadata. One document is its stored bytes,
+//! **Read.** The list gives metadata, and on a draft the preparation error
+//! the prepare job stored, as `errorDetails` of the document it names (Plan
+//! 1.4b Task 10; `GET /envelopes/{envelopeId}?include=documents` answers it
+//! the same). One document is its stored bytes,
 //! which are the caller's and had a header check at most, so they are served as
 //! an attachment that a browser neither sniffs nor runs. The downloads of
 //! Plan 1.6 (`combined`, `archive`, `certificate`) are refused by name.
@@ -28,7 +31,9 @@
 //! `commit` is called deletes them; from that call on none is deleted, as the
 //! commit may have been applied. A blob whose document the write did not
 //! apply is deleted after it, and so are the ones replaced or deleted
-//! (`write.rs`). The sweep (Task 10) removes what is left.
+//! (`write.rs`). The sweep (Task 10) removes what is left. What a document
+//! added, replaced or deleted clears of the draft's preparation is
+//! `write.rs`'s (spec §9.2).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,10 +46,13 @@ use axum::extract::rejection::{
 use axum::extract::{FromRequest, Query, RawPathParams, Request, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use serde::Serialize;
 use signxline_convert::Converter;
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::{CALLER_ID_MAX, caller_id};
-use signxline_store::{BlobError, BlobMeta, DocumentRow, PageRow, Tx};
+use signxline_core::envelope::{CALLER_ID_MAX, EnvelopeStatus, caller_id};
+use signxline_store::{
+    BlobError, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx,
+};
 
 use crate::envelopes::{
     assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
@@ -107,6 +115,50 @@ pub(crate) fn response_with_pages(
         .collect()
 }
 
+/// A draft's stored preparation error as the contract's `errorDetails` of
+/// the document it names (Plan 1.4b spec §9.2): its code as the prepare job
+/// stored it, and a message of our own that names the document by its ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredErrorDetails {
+    pub error_code: String,
+    pub message: String,
+}
+
+/// The stored preparation error to answer for `envelope`, whose preparation
+/// state is `prep`: only a draft's. A send that succeeded prepared every
+/// document again, so an error stored before it says nothing any more.
+pub(crate) fn shown_error<'a>(
+    envelope: &EnvelopeRow,
+    prep: &'a EnvelopePrepRow,
+) -> Option<&'a (String, u32)> {
+    if envelope.status != EnvelopeStatus::Created {
+        return None;
+    }
+    prep.preparation_error.as_ref()
+}
+
+/// [`response_with_pages`], with the stored preparation error `error`, when
+/// given, as `errorDetails` on the document it names and no other.
+pub(crate) fn response_with_error(
+    rows: &[DocumentRow],
+    pages: &BTreeMap<u32, Vec<PageRow>>,
+    error: Option<&(String, u32)>,
+) -> Vec<EnvelopeDocumentResponse> {
+    let mut documents = response_with_pages(rows, pages);
+    if let Some((code, document_id)) = error {
+        for (row, document) in rows.iter().zip(&mut documents) {
+            if row.document_id == *document_id {
+                document.error_details = Some(StoredErrorDetails {
+                    error_code: code.clone(),
+                    message: format!("Preparation of document {document_id} failed."),
+                });
+            }
+        }
+    }
+    documents
+}
+
 /// A stored page as the contract's `page`: its size rounded to whole points
 /// at 72 dpi (spec §8.2).
 fn page_response(page: &PageRow) -> PageResponse {
@@ -161,6 +213,7 @@ fn document_response(row: &DocumentRow) -> EnvelopeDocumentResponse {
         size_bytes: row.size.to_string(),
         uri: format!("{uri}/documents/{}", row.document_id),
         pages: None,
+        error_details: None,
     }
 }
 
@@ -194,9 +247,10 @@ pub async fn get_documents(
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let pages = read_pages(&mut *tx, &caller, envelope_id, &fresh.documents).await?;
     tx.rollback().await.map_err(store_error)?;
+    let error = shown_error(&fresh.envelope, &fresh.prep);
     Ok(Json(EnvelopeDocumentsResult {
         envelope_id: envelope_id.to_string(),
-        envelope_documents: response_with_pages(&fresh.documents, &pages),
+        envelope_documents: response_with_error(&fresh.documents, &pages, error),
     }))
 }
 
@@ -623,7 +677,7 @@ async fn store(
         items.push(match document {
             Ok((spec, bytes)) => {
                 let content_type = intake::content_type(&spec.file_extension);
-                let put = blobs.put(&target.caller.account, content_type, &bytes);
+                let put = blobs.put(target.account(), content_type, &bytes);
                 match put.await {
                     Ok(meta) => {
                         metas.push(meta.clone());

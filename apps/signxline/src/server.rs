@@ -26,7 +26,7 @@ use tracing::Instrument;
 use crate::build_id::{build_id, build_id_of};
 use crate::config::{check_serve_config, dev_http};
 use crate::render::pool::{RenderPool, WorkerExe};
-use crate::worker::{JobHandler, WorkerPool};
+use crate::worker::{JobHandler, PREPARE_KIND, PrepareHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
 const REQUEST_ID: &str = "x-request-id";
@@ -188,7 +188,8 @@ async fn track(mut req: Request, next: Next) -> Response {
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
-/// worker pool; the second sends webhook messages
+/// worker pool, to which it adds the prepare job's on the API's state
+/// ([`PrepareHandler`]); the second sends webhook messages
 /// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
 /// up to 30 s. With any role it first refuses the `api`, `connect` and
 /// `render` ranges that [`check_api`](crate::config::check_api),
@@ -336,6 +337,13 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
+        // The prepare job runs on the API's own state (Plan 1.4b Task 10):
+        // the same preparer, render pool, blob store and build.
+        let mut handlers = handlers;
+        let prepare: Arc<dyn JobHandler> = Arc::new(PrepareHandler {
+            state: state.clone(),
+        });
+        handlers.insert(PREPARE_KIND, prepare);
         let connect = app.config.connect;
         let pools = [
             WorkerPool::new(app.clone(), handlers, 4),

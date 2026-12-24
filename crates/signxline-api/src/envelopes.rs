@@ -36,7 +36,8 @@
 //! create, version 1; for a `PUT`, its compare-and-set write). A working
 //! copy put for a write that does not commit is deleted again. A draft's
 //! create with documents or pending sources enqueues the `prepare_envelope`
-//! job in its transaction.
+//! job in its transaction. A send and that job (Task 10, `jobs.rs`) read
+//! the envelope's preparation the same way ([`Gathered`]).
 //!
 //! Every failure before `commit` is called deletes the blobs the request
 //! put, converted PDFs included, and nothing is committed. From the call to
@@ -51,7 +52,8 @@
 //! **Get.** The envelope, if the caller may see it (spec §7.3, D-0130): an
 //! envelope that does not exist and one the caller may not see get the same
 //! `ENVELOPE_DOES_NOT_EXIST`. `include` embeds recipients, documents and
-//! custom fields.
+//! custom fields; a draft's stored preparation error is answered on the
+//! document it names (`errorDetails`), never on the envelope.
 //!
 //! **Update.** `status=sent` sends a draft, `status=voided` voids,
 //! `resend_envelope=true` re-activates the current recipients (an audit event
@@ -89,9 +91,9 @@ use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
-    Account, AuditEventRow, BlobMeta, CustomFieldRow, DocumentPrepRow, DocumentRow,
-    EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow, SourceDocument, SourceState, StoreError,
-    TabFilter, Tx,
+    Account, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, DocumentPrepRow,
+    DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow, SourceDocument, SourceState,
+    StoreError, TabFilter, TabRow, Tx,
 };
 use time::{OffsetDateTime, UtcOffset};
 use tokio::time::{Instant, timeout_at};
@@ -116,8 +118,8 @@ use crate::recipients::NewRecipient;
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
-    Change, DocumentWrite, Fresh, PreparationWrite, Retry, Target, WriteError, audit_effect,
-    audit_rows, write_envelope, write_preparation,
+    Change, DocumentWrite, Fresh, PreparationWrite, Retry, Target, WriteError, Writer,
+    audit_effect, audit_rows, write_envelope, write_preparation,
 };
 
 /// The path parameter that names the envelope.
@@ -524,7 +526,8 @@ async fn finish(
             discard_pdfs(state, pdfs).await;
             return Err(ApiError::internal("create", &"a send was not prepared").into());
         };
-        working = match crate::prepare::put_working_copies(state, caller, prepared).await {
+        let account = &caller.account;
+        working = match crate::prepare::put_working_copies(state, account, prepared).await {
             Ok(working) => working,
             Err(err) => {
                 discard_pdfs(state, pdfs).await;
@@ -646,7 +649,7 @@ async fn commit_new(
     };
     let target = Target {
         state,
-        caller,
+        writer: Writer::Caller(caller),
         envelope_id,
         now: new.now,
         client_ip: new.client_ip.take(),
@@ -694,8 +697,9 @@ const MAX_SEND_BUDGET: u64 = 120;
 const CONVERT_BUDGET: u64 = 20;
 
 /// How long a send may convert and prepare: `api.send_budget_secs`, more for
-/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2).
-fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
+/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2). The
+/// prepare job keeps to the budget of a send that converts nothing.
+pub(crate) fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
     let more = CONVERT_BUDGET.saturating_mul(to_convert as u64);
     Duration::from_secs(
         config
@@ -1210,9 +1214,11 @@ pub(crate) async fn embedded_response(
             .documents(account, &viewer, envelope_id)
             .await
             .map_err(store_error)?;
-        // Their page lists in the same transaction (Plan 1.4b Task 9c).
+        // Their page lists in the same transaction (Plan 1.4b Task 9c), and
+        // a draft's stored preparation error on its document (Task 10).
         let pages = crate::documents::read_pages(&mut *tx, caller, envelope_id, &rows).await?;
-        Some(crate::documents::response_with_pages(&rows, &pages))
+        let error = crate::documents::shown_error(row, &prep);
+        Some(crate::documents::response_with_error(&rows, &pages, error))
     } else {
         None
     };
@@ -1457,6 +1463,187 @@ impl Update {
     }
 }
 
+/// What a preparation of a draft reads of it (Task 9c's brief point 6), in
+/// one transaction that ends before [`Gathered::read`] returns: the
+/// envelope as [`Fresh`] reads it, its documents' blob metas, its tabs and
+/// anchor sources, its documents' preparation state, their stored pages and
+/// the metas of their working copies. A send and the prepare job (Plan 1.4b
+/// Task 10) read the same, so that what counts as prepared is decided in
+/// one place ([`Gathered::documents`]).
+pub(crate) struct Gathered {
+    pub(crate) fresh: Fresh,
+    /// The blob meta of each document of `fresh`, in its order.
+    metas: Vec<Option<BlobMeta>>,
+    pub(crate) tabs: Vec<TabRow>,
+    pub(crate) sources: Vec<AnchorSourceRow>,
+    pub(crate) preps: Vec<DocumentPrepRow>,
+    /// Each document's stored pages (empty when it has none).
+    pages: BTreeMap<u32, Vec<PageRow>>,
+    /// The meta of each working copy, by document (`None`: no `blob` row).
+    working: BTreeMap<u32, Option<BlobMeta>>,
+}
+
+/// One document of a [`Gathered`] envelope as its preparation takes it:
+/// its [`DocumentWork`] but the bytes, and the blob to read them from.
+pub(crate) struct DocumentPlan {
+    document_id: u32,
+    file_extension: String,
+    transform: bool,
+    assign_to: Option<u32>,
+    prepared: bool,
+    pages: Option<Vec<PageBox>>,
+    /// The blob the work reads: the working copy, else the original.
+    /// `None` when its `blob` row is missing.
+    pub(crate) source: Option<BlobMeta>,
+}
+
+impl DocumentPlan {
+    /// The work of this document with the bytes of its `source`.
+    pub(crate) fn work(self, bytes: Bytes) -> DocumentWork {
+        DocumentWork {
+            input: PreparedInput {
+                document_id: self.document_id,
+                file_extension: self.file_extension,
+                bytes,
+            },
+            transform: self.transform,
+            assign_to: self.assign_to,
+            prepared: self.prepared,
+            pages: self.pages,
+        }
+    }
+}
+
+impl Gathered {
+    /// Reads the target in a transaction of its own. One its writer may not
+    /// see is `ENVELOPE_DOES_NOT_EXIST` ([`Fresh::read`]).
+    pub(crate) async fn read(target: &Target<'_>) -> Result<Gathered, ApiError> {
+        let account = target.account().id;
+        let viewer = target.viewer();
+        let envelope_id = target.envelope_id;
+        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let fresh = Fresh::read(&mut *tx, target).await?;
+        let mut metas = Vec::with_capacity(fresh.documents.len());
+        for doc in &fresh.documents {
+            metas.push(
+                tx.get_blob_meta(account, doc.blob_id)
+                    .await
+                    .map_err(store_error)?,
+            );
+        }
+        let tabs = tx
+            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .await
+            .map_err(store_error)?;
+        let sources = tx
+            .anchor_sources(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let preps = tx
+            .document_preps(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let mut pages: BTreeMap<u32, Vec<PageRow>> = BTreeMap::new();
+        let mut working: BTreeMap<u32, Option<BlobMeta>> = BTreeMap::new();
+        for doc in &fresh.documents {
+            let rows = tx
+                .pages(account, &viewer, envelope_id, doc.document_id)
+                .await
+                .map_err(store_error)?;
+            pages.insert(doc.document_id, rows);
+            let copy = preps
+                .iter()
+                .find(|p| p.document_id == doc.document_id)
+                .and_then(|p| p.working_blob_id);
+            if let Some(id) = copy {
+                let meta = tx.get_blob_meta(account, id).await.map_err(store_error)?;
+                working.insert(doc.document_id, meta);
+            }
+        }
+        tx.rollback().await.map_err(store_error)?;
+        Ok(Gathered {
+            fresh,
+            metas,
+            tabs,
+            sources,
+            preps,
+            pages,
+            working,
+        })
+    }
+
+    /// Each document, in order, as a preparation by the build `build`
+    /// takes it.
+    pub(crate) fn documents(&self, build: &str) -> Vec<DocumentPlan> {
+        let fresh = &self.fresh;
+        let mut plans = Vec::with_capacity(fresh.documents.len());
+        for (doc, meta) in fresh.documents.iter().zip(&self.metas) {
+            // `transformPdfFields` is the document's own (spec §7.1): the
+            // create and `PUT …/documents` store it in its preparation
+            // state. Only a document without that state takes the
+            // envelope's flag (fail closed), as in `create_work`.
+            let prep = self.preps.iter().find(|p| p.document_id == doc.document_id);
+            let transform = prep.map_or(fresh.envelope.transform_pdf_fields, |p| {
+                p.transform_pdf_fields
+            });
+            let stored = self
+                .pages
+                .get(&doc.document_id)
+                .map_or(&[][..], Vec::as_slice);
+            // A document counts as prepared on a draft only by this build,
+            // and only with its whole page list stored (fail closed).
+            // READING: a document that is not a PDF is converted by the
+            // send, so nothing stored of it counts (fail closed).
+            let pdf = doc.file_extension == PDF;
+            let prepared = pdf
+                && prep.is_some_and(|p| {
+                    p.prepared_build.as_deref() == Some(build)
+                        && !stored.is_empty()
+                        && p.page_count == u32::try_from(stored.len()).ok()
+                });
+            let source = match self.working.get(&doc.document_id) {
+                None => meta.clone(),
+                Some(_) if !pdf || (transform && !prepared) => meta.clone(),
+                Some(Some(copy)) => Some(copy.clone()),
+                Some(None) => None,
+            };
+            plans.push(DocumentPlan {
+                document_id: doc.document_id,
+                file_extension: doc.file_extension.clone(),
+                transform,
+                assign_to: prep.and_then(|p| p.assign_tabs_to_recipient_id),
+                prepared,
+                pages: prepared.then(|| {
+                    stored
+                        .iter()
+                        .map(|p| PageBox {
+                            number: p.page,
+                            width: p.width,
+                            height: p.height,
+                            rotation: p.rotation,
+                        })
+                        .collect()
+                }),
+                source,
+            });
+        }
+        plans
+    }
+
+    /// The recipients as the work names them.
+    pub(crate) fn recipients(&self) -> Vec<RecipientRef> {
+        self.fresh
+            .recipients
+            .iter()
+            .map(|r| RecipientRef {
+                recipient_id: r.recipient_id,
+                signer: r.kind == RecipientKind::Signer,
+                routing_order: r.routing_order,
+            })
+            .collect()
+    }
+}
+
 /// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
 /// fresh rows and all within one budget, then `ENVELOPE_INVALID_STATUS`
 /// (D-0137).
@@ -1484,126 +1671,26 @@ async fn send_once(
     start: Instant,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
-    let account = &target.caller.account;
-
-    let viewer = target.caller.viewer;
+    let account = target.account();
     let envelope_id = target.envelope_id;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    let fresh = Fresh::read(&mut *tx, target).await?;
-    let mut metas = Vec::with_capacity(fresh.documents.len());
-    for doc in &fresh.documents {
-        metas.push(
-            tx.get_blob_meta(account.id, doc.blob_id)
-                .await
-                .map_err(store_error)?,
-        );
-    }
-    // What the preparation's work needs, in the same transaction (brief
-    // point 6): tabs, sources, the documents' preparation state, their
-    // pages and working copies.
-    let tabs = tx
-        .tabs(account.id, &viewer, envelope_id, &TabFilter::default())
-        .await
-        .map_err(store_error)?;
-    let sources = tx
-        .anchor_sources(account.id, &viewer, envelope_id)
-        .await
-        .map_err(store_error)?;
-    let preps = tx
-        .document_preps(account.id, &viewer, envelope_id)
-        .await
-        .map_err(store_error)?;
-    let mut pages: BTreeMap<u32, Vec<PageRow>> = BTreeMap::new();
-    let mut working: BTreeMap<u32, Option<BlobMeta>> = BTreeMap::new();
-    for doc in &fresh.documents {
-        let rows = tx
-            .pages(account.id, &viewer, envelope_id, doc.document_id)
-            .await
-            .map_err(store_error)?;
-        pages.insert(doc.document_id, rows);
-        let copy = preps
-            .iter()
-            .find(|p| p.document_id == doc.document_id)
-            .and_then(|p| p.working_blob_id);
-        if let Some(id) = copy {
-            let meta = tx
-                .get_blob_meta(account.id, id)
-                .await
-                .map_err(store_error)?;
-            working.insert(doc.document_id, meta);
-        }
-    }
-    tx.rollback().await.map_err(store_error)?;
+    let gathered = Gathered::read(target).await?;
+    let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
-    update.change(&fresh, target.now)?;
+    update.change(fresh, target.now)?;
 
-    let build = state.build.as_str();
-    let mut documents = Vec::with_capacity(metas.len());
-    for (doc, meta) in fresh.documents.iter().zip(metas) {
-        // `transformPdfFields` is the document's own (spec §7.1): the create
-        // and `PUT …/documents` store it in its preparation state. Only a
-        // document without that state takes the envelope's flag (fail
-        // closed), as in `create_work`.
-        let prep = preps.iter().find(|p| p.document_id == doc.document_id);
-        let transform = prep.map_or(fresh.envelope.transform_pdf_fields, |p| {
-            p.transform_pdf_fields
-        });
-        let stored = pages.get(&doc.document_id).map_or(&[][..], Vec::as_slice);
-        // A document counts as prepared on a draft only by this build, and
-        // only with its whole page list stored (fail closed).
-        // READING: a document that is not a PDF is converted by this send,
-        // so nothing stored of it counts (fail closed).
-        let pdf = doc.file_extension == PDF;
-        let prepared = pdf
-            && prep.is_some_and(|p| {
-                p.prepared_build.as_deref() == Some(build)
-                    && !stored.is_empty()
-                    && p.page_count == u32::try_from(stored.len()).ok()
-            });
-        let source = match working.get(&doc.document_id) {
-            None => meta,
-            Some(_) if !pdf || (transform && !prepared) => meta,
-            Some(Some(copy)) => Some(copy.clone()),
-            Some(None) => None,
-        };
-        let Some(source) = source else {
+    let plans = gathered.documents(state.build.as_str());
+    let mut documents = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let Some(source) = &plan.source else {
             return Err(unreadable(target, version, &"a document has no blob row").await);
         };
-        let bytes = match state.blobs.get(account, &source).await {
+        let bytes = match state.blobs.get(account, source).await {
             Ok(bytes) => bytes,
             Err(e) => return Err(unreadable(target, version, &e).await),
         };
-        documents.push(DocumentWork {
-            input: PreparedInput {
-                document_id: doc.document_id,
-                file_extension: doc.file_extension.clone(),
-                bytes: Bytes::from(bytes),
-            },
-            transform,
-            assign_to: prep.and_then(|p| p.assign_tabs_to_recipient_id),
-            prepared,
-            pages: prepared.then(|| {
-                stored
-                    .iter()
-                    .map(|p| PageBox {
-                        number: p.page,
-                        width: p.width,
-                        height: p.height,
-                        rotation: p.rotation,
-                    })
-                    .collect()
-            }),
-        });
+        documents.push(plan.work(Bytes::from(bytes)));
     }
-    let recipients = fresh
-        .recipients
-        .iter()
-        .map(|r| RecipientRef {
-            recipient_id: r.recipient_id,
-            signer: r.kind == RecipientKind::Signer,
-            routing_order: r.routing_order,
-        })
-        .collect();
+    let recipients = gathered.recipients();
     let blocked = fresh.prep.preparation_blocked.then(|| {
         let document_id = fresh.prep.preparation_error.as_ref().map_or_else(
             || fresh.documents.first().map_or(0, |d| d.document_id),
@@ -1620,14 +1707,14 @@ async fn send_once(
     let work = build_work(
         PrepareMode::Send,
         documents,
-        &tabs,
-        &sources,
+        &gathered.tabs,
+        &gathered.sources,
         recipients,
         blocked,
     );
     let prepared = prepare(state, &work, deadline).await?;
     let pdfs = put_pdfs(state, account, pdfs).await?;
-    let copies = match crate::prepare::put_working_copies(state, target.caller, &prepared).await {
+    let copies = match crate::prepare::put_working_copies(state, account, &prepared).await {
         Ok(copies) => copies,
         Err(err) => {
             discard_pdfs(state, pdfs).await;
@@ -1637,9 +1724,9 @@ async fn send_once(
     let input = WriteInput {
         envelope_id,
         build: &state.build,
-        preps: &preps,
-        tabs: &tabs,
-        sources: &sources,
+        preps: &gathered.preps,
+        tabs: &gathered.tabs,
+        sources: &gathered.sources,
         working: &copies,
     };
     let preparation = match plan_write(&input, &work, &prepared) {
@@ -1655,7 +1742,7 @@ async fn send_once(
     // request came in.
     let write = Target {
         state,
-        caller: target.caller,
+        writer: target.writer,
         envelope_id,
         now: now_millis(&*state.oauth.clock),
         client_ip: target.client_ip.clone(),

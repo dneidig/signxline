@@ -446,6 +446,10 @@ pub struct EnvelopeDocumentResponse {
     /// one; none on another.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<Vec<PageResponse>>,
+    /// The stored preparation error of a draft, on the document it names
+    /// only (Plan 1.4b spec §9.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<crate::documents::StoredErrorDetails>,
 }
 
 /// The contract's `page`, as `envelopeDocument.pages` answers it: its ID,
