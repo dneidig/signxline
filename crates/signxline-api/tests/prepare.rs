@@ -1,38 +1,45 @@
 //! The preparer and the send (Plan 1.4b Task 9c; spec §6, §7, §9.1, §11):
 //! pages, anchor tabs, the fixed-tab check, the transform and its working
 //! copy, the error mapping by the call in flight, the completeness check
-//! before any write, the `prepare` audit event and the draft's prepare job.
+//! before any write, the `prepare` audit event and the draft's prepare job;
+//! and the tabs of recipients added or changed after the send (Task 9d).
 //! The tests read real PDFs of the test writer through the in-process
 //! `LocalRenderer` (`env_pdf()`), or answer with a `ScriptedRenderer`.
 
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use common::pdf::{
     Doc, Page, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group, signed_form,
     text_field, two_pages,
 };
-use common::renderer::ScriptedRenderer;
+use common::renderer::{ScriptedRenderer, empty_output};
 use common::{
-    Env, TEST_BUILD, account_path, assert_code, env, env_full, env_pdf, error_code, inline_doc,
-    person,
+    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_full, env_pdf, error_code,
+    inline_doc, item_code, person,
 };
 use serde_json::{Value, json};
 use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
 use signxline_api::prepare::{DocumentWork, PrepareMode, PrepareWork, WorkerPreparer};
-use signxline_api::render::{Call, PdfFailure, RenderFailure, Renderer, Reply};
+use signxline_api::render::{
+    Call, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer, Reply,
+    Slot,
+};
 use signxline_api::{ApiConfig, BuildId, PreparedInput, Preparer};
-use signxline_core::EnvelopeId;
-use signxline_core::envelope::EnvelopeStatus;
+use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::geometry::{PageBox, round_px};
 use signxline_core::tabs::TabType;
 use signxline_core::tabs::transform::RecipientRef;
+use signxline_core::{BlobId, EnvelopeId, PageId};
 use signxline_pdf::{AnchorMatch, AnchorQuery};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, DocumentPrepRow, PageImageRow, PageRow, SourceState, TabFilter,
-    TabKind, TabOrigin, TabRow,
+    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, SourceState,
+    TabFilter, TabKind, TabOrigin, TabRow,
 };
 
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
@@ -1456,4 +1463,540 @@ async fn send_with_incomplete_preparation_fails_closed() {
     assert_eq!(got.1["status"], "sent");
     assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
     assert_eq!(actions(&e, id).await, vec!["create", "send"]);
+}
+
+// ---------------------------------------------------------- after the send
+
+/// `POST …/recipients` with `body`.
+async fn post_recipients(
+    e: &Env,
+    token: &str,
+    id: EnvelopeId,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let op = ("Recipients_PostRecipients", Method::POST);
+    e.on_envelope(op, id, "/recipients", token, Some(body))
+        .await
+}
+
+/// `PUT …/recipients` with `body`.
+async fn put_recipients(e: &Env, token: &str, id: EnvelopeId, body: &Value) -> (StatusCode, Value) {
+    let op = ("Recipients_PutRecipients", Method::PUT);
+    e.on_envelope(op, id, "/recipients", token, Some(body))
+        .await
+}
+
+/// The error code of each item of the list `list`; empty for none.
+fn codes<'a>(body: &'a Value, list: &str) -> Vec<&'a str> {
+    body[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(item_code)
+        .collect()
+}
+
+/// The tabs of the recipient `recipient_id`.
+fn of_recipient(tabs: &[TabRow], recipient_id: u32) -> Vec<TabRow> {
+    tabs.iter()
+        .filter(|t| t.recipient_id == recipient_id)
+        .cloned()
+        .collect()
+}
+
+/// The envelope's recipient IDs, in ascending order.
+async fn recipient_ids(e: &Env, id: EnvelopeId) -> Vec<u32> {
+    let mut ids: Vec<u32> = e
+        .read_recipients(id)
+        .await
+        .iter()
+        .map(|r| r.recipient_id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Makes document `document_id` of the envelope one sent before this plan:
+/// no stored page and not prepared.
+async fn forget_pages(e: &Env, id: EnvelopeId, document_id: u32) {
+    let viewer = e.admin_viewer();
+    let mut tx = e.store.begin().await.unwrap();
+    let mut prep = tx
+        .document_preps(e.a.id, &viewer, id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.document_id == document_id)
+        .unwrap();
+    prep.prepared_build = None;
+    prep.page_count = None;
+    let set = tx.set_document_prep(e.a.id, &viewer, id, &prep).await;
+    assert!(set.unwrap());
+    let deleted = tx
+        .delete_pages(e.a.id, &viewer, id, document_id)
+        .await
+        .unwrap();
+    assert!(deleted > 0);
+    tx.commit().await.unwrap();
+}
+
+/// No call of the worker after the send checks signatures, stamps, reads or
+/// removes form fields (spec §9.4).
+fn assert_no_send_checks(requests: &[common::renderer::Recorded]) {
+    for request in requests {
+        assert_eq!(request.slot, Slot::Send, "{request:?}");
+        let other = request
+            .calls
+            .iter()
+            .any(|c| !matches!(c, Call::Open | Call::FindAnchors { .. }));
+        assert!(!other, "{request:?}");
+    }
+}
+
+/// Plan 1.4b Task 9d: tabs of a recipient added after the send are placed
+/// at once; a fixed tab off its page fails that item alone; a recipient no
+/// longer `created` takes no tab (reading 6).
+#[tokio::test]
+async fn after_send_recipient_tabs_placed() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = created_id(
+        &create(
+            &e,
+            &token,
+            &definition("sent", vec![inline_doc(1, &two_pages())], json!({})),
+        )
+        .await,
+    );
+    assert!(tabs_of(&e, id).await.is_empty());
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    e.renderer.clear();
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [{"anchorString": "/sn1/"}, fixed("10", "20")]});
+    let mut four = person(4, 2);
+    four["tabs"] = json!({"signHereTabs": [fixed("700", "20")]});
+    let body = json!({"signers": [three, four]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec!["", BAD]);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 3]);
+
+    let tabs = tabs_of(&e, id).await;
+    assert!(of_recipient(&tabs, 4).is_empty());
+    let sources = sources_of(&e, id).await;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].recipient_id, 3);
+    assert_eq!(sources[0].state, SourceState::Placed);
+    let placed = anchored(&tabs);
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert_eq!(placed[0].tab_id, sources[0].source_id);
+    let found = boxes(&two_pages(), "/sn1/");
+    assert_eq!(found.len(), 2);
+    for (tab, m) in placed.iter().zip(&found) {
+        let p = tab.position.unwrap();
+        assert_eq!(tab.recipient_id, 3);
+        assert_eq!(tab.document_id, Some(1));
+        let at = (m.page, round_px(m.first.x), round_px(m.first.y));
+        assert_eq!((p.page, p.x, p.y), at);
+    }
+    let fixed_tabs = with_origin(&tabs, TabOrigin::Fixed);
+    assert_eq!(fixed_tabs.len(), 1);
+    assert_eq!(fixed_tabs[0].recipient_id, 3);
+    let p = fixed_tabs[0].position.unwrap();
+    assert_eq!((p.page, p.x, p.y), (1, 10, 20));
+
+    // The pages were stored by the send: the worker only searched them.
+    let requests = e.renderer.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        matches!(requests[0].calls.as_slice(), [Call::FindAnchors { .. }]),
+        "{requests:?}"
+    );
+    assert_no_send_checks(&requests);
+
+    // One write: one compare-and-set, one `add_tabs` naming the three tabs
+    // by ID and type, and no preparation.
+    assert_eq!(e.read_envelope(id).await.version, version + 1);
+    let after = e.audit_after(id, records).await;
+    let added: Vec<_> = after.iter().filter(|(a, _)| a == "add_tabs").collect();
+    assert_eq!(added.len(), 1, "{after:?}");
+    assert_eq!(added[0].1["recipient_id"], "3");
+    let listed: Vec<&str> = added[0].1["tabs"].split(',').collect();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    for tab in &tabs {
+        assert!(listed.contains(&format!("{}:signHere", tab.tab_id).as_str()));
+    }
+    assert!(!after.iter().any(|(a, _)| a == "prepare"), "{after:?}");
+
+    // Recipient 1 is `sent`: a tab left to add fails its item.
+    let recipients = e.read_recipients(id).await;
+    let one = recipients.iter().find(|r| r.recipient_id == 1).unwrap();
+    assert_eq!(one.status, RecipientStatus::Sent);
+    let mut one = person(1, 1);
+    one["tabs"] = json!({"textTabs": [fixed("10", "100")]});
+    let body = json!({"signers": [one]});
+    let got = put_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(
+        codes(&got.1, "recipientUpdateResults"),
+        vec!["ENVELOPE_INVALID_STATUS"]
+    );
+    assert_eq!(tabs_of(&e, id).await, tabs);
+}
+
+/// Plan reading 6 after the send: the tabs a recipient no longer `created`
+/// holds may come back with a change; one more is refused.
+#[tokio::test]
+async fn put_recipients_leaves_held_tabs_after_send() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let group = json!({"documentId": "1", "groupName": "g", "radios": [
+        {"pageNumber": "1", "xPosition": "10", "yPosition": "10", "value": "a"},
+        {"pageNumber": "1", "xPosition": "40", "yPosition": "10", "value": "b"},
+    ]});
+    let tabs = json!({"textTabs": [fixed("10", "20")], "radioGroupTabs": [group.clone()]});
+    let id = created_id(
+        &create(
+            &e,
+            &token,
+            &definition("created", vec![inline_doc(1, &two_pages())], tabs),
+        )
+        .await,
+    );
+    let (status, got) = send(&e, &token, id).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let one_row = |rows: Vec<signxline_store::RecipientRow>| {
+        rows.into_iter().find(|r| r.recipient_id == 1).unwrap()
+    };
+    let one = one_row(e.read_recipients(id).await);
+    assert_eq!(one.status, RecipientStatus::Sent);
+    let held = tabs_of(&e, id).await;
+    assert_eq!(held.len(), 4, "{held:?}");
+    let text = held
+        .iter()
+        .find(|t| t.tab_type == TabKind::Tab(TabType::Text))
+        .unwrap();
+    let held_group = held
+        .iter()
+        .find(|t| t.tab_type == TabKind::Tab(TabType::RadioGroup))
+        .unwrap();
+    let radios: Vec<String> = held
+        .iter()
+        .filter(|t| t.parent_tab_id == Some(held_group.tab_id))
+        .map(|t| t.tab_id.to_string())
+        .collect();
+    assert_eq!(radios.len(), 2);
+
+    let mut text_echo = fixed("10", "20");
+    text_echo["tabId"] = json!(text.tab_id.to_string());
+    let mut group_echo = group;
+    group_echo["radios"][0]["tabId"] = json!(radios[0]);
+    group_echo["radios"][1]["tabId"] = json!(radios[1]);
+    let echo = |text_tabs: Value, email: &str| {
+        let mut one = person(1, 1);
+        one["email"] = json!(email);
+        one["tabs"] = json!({"textTabs": text_tabs, "radioGroupTabs": [group_echo.clone()]});
+        json!({"signers": [one]})
+    };
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    e.renderer.clear();
+
+    // The held tabs come back with a new email: the email changes (D-0133),
+    // the tabs do not, and no worker work runs.
+    let body = echo(json!([text_echo.clone()]), "changed@example.test");
+    let got = put_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(codes(&got.1, "recipientUpdateResults"), vec![""]);
+    assert_eq!(
+        one_row(e.read_recipients(id).await).email,
+        "changed@example.test"
+    );
+    assert_eq!(tabs_of(&e, id).await, held);
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(e.renderer.requests().is_empty());
+    let after = e.audit_after(id, records).await;
+    assert!(!after.iter().any(|(a, _)| a == "add_tabs"), "{after:?}");
+    let version = {
+        let now = e.read_envelope(id).await.version;
+        assert!(now > version);
+        now
+    };
+    let records = e.audit_records(id).await.len();
+
+    // One tab without a `tabId`: that item fails, and nothing changes.
+    let body = echo(json!([text_echo, fixed("70", "20")]), "again@example.test");
+    let got = put_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(
+        codes(&got.1, "recipientUpdateResults"),
+        vec!["ENVELOPE_INVALID_STATUS"]
+    );
+    assert_eq!(
+        one_row(e.read_recipients(id).await).email,
+        "changed@example.test"
+    );
+    assert_eq!(tabs_of(&e, id).await, held);
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// A sent envelope with no stored pages (as before this plan): the worker
+/// work of an add is done, but another change commits before its write.
+/// The call fails as a whole: no page row, no tab, no recipient of it.
+#[tokio::test]
+async fn after_send_pages_rolled_back_with_the_call() {
+    let renderer = ScriptedRenderer::by_call(ok_reply);
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = created_id(
+        &create(
+            &e,
+            &token,
+            &definition("sent", vec![inline_doc(1, &letter_hello())], json!({})),
+        )
+        .await,
+    );
+    forget_pages(&e, id, 1).await;
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let seen = renderer.requests().len();
+    let subject = |row: &mut signxline_store::EnvelopeRow| {
+        row.email_subject = "Changed meanwhile".to_owned();
+    };
+    let meanwhile = change_row(e.store.clone(), e.a.id, e.admin_viewer(), id, subject);
+    renderer.before_next(meanwhile);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let body = json!({"signers": [three]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_code(&got, "ENVELOPE_INVALID_STATUS");
+
+    // The worker opened the document; the other change committed first.
+    let requests = renderer.requests().split_off(seen);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        matches!(requests[0].calls.as_slice(), [Call::Open]),
+        "{requests:?}"
+    );
+    let row = e.read_envelope(id).await;
+    assert_eq!(row.version, version + 1);
+    assert_eq!(row.email_subject, "Changed meanwhile");
+    assert!(pages_of(&e, id, 1).await.is_empty());
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(sources_of(&e, id).await.is_empty());
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// The pages an add after the send opened are stored with its write, and
+/// a later call checks its tabs on them without opening the document again.
+/// No call of the worker after the send checks signatures or stamps.
+#[tokio::test]
+async fn after_send_pages_stored_with_the_call() {
+    let renderer = ScriptedRenderer::by_call(ok_reply);
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = created_id(
+        &create(
+            &e,
+            &token,
+            &definition("sent", vec![inline_doc(1, &letter_hello())], json!({})),
+        )
+        .await,
+    );
+    forget_pages(&e, id, 1).await;
+    let version = e.read_envelope(id).await.version;
+    let seen = renderer.requests().len();
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let got = post_recipients(&e, &token, id, &json!({"signers": [three]})).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![""]);
+    let requests = renderer.requests().split_off(seen);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        matches!(requests[0].calls.as_slice(), [Call::Open]),
+        "{requests:?}"
+    );
+    assert_no_send_checks(&requests);
+
+    let pages: Vec<(u32, f64, f64, u16)> = pages_of(&e, id, 1)
+        .await
+        .iter()
+        .map(|p| (p.page, p.width, p.height, p.rotation))
+        .collect();
+    assert_eq!(pages, vec![(1, 612.0, 792.0, 0)]);
+    // The pages only: the document is not marked prepared after the send.
+    let prep = &preps_of(&e, id).await[0];
+    assert_eq!(prep.prepared_build, None);
+    assert_eq!(prep.working_blob_id, None);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].recipient_id, 3);
+    assert_eq!(e.read_envelope(id).await.version, version + 1);
+
+    // Now stored: the next add is checked on them, with no worker call.
+    let stored = pages_of(&e, id, 1).await;
+    let mut four = person(4, 2);
+    four["tabs"] = json!({"signHereTabs": [fixed("612", "20")]});
+    let mut five = person(5, 2);
+    five["tabs"] = json!({"signHereTabs": [fixed("611", "791")]});
+    let body = json!({"signers": [four, five]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![BAD, ""]);
+    assert_eq!(renderer.requests().len(), seen + 1);
+    assert_eq!(pages_of(&e, id, 1).await, stored);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 3, 5]);
+    let five_tabs = of_recipient(&tabs_of(&e, id).await, 5);
+    assert_eq!(five_tabs.len(), 1);
+    let p = five_tabs[0].position.unwrap();
+    assert_eq!((p.x, p.y), (611, 791));
+}
+
+/// A sent envelope of `letter_hello` without stored pages, and the blob of
+/// its document 1.
+async fn sent_without_pages(e: &Env, token: &str) -> (EnvelopeId, BlobId) {
+    let body = definition("sent", vec![inline_doc(1, &letter_hello())], json!({}));
+    let id = created_id(&create(e, token, &body).await);
+    forget_pages(e, id, 1).await;
+    (id, e.read_documents(id).await[0].blob_id)
+}
+
+/// The next worker request of `renderer` waits until a page list of these
+/// sizes is stored for document 1 of `id` from `blob`, as by another read.
+fn store_meanwhile(
+    renderer: &ScriptedRenderer,
+    e: &Env,
+    (id, blob): (EnvelopeId, BlobId),
+    sizes: &[(f64, f64)],
+) -> Vec<PageRow> {
+    let rows: Vec<PageRow> = sizes
+        .iter()
+        .zip(1..)
+        .map(|(&(width, height), page)| PageRow {
+            document_id: 1,
+            page,
+            page_id: PageId::new(),
+            width,
+            height,
+            rotation: 0,
+        })
+        .collect();
+    let (store, account, viewer) = (e.store.clone(), e.a.id, e.admin_viewer());
+    let list = rows.clone();
+    renderer.before_next(async move {
+        let mut tx = store.begin().await.unwrap();
+        let got = tx
+            .insert_pages_if_none(account, &viewer, id, 1, blob, &list)
+            .await;
+        assert!(matches!(got, Ok(InsertPages::Inserted)));
+        tx.commit().await.unwrap();
+    });
+    rows
+}
+
+/// A page list stored by another read while the call's worker work ran is
+/// not written again: the call's tabs are checked on it in the write, and
+/// one off it fails its item alone (`PlacedTabs::checked_against`).
+#[tokio::test]
+async fn after_send_list_stored_meanwhile() {
+    let renderer = ScriptedRenderer::by_call(ok_reply);
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+
+    // The same list as `Open` answers: the add commits on it.
+    let (id, blob) = sent_without_pages(&e, &token).await;
+    let stored = store_meanwhile(&renderer, &e, (id, blob), &[(612.0, 792.0)]);
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let got = post_recipients(&e, &token, id, &json!({"signers": [three.clone()]})).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![""]);
+    assert_eq!(pages_of(&e, id, 1).await, stored);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].recipient_id, 3);
+
+    // A smaller page than the tab's corner: that item fails, the other
+    // item of the call commits.
+    let (id, blob) = sent_without_pages(&e, &token).await;
+    let stored = store_meanwhile(&renderer, &e, (id, blob), &[(100.0, 100.0)]);
+    three["tabs"] = json!({"signHereTabs": [fixed("200", "20")]});
+    let body = json!({"signers": [three, person(4, 2)]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![BAD, ""]);
+    let detail = &got.1["signers"][0]["errorDetails"]["message"];
+    assert!(detail.as_str().unwrap().contains("document 1"), "{}", got.1);
+    assert_eq!(pages_of(&e, id, 1).await, stored);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+}
+
+/// Answers as `ok_reply`; once `late` is set, only after two seconds.
+#[derive(Default)]
+struct LateRenderer {
+    late: AtomicBool,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Renderer for LateRenderer {
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if self.late.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let mut output = empty_output();
+        for call in &request.calls {
+            output.replies.push(ok_reply(call).unwrap());
+        }
+        Ok(output)
+    }
+}
+
+/// One `api.send_budget_secs` holds for the worker work of the whole call:
+/// the item whose work outlasts it fails with `UNABLE_TO_LOAD_DOCUMENT` on
+/// its first document, and so does a later item that needs worker work;
+/// an item without it commits.
+#[tokio::test]
+async fn after_send_budget_fails_items() {
+    let renderer = Arc::new(LateRenderer::default());
+    let worker: Arc<dyn Renderer> = renderer.clone();
+    let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+    let config = ApiConfig {
+        send_budget_secs: 1,
+        ..ApiConfig::default()
+    };
+    let e = env_full(config, Some(Arc::new(preparer))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let (id, _) = sent_without_pages(&e, &token).await;
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.late.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let mut five = person(5, 2);
+    five["tabs"] = json!({"signHereTabs": [fixed("30", "20")]});
+    let body = json!({"signers": [three, person(4, 2), five]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    let unable = "UNABLE_TO_LOAD_DOCUMENT";
+    assert_eq!(codes(&got.1, "signers"), vec![unable, "", unable]);
+    for at in [0, 2] {
+        let detail = &got.1["signers"][at]["errorDetails"]["message"];
+        assert_eq!(detail, "Document 1 could not be loaded.", "{}", got.1);
+    }
+    // The budget is spent once the first item's work ends: the second item
+    // fails before its worker request.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 1);
+    assert!(pages_of(&e, id, 1).await.is_empty());
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
 }

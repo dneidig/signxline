@@ -641,23 +641,6 @@ async fn sender_required_true_refused() {
 }
 
 #[tokio::test]
-async fn tabs_need_a_draft_until_9d() {
-    let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
-    let id = created_id(&create(&e, &token, &with_tabs("sent", json!({}))).await);
-    let mut two = person(2, 2);
-    two["tabs"] = json!({"textTabs": [fixed(10)]});
-    let body = json!({"signers": [two, person(3, 2)]});
-    let (status, got) = e
-        .on_envelope(op_post_recipients(), id, "/recipients", &token, Some(&body))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{got}");
-    assert_eq!(codes(&got, "signers"), vec!["ENVELOPE_INVALID_STATUS", ""]);
-    assert!(tabs_of(&e, id).await.0.is_empty());
-    assert_eq!(recipient_ids(&e, id).await, vec![1, 3]);
-}
-
-#[tokio::test]
 async fn error_messages_name_ids_only() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;

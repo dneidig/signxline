@@ -16,6 +16,8 @@
 #![allow(dead_code)]
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -187,12 +189,17 @@ impl Renderer for LocalRenderer {
 
 type Answer = Box<dyn Fn(&RenderRequest) -> Result<RenderOutput, RenderError> + Send + Sync>;
 
+/// Work a test runs before a renderer answers.
+type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Answers each request with what the test's function gives for it, and
-/// records the requests and the page-image cache reports.
+/// records the requests and the page-image cache reports. A request may
+/// first wait for work the test set ([`ScriptedRenderer::before_next`]).
 pub struct ScriptedRenderer {
     answer: Answer,
     log: Log,
     cache: Mutex<Vec<bool>>,
+    before: Mutex<Option<Hook>>,
 }
 
 impl ScriptedRenderer {
@@ -204,7 +211,14 @@ impl ScriptedRenderer {
             answer: Box::new(answer),
             log: Log::default(),
             cache: Mutex::new(Vec::new()),
+            before: Mutex::new(None),
         })
+    }
+
+    /// The next request, once recorded, waits until `work` has run before
+    /// it is answered (for a test of what commits meanwhile). Once only.
+    pub fn before_next(&self, work: impl Future<Output = ()> + Send + 'static) {
+        *self.before.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::pin(work));
     }
 
     /// Answers each call by `reply`, in order, stopping at the first error
@@ -255,6 +269,14 @@ impl ScriptedRenderer {
 impl Renderer for ScriptedRenderer {
     async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
         self.log.push(&request);
+        let hook = self
+            .before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(work) = hook {
+            work.await;
+        }
         (self.answer)(&request)
     }
 

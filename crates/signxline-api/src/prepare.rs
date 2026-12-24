@@ -8,7 +8,9 @@
 //!
 //! [`HeaderCheck`] only checks the PDF header and returns no pages: tests of
 //! Plan 1.3 keep it. [`WorkerPreparer`] is the server's: it runs spec §9.1
-//! steps 1 to 3 with the render worker and core. A send runs it under
+//! steps 1 to 3 with the render worker and core; in
+//! [`PrepareMode::AfterSend`] (spec §9.4, Task 9d) only `Open` on a document
+//! without stored pages, `FindAnchors` and the fixed-tab check. A send runs it under
 //! `tokio::time::timeout` of `api.send_budget_secs`; a timeout answers
 //! `UNABLE_TO_LOAD_DOCUMENT` with the first document's `documentId` (Plan
 //! 1.3, D-0006).
@@ -441,6 +443,10 @@ impl Preparer for WorkerPreparer {
         let specs: Vec<&AnchorSpec> = work.sources.iter().map(|s| &s.spec).collect();
         let keys = queries(&specs).map_err(|_| (invalid_on(first), first))?;
 
+        // After the send (spec §9.4) only `Open`, for a document without
+        // stored pages, and `FindAnchors` run: no signature check, no
+        // transform, no stamp check.
+        let after_send = work.mode == PrepareMode::AfterSend;
         let mut runs = Vec::with_capacity(work.documents.len());
         for doc in &work.documents {
             let document_id = doc.input.document_id;
@@ -455,6 +461,8 @@ impl Preparer for WorkerPreparer {
             let mut calls = Vec::new();
             if !doc.prepared {
                 calls.push(Call::Open);
+            }
+            if !doc.prepared && !after_send {
                 calls.push(Call::HasSignatures);
                 if doc.transform {
                     calls.push(Call::FormFields {
@@ -471,7 +479,7 @@ impl Preparer for WorkerPreparer {
                     max_total: MAX_MATCHES_TOTAL,
                 });
             }
-            if !doc.prepared {
+            if !doc.prepared && !after_send {
                 calls.push(Call::StampCheck {
                     text: STAMP_TEXT.to_owned(),
                 });
@@ -729,7 +737,8 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
                 document_id,
             ));
         };
-        if !doc.transform || doc.prepared {
+        // No transform runs after the send (spec §9.4).
+        if !doc.transform || doc.prepared || work.mode == PrepareMode::AfterSend {
             continue;
         }
         let (Some(fields), Some(rewritten)) = (&run.fields, &run.rewritten) else {

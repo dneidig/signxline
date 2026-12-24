@@ -35,13 +35,27 @@
 //! is limited to that group's document. Last come the envelope's limits:
 //! 10,000 tabs and 100 distinct anchor queries.
 //!
+//! **After the send** (spec §5.7, §9.4, plan reading 6, Task 9d). Tabs go
+//! only to a holder still `created`; for any other, an item with tabs left
+//! to add is `ENVELOPE_INVALID_STATUS` ([`EnvelopeTabs::draft`]). The rows
+//! [`plan`] made are then placed inline by [`place_after_send`], with no
+//! transaction open: `Open` on each document they need that has no stored
+//! pages, `FindAnchors` for their anchors on the working copy or the
+//! original, and the fixed-tab check, through the preparer in
+//! [`PrepareMode::AfterSend`] within `api.send_budget_secs`. No signature
+//! check, transform, stamp check or working copy runs. It gives the rows to
+//! write, the placed anchor tabs, the sources' states and the pages it
+//! opened ([`PlacedTabs`]), or the item's error; `write.rs` writes them in
+//! the call's one compare-and-set transaction.
+//!
 //! Nothing here names a value: errors carry item paths (`textTabs[2]`,
 //! `radioGroupTabs[0].value`) and IDs only, and every type that holds request
 //! text has a hand-written `Debug` of lengths and IDs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use axum::body::Bytes;
 use serde_json::{Map, Value};
 use signxline_core::envelope::{RecipientKind, caller_id};
 use signxline_core::geometry::PageBox;
@@ -52,13 +66,22 @@ use signxline_core::tabs::{
     REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, Tab, TabContext, TabError, TabInput,
     TabProps, TabType, check_tab,
 };
-use signxline_core::{EnvelopeId, TabId};
+use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
-    AnchorSourceRow, SourceFields, SourceState, TabKind, TabOrigin, TabPosition, TabRow,
+    AnchorSourceRow, BlobMeta, DocumentRow, PageRow, SourceFields, SourceState, TabKind, TabOrigin,
+    TabPosition, TabRow, Tx, Viewer,
 };
 
+use crate::envelopes::store_error;
 use crate::error::ApiError;
+use crate::guard::Caller;
+use crate::prepare::{
+    AnchorSourceWork, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
+    check_complete, invalid_on,
+};
 use crate::recipients::RecipientsInput;
+use crate::state::ApiState;
+use crate::write::{PagesWrite, corners_on, page_boxes};
 
 /// The name a radio group's ignored `tooltip` is logged under, once per
 /// account and process (spec §5.2, D-0005).
@@ -523,7 +546,7 @@ fn kind_name(kind: TabKind) -> &'static str {
 
 /// How many tabs these rows count for (spec §5.3): every row but a radio
 /// group's own (its radios count), and every `pending` source.
-fn count_of(tabs: &[TabRow], sources: &[AnchorSourceRow]) -> usize {
+pub(crate) fn count_of(tabs: &[TabRow], sources: &[AnchorSourceRow]) -> usize {
     let group = TabKind::Tab(TabType::RadioGroup);
     tabs.iter().filter(|t| t.tab_type != group).count()
         + sources
@@ -775,9 +798,15 @@ pub fn check_rows(
 /// caller may see them.
 pub struct EnvelopeTabs<'a> {
     pub envelope_id: EnvelopeId,
-    /// The envelope is a draft: tabs are added only to a draft until Task
-    /// 9d, so any other envelope refuses an item that has tabs left to add
-    /// with `ENVELOPE_INVALID_STATUS`.
+    /// The holder may take tabs (spec §5.7, Task 9d): the envelope is a
+    /// draft, or it is sent and the holder is still `created` (its tabs are
+    /// then placed inline, [`place_after_send`]). When false, an item with
+    /// tabs left to add is `ENVELOPE_INVALID_STATUS`, before it is checked;
+    /// one whose tabs are all held passes.
+    // READING: the field keeps Task 9b's name `draft`, as the create
+    // (`envelopes.rs`, not a file of Task 9d) builds it too; it now means
+    // "the holder takes tabs". The create sets it true: its recipients are
+    // all `created` before its send.
     pub draft: bool,
     pub documents: Vec<u32>,
     pub pages: &'a BTreeMap<u32, Vec<PageBox>>,
@@ -951,6 +980,511 @@ pub fn plan(
 /// `deleted`.
 pub fn holds_tabs(tabs: &[TabRow], sources: &[AnchorSourceRow]) -> bool {
     !tabs.is_empty() || sources.iter().any(|s| s.state != SourceState::Deleted)
+}
+
+// ---------------------------------------------------------- after the send
+
+/// What the tabs of one holder add (spec §5.7, §9.4): on a draft only its
+/// rows ([`TabWrites`]); after the send also the anchor tabs placed inline,
+/// the sources placed and absent, and the pages the call opened that the
+/// rows rest on. `Debug` shows IDs, counts and what the rows' own `Debug`
+/// shows, never a label, a value or an anchor string.
+#[derive(Clone, Default)]
+pub(crate) struct PlacedTabs {
+    /// The rows and the sources, which are written `pending`.
+    pub(crate) writes: TabWrites,
+    /// The anchor tabs placed (origin `anchor`).
+    pub(crate) placed: Vec<TabRow>,
+    pub(crate) placed_sources: Vec<TabId>,
+    pub(crate) absent_sources: Vec<TabId>,
+    /// The pages of the documents this call opened that the rows need.
+    pub(crate) pages: Vec<PagesWrite>,
+}
+
+impl fmt::Debug for PlacedTabs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pages: Vec<(u32, usize, usize)> = self
+            .pages
+            .iter()
+            .map(|p| (p.document_id, p.pages.len(), p.checks.len()))
+            .collect();
+        f.debug_struct("PlacedTabs")
+            .field("writes", &self.writes)
+            .field("placed", &self.placed)
+            .field("placed_sources", &self.placed_sources)
+            .field("absent_sources", &self.absent_sources)
+            .field("pages", &pages)
+            .finish()
+    }
+}
+
+impl PlacedTabs {
+    /// The rows of a draft, which preparation places later.
+    pub(crate) fn of(writes: TabWrites) -> PlacedTabs {
+        PlacedTabs {
+            writes,
+            ..PlacedTabs::default()
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+            && self.placed.is_empty()
+            && self.placed_sources.is_empty()
+            && self.absent_sources.is_empty()
+            && self.pages.is_empty()
+    }
+
+    /// How many tabs these leave on the envelope once written: every row
+    /// but a radio group's own, and every placed tab (a source placed or
+    /// absent no longer counts).
+    pub(crate) fn count(&self) -> usize {
+        let group = TabKind::Tab(TabType::RadioGroup);
+        let rows = self.writes.tabs.iter().filter(|t| t.tab_type != group);
+        let pending = self
+            .writes
+            .sources
+            .iter()
+            .filter(|s| !self.placed_sources.contains(&s.source_id))
+            .filter(|s| !self.absent_sources.contains(&s.source_id));
+        rows.count() + pending.count() + self.placed.len()
+    }
+
+    /// The details of their audit event: [`TabWrites::audit_details`], and
+    /// after it each placed tab with an ID of its own (the first tab of a
+    /// source has the source's ID, which is listed already), as
+    /// `tabId:type`.
+    pub(crate) fn audit_details(&self, holder: u32) -> BTreeMap<String, String> {
+        let mut details = self.writes.audit_details(holder);
+        let listed: BTreeSet<TabId> = self
+            .writes
+            .tabs
+            .iter()
+            .map(|t| t.tab_id)
+            .chain(self.writes.sources.iter().map(|s| s.source_id))
+            .collect();
+        let more: Vec<String> = self
+            .placed
+            .iter()
+            .filter(|t| !listed.contains(&t.tab_id))
+            .map(|t| format!("{}:{}", t.tab_id, kind_name(t.tab_type)))
+            .collect();
+        if !more.is_empty()
+            && let Some(tabs) = details.get_mut("tabs")
+        {
+            for entry in more {
+                if !tabs.is_empty() {
+                    tabs.push(',');
+                }
+                tabs.push_str(&entry);
+            }
+        }
+        details
+    }
+
+    /// These tabs as the write's own read finds the stored pages (`stored`):
+    /// a document this call opened whose list a read has stored since the
+    /// call's first read is not written again, and the tabs on it must lie
+    /// on that list, else the item fails with `INVALID_REQUEST_PARAMETER`
+    /// on that document (spec §9.4, Task 6's `ListExists`).
+    pub(crate) fn checked_against(
+        mut self,
+        stored: &BTreeMap<u32, Vec<PageBox>>,
+    ) -> Result<PlacedTabs, ApiError> {
+        let mut kept = Vec::with_capacity(self.pages.len());
+        for write in self.pages {
+            match stored.get(&write.document_id) {
+                Some(pages) if !corners_on(&write.checks, pages) => {
+                    return Err(invalid_on(write.document_id));
+                }
+                Some(_) => {}
+                None => kept.push(write),
+            }
+        }
+        self.pages = kept;
+        Ok(self)
+    }
+}
+
+/// A document of a sent envelope as [`place_after_send`] needs it: its
+/// current blob (its working copy, else its original), its stored pages,
+/// the pages this call opened, and its bytes once read. `Debug` shows IDs,
+/// counts and the bytes' length only.
+struct SentDocument {
+    document_id: u32,
+    file_extension: String,
+    blob: BlobMeta,
+    stored: Option<Vec<PageBox>>,
+    opened: Option<Vec<PageRow>>,
+    bytes: Option<Bytes>,
+}
+
+impl fmt::Debug for SentDocument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentDocument")
+            .field("document_id", &self.document_id)
+            .field("file_extension", &self.file_extension)
+            .field("blob_id", &self.blob.id)
+            .field("stored", &self.stored.as_ref().map(Vec::len))
+            .field("opened", &self.opened.as_ref().map(Vec::len))
+            .field("bytes_len", &self.bytes.as_ref().map(Bytes::len))
+            .finish()
+    }
+}
+
+impl SentDocument {
+    /// Its pages: the stored ones, else those this call opened.
+    fn pages(&self) -> Option<Vec<PageBox>> {
+        self.stored
+            .clone()
+            .or_else(|| self.opened.as_deref().map(page_boxes))
+    }
+
+    /// Its current blob's bytes, read once per call, with no transaction
+    /// open.
+    async fn bytes(&mut self, state: &ApiState, caller: &Caller) -> Result<Bytes, ApiError> {
+        if let Some(bytes) = &self.bytes {
+            return Ok(bytes.clone());
+        }
+        let bytes = state
+            .blobs
+            .get(&caller.account, &self.blob)
+            .await
+            .map_err(|e| ApiError::internal("blob get", &e))?;
+        let bytes = Bytes::from(bytes);
+        self.bytes = Some(bytes.clone());
+        Ok(bytes)
+    }
+}
+
+/// A sent envelope's documents as [`place_after_send`] reads and keeps
+/// them for one call: what one item's placement opened, the next one's
+/// uses. `Debug` shows IDs and counts.
+#[derive(Debug)]
+pub(crate) struct SentEnvelope {
+    pub(crate) envelope_id: EnvelopeId,
+    documents: Vec<SentDocument>,
+}
+
+impl SentEnvelope {
+    /// Reads, in `tx` (the call's first read), the current blob of each of
+    /// `documents`, with the account and the `Viewer`; `stored` are their
+    /// stored pages (`Held::pages`).
+    // READING: after the send a document's stored list counts whatever
+    // build stored it or marked the document (spec §9.4); only a document
+    // without any stored page is opened.
+    pub(crate) async fn read(
+        tx: &mut (dyn Tx + '_),
+        account: AccountId,
+        viewer: &Viewer,
+        envelope_id: EnvelopeId,
+        documents: &[DocumentRow],
+        stored: &BTreeMap<u32, Vec<PageBox>>,
+    ) -> Result<SentEnvelope, ApiError> {
+        let preps = tx
+            .document_preps(account, viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let mut out = Vec::with_capacity(documents.len());
+        for doc in documents {
+            let current = preps
+                .iter()
+                .find(|p| p.document_id == doc.document_id)
+                .and_then(|p| p.working_blob_id)
+                .unwrap_or(doc.blob_id);
+            let blob = tx
+                .get_blob_meta(account, current)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| ApiError::internal("tabs", &"a document has no blob row"))?;
+            out.push(SentDocument {
+                document_id: doc.document_id,
+                file_extension: doc.file_extension.clone(),
+                blob,
+                stored: stored.get(&doc.document_id).cloned(),
+                opened: None,
+                bytes: None,
+            });
+        }
+        Ok(SentEnvelope {
+            envelope_id,
+            documents: out,
+        })
+    }
+
+    /// The pages known now: the stored ones, and those this call opened.
+    pub(crate) fn pages(&self) -> BTreeMap<u32, Vec<PageBox>> {
+        self.documents
+            .iter()
+            .filter_map(|d| Some((d.document_id, d.pages()?)))
+            .collect()
+    }
+
+    fn find(&self, document_id: u32) -> Option<&SentDocument> {
+        self.documents.iter().find(|d| d.document_id == document_id)
+    }
+
+    fn find_mut(&mut self, document_id: u32) -> Option<&mut SentDocument> {
+        self.documents
+            .iter_mut()
+            .find(|d| d.document_id == document_id)
+    }
+}
+
+/// Places the rows `writes` that [`plan`] made for `holder` on a sent
+/// envelope (spec §9.4, plan reading 6), with no transaction open:
+///
+/// - the documents they need: a fixed tab's or radio's document, every
+///   document for an anchor tab, the group's document for an anchored
+///   radio;
+/// - one request per document that needs one, through the preparer in
+///   [`PrepareMode::AfterSend`] on the `Send` slot, before `deadline` (the
+///   call's `api.send_budget_secs`): `Open` when it has no pages yet, and
+///   `FindAnchors` with every query of these anchors when one may search
+///   it;
+/// - the fixed-tab check, and the anchors placed, against those pages.
+///
+/// `others` counts the envelope's tabs besides these (stored, and added by
+/// the call before). Gives the rows to write, the placed tabs, the sources'
+/// states and the pages the rows need that this call opened, or the item's
+/// error (`ApiError::Internal` is a server fault, the whole call's). The
+/// pages it opens are kept in `sent` for the next item, whatever becomes of
+/// this one. Task 11's `POST …/tabs` calls it too.
+pub(crate) async fn place_after_send(
+    state: &ApiState,
+    caller: &Caller,
+    sent: &mut SentEnvelope,
+    holder: u32,
+    writes: TabWrites,
+    others: usize,
+    deadline: tokio::time::Instant,
+) -> Result<PlacedTabs, ApiError> {
+    if writes.is_empty() {
+        return Ok(PlacedTabs::default());
+    }
+    let fault = |what: &'static str| ApiError::internal("tabs", &what);
+    check_rows(&writes, sent.envelope_id, holder)?;
+    let group = TabKind::Tab(TabType::RadioGroup);
+    let others = others + writes.tabs.iter().filter(|t| t.tab_type != group).count();
+    if others > MAX_TABS_PER_ENVELOPE {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+
+    let mut needed: BTreeSet<u32> = BTreeSet::new();
+    let mut fixed = Vec::new();
+    for t in &writes.tabs {
+        if let (Some(document_id), Some(p)) = (t.document_id, t.position) {
+            needed.insert(document_id);
+            fixed.push(FixedTabWork {
+                tab_id: t.tab_id,
+                document_id,
+                page: p.page,
+                x: p.x,
+                y: p.y,
+                // No `tabLabel` matching after the send: no transform runs.
+                label: String::new(),
+                radio: t.tab_type == TabKind::Radio,
+            });
+        }
+    }
+    for s in &writes.sources {
+        match s.anchor.only_document {
+            Some(document_id) => {
+                needed.insert(document_id);
+            }
+            None => needed.extend(sent.documents.iter().map(|d| d.document_id)),
+        }
+    }
+    if needed.iter().any(|d| sent.find(*d).is_none()) {
+        return Err(fault("a tab of no document of the envelope"));
+    }
+
+    let mut out = PlacedTabs::of(writes);
+    let opens = needed
+        .iter()
+        .any(|d| sent.find(*d).is_some_and(|doc| doc.pages().is_none()));
+    if out.writes.sources.is_empty() && !opens {
+        // Every page is known: the fixed-tab check alone, as on a draft.
+        for tab in &fixed {
+            let pages = sent
+                .find(tab.document_id)
+                .and_then(SentDocument::pages)
+                .ok_or_else(|| fault("a fixed tab on a document without pages"))?;
+            if !corners_on(&[(tab.page, tab.x, tab.y)], &pages) {
+                return Err(invalid_on(tab.document_id));
+            }
+        }
+    } else {
+        let mut documents = Vec::with_capacity(needed.len());
+        for document_id in &needed {
+            let doc = sent
+                .find_mut(*document_id)
+                .ok_or_else(|| fault("a tab of no document of the envelope"))?;
+            let bytes = doc.bytes(state, caller).await?;
+            let pages = doc.pages();
+            documents.push(DocumentWork {
+                input: PreparedInput {
+                    document_id: *document_id,
+                    file_extension: doc.file_extension.clone(),
+                    bytes,
+                },
+                transform: false,
+                assign_to: None,
+                prepared: pages.is_some(),
+                pages,
+            });
+        }
+        let sources = out
+            .writes
+            .sources
+            .iter()
+            .map(|s| AnchorSourceWork {
+                source_id: s.source_id,
+                recipient_id: s.recipient_id,
+                label: String::new(),
+                spec: s.anchor.clone(),
+            })
+            .collect();
+        let work = PrepareWork {
+            mode: PrepareMode::AfterSend,
+            documents,
+            sources,
+            fixed: fixed.clone(),
+            sender_labels: BTreeMap::new(),
+            recipients: Vec::new(),
+            stored_tab_count: others,
+            blocked: None,
+        };
+        let first = needed.first().copied().unwrap_or(0);
+        // READING: one budget of `api.send_budget_secs` holds for the
+        // worker work of the whole call; an item whose work does not end
+        // within it fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+        // document, as a send does (D-0006), and so does every later item
+        // that needs worker work.
+        // The budget may be spent before this item's work starts: then it
+        // fails at once, whatever the worker would answer.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ApiError::UnableToLoadDocument { document_id: first });
+        }
+        let run = state.preparer.prepare(&work);
+        let prepared = match tokio::time::timeout_at(deadline, run).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err((err, _document_id))) => return Err(err),
+            Err(_elapsed) => return Err(ApiError::UnableToLoadDocument { document_id: first }),
+        };
+        // Fails closed, whatever the preparer was.
+        check_complete(&work, &prepared)?;
+        if !prepared.working_copies.is_empty()
+            || !prepared.transformed.is_empty()
+            || !prepared.sender_values.is_empty()
+        {
+            return Err(fault("a placement after the send changed a document"));
+        }
+        for doc in work.documents.iter().filter(|d| !d.prepared) {
+            let document_id = doc.input.document_id;
+            let sizes = prepared
+                .documents
+                .iter()
+                .find(|p| p.document_id == document_id)
+                .map_or(&[][..], |p| p.pages.as_slice());
+            if sizes.is_empty() {
+                return Err(fault("a document after the send was not opened"));
+            }
+            let rows = sizes
+                .iter()
+                .zip(1..)
+                .map(|(s, page)| PageRow {
+                    document_id,
+                    page,
+                    page_id: PageId::new(),
+                    width: s.width,
+                    height: s.height,
+                    rotation: s.rotation,
+                })
+                .collect();
+            let opened = sent
+                .find_mut(document_id)
+                .ok_or_else(|| fault("a tab of no document of the envelope"))?;
+            opened.opened = Some(rows);
+        }
+        for placed in &prepared.placed {
+            let source = out
+                .writes
+                .sources
+                .iter()
+                .find(|s| s.source_id == placed.source)
+                .ok_or_else(|| fault("a placed tab of no source"))?;
+            let (Some(width), Some(height)) = (source.fields.width, source.fields.height) else {
+                return Err(fault("an anchor source has no size"));
+            };
+            let radio = source.tab_type == TabKind::Radio;
+            out.placed.push(TabRow {
+                envelope_id: sent.envelope_id,
+                tab_id: placed.tab_id,
+                recipient_id: source.recipient_id,
+                tab_type: source.tab_type,
+                parent_tab_id: if radio { source.group_tab_id } else { None },
+                origin: TabOrigin::Anchor {
+                    source_id: source.source_id,
+                },
+                document_id: Some(placed.position.document_id),
+                position: Some(TabPosition {
+                    page: placed.position.page,
+                    x: placed.position.x,
+                    y: placed.position.y,
+                    width,
+                    height,
+                }),
+                label: source.fields.label.clone(),
+                value: source.fields.value.clone(),
+                locked: source.fields.locked,
+                required: source.fields.required,
+                tab_order: source.fields.tab_order,
+                props: source.fields.props.clone(),
+                seq: 0,
+            });
+            if !out.placed_sources.contains(&placed.source) {
+                out.placed_sources.push(placed.source);
+            }
+        }
+        out.absent_sources = prepared.absent_sources.clone();
+        if out.placed.iter().any(|t| t.recipient_id != holder) {
+            return Err(fault("a placed tab of another recipient"));
+        }
+    }
+
+    // The pages this call opened that the rows need, with the corners on
+    // them, for the write (`write.rs`, `write_pages`).
+    for document_id in &needed {
+        let doc = sent
+            .find(*document_id)
+            .ok_or_else(|| fault("a tab of no document of the envelope"))?;
+        if doc.stored.is_some() {
+            continue;
+        }
+        let Some(rows) = &doc.opened else {
+            return Err(fault("a document after the send has no pages"));
+        };
+        let on_it = |d: Option<u32>| d == Some(*document_id);
+        let checks = fixed
+            .iter()
+            .filter(|t| t.document_id == *document_id)
+            .map(|t| (t.page, t.x, t.y))
+            .chain(
+                out.placed
+                    .iter()
+                    .filter(|t| on_it(t.document_id))
+                    .filter_map(|t| t.position.map(|p| (p.page, p.x, p.y))),
+            )
+            .collect();
+        out.pages.push(PagesWrite {
+            document_id: *document_id,
+            opened_blob: doc.blob.id,
+            pages: rows.clone(),
+            checks,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1457,8 +1991,9 @@ mod tests {
         let writes = plan(&env, &TabWrites::default(), 1, &more, false).unwrap();
         assert_eq!(writes.tabs.len(), 2);
 
-        // Once sent (until Task 9d): an echo of what is held passes, a tab
-        // left to add is `ENVELOPE_INVALID_STATUS`, before it is checked.
+        // A holder that takes no tabs (after the send, no longer `created`):
+        // an echo of what is held passes, a tab left to add is
+        // `ENVELOPE_INVALID_STATUS`, before it is checked.
         let sent = EnvelopeTabs {
             draft: false,
             ..envelope(id, &pages, &stored.tabs, &stored.sources)
@@ -1646,5 +2181,140 @@ mod tests {
         assert!(!a.allow_white_space);
         assert_eq!(a.alignment, Alignment::Right);
         assert_eq!(a.only_document, None);
+    }
+
+    /// A placed tab of `source`, on page 1 of document 1 at `x`.
+    fn placed_of(source: &AnchorSourceRow, tab_id: TabId, x: i64) -> TabRow {
+        TabRow {
+            envelope_id: source.envelope_id,
+            tab_id,
+            recipient_id: source.recipient_id,
+            tab_type: source.tab_type,
+            parent_tab_id: None,
+            origin: TabOrigin::Anchor {
+                source_id: source.source_id,
+            },
+            document_id: Some(1),
+            position: Some(TabPosition {
+                page: 1,
+                x,
+                y: 10,
+                width: 140,
+                height: 40,
+            }),
+            label: source.fields.label.clone(),
+            value: source.fields.value.clone(),
+            locked: source.fields.locked,
+            required: source.fields.required,
+            tab_order: source.fields.tab_order,
+            props: source.fields.props.clone(),
+            seq: 0,
+        }
+    }
+
+    /// Task 9d, brief point 8: what is placed after the send shows IDs and
+    /// counts only, and its audit details name `tabId:type` only.
+    #[test]
+    fn placed_tabs_debug_hides_values() {
+        let writes = planned(json!({
+            "textTabs": [{"documentId": "1", "pageNumber": "1", "xPosition": "1",
+                          "yPosition": "1", "value": MARKER, "tabLabel": MARKER}],
+            "signHereTabs": [{"anchorString": MARKER, "tabLabel": MARKER}],
+        }))
+        .unwrap();
+        let source = writes.sources[0].clone();
+        let second = TabId::new();
+        let placed = PlacedTabs {
+            placed: vec![
+                placed_of(&source, source.source_id, 5),
+                placed_of(&source, second, 50),
+            ],
+            placed_sources: vec![source.source_id],
+            pages: vec![PagesWrite {
+                document_id: 1,
+                opened_blob: signxline_core::BlobId::new(),
+                pages: Vec::new(),
+                checks: vec![(1, 5, 10)],
+            }],
+            ..PlacedTabs::of(writes.clone())
+        };
+        let shown = format!("{placed:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(shown.contains(&second.to_string()), "{shown}");
+
+        let details = placed.audit_details(1);
+        let tabs = &details["tabs"];
+        assert!(!tabs.contains("MARKER"), "{tabs}");
+        // The source's own ID once, the second placed tab after it.
+        let expected = format!(
+            "{}:text,{}:signHere,{second}:signHere",
+            writes.tabs[0].tab_id, source.source_id
+        );
+        assert_eq!(tabs, &expected);
+        // Text tab and two placed tabs; the source counts no more.
+        assert_eq!(placed.count(), 3);
+        assert_eq!(PlacedTabs::of(writes).count(), 2);
+    }
+
+    /// Task 9d: a list stored by a read since the call's first read is
+    /// not written again, and the tabs on it must fit it.
+    #[test]
+    fn placed_tabs_checked_against_stored_pages() {
+        let letter = PageBox {
+            number: 1,
+            width: 612.0,
+            height: 792.0,
+            rotation: 0,
+        };
+        let opened = |checks: Vec<(u32, i64, i64)>| PlacedTabs {
+            pages: vec![PagesWrite {
+                document_id: 1,
+                opened_blob: signxline_core::BlobId::new(),
+                pages: Vec::new(),
+                checks,
+            }],
+            ..PlacedTabs::default()
+        };
+        let none = BTreeMap::new();
+        let kept = opened(vec![(1, 700, 10)]).checked_against(&none).unwrap();
+        assert_eq!(kept.pages.len(), 1);
+        let stored = BTreeMap::from([(1, vec![letter])]);
+        let fits = opened(vec![(1, 611, 10)]).checked_against(&stored).unwrap();
+        assert!(fits.pages.is_empty());
+        for off in [(1, 612, 10), (2, 1, 1)] {
+            assert_eq!(
+                opened(vec![off]).checked_against(&stored).unwrap_err(),
+                invalid_on(1)
+            );
+        }
+    }
+
+    #[test]
+    fn sent_document_debug_hides_bytes() {
+        let doc = SentDocument {
+            document_id: 3,
+            file_extension: "pdf".to_owned(),
+            blob: BlobMeta {
+                id: signxline_core::BlobId::new(),
+                account_id: AccountId::new(),
+                sha256: [0; 32],
+                size: 21,
+                content_type: "application/pdf".to_owned(),
+                wrapped_dek: signxline_core::WrappedKey {
+                    kek_id: "k".to_owned(),
+                    nonce: [0; 12],
+                    ciphertext: Vec::new(),
+                },
+                storage_key: "key".to_owned(),
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+            },
+            stored: None,
+            opened: None,
+            bytes: Some(Bytes::from_static(b"%PDF-1.7 MARKER-9d-1")),
+        };
+        let shown = format!("{doc:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(!shown.contains("PDF"), "{shown}");
+        assert!(shown.contains("bytes_len: Some(20)"), "{shown}");
     }
 }

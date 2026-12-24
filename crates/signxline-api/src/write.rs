@@ -40,6 +40,16 @@
 //! The metas it takes are deleted after the commit, best effort. No
 //! preparation row is written outside such a write (brief point 2).
 //!
+//! **After the send** (spec §9.4, Plan 1.4b Task 9d). A change may carry
+//! the tabs `tabs::place_after_send` placed inline ([`Change::add_placed`]):
+//! the pages it opened ([`PagesWrite`]), written with
+//! `insert_pages_if_none` after the custom fields and before the tabs, then
+//! the tabs and pending sources, then the placed anchor tabs and the
+//! sources' states through [`write_preparation`], all in the change's one
+//! transaction, with no `prepare` event: the call's `add_tabs` event names
+//! them. Such a write runs with [`Retry::Never`], so a call that loses
+//! stores neither its pages nor its tabs.
+//!
 //! **The prepare job** (spec §9.2, reading 3). A write that adds tabs to a
 //! draft with no stored preparation error or block enqueues the
 //! `prepare_envelope` job at the envelope's new version, in its own
@@ -53,12 +63,12 @@ use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
 };
-use signxline_core::geometry::PageBox;
-use signxline_core::{AccountId, EnvelopeId, TabId};
+use signxline_core::geometry::{PageBox, on_page};
+use signxline_core::{AccountId, BlobId, EnvelopeId, TabId};
 use signxline_store::{
     AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, Derived, Detach, DocumentPrepRow,
-    DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Placed, RecipientRow, SourceState,
-    TabFilter, TabRow, Tx, Viewer,
+    DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, PageRow, Placed, RecipientRow,
+    SourceState, TabFilter, TabRow, Tx, Viewer,
 };
 use time::OffsetDateTime;
 
@@ -67,7 +77,7 @@ use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::intake;
 use crate::state::ApiState;
-use crate::tabs::{ADD_TABS_ACTION, TabWrites};
+use crate::tabs::{ADD_TABS_ACTION, PlacedTabs, TabWrites};
 
 /// How often a write is run at most. A write loses only to one that won, so
 /// this many writes of one envelope at the same time all succeed.
@@ -403,8 +413,45 @@ pub(crate) struct Change<T> {
     /// The rows of a preparation, written after the tabs
     /// ([`write_preparation`]).
     pub(crate) preparation: Option<PreparationWrite>,
+    /// The pages tabs placed after the send rest on, written before the
+    /// tabs ([`write_pages`]); one entry per document.
+    pub(crate) pages: Vec<PagesWrite>,
     /// What [`write_envelope`] returns once the change is committed.
     pub(crate) value: T,
+}
+
+/// The pages of a document that a call after the send opened (spec §9.4),
+/// with the blob it opened (its working copy, else its original) and the
+/// top-left corners (page, x, y) of the call's tabs that lie on that
+/// document. Page sizes and positions only: nothing of the document.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PagesWrite {
+    pub(crate) document_id: u32,
+    pub(crate) opened_blob: BlobId,
+    pub(crate) pages: Vec<PageRow>,
+    pub(crate) checks: Vec<(u32, i64, i64)>,
+}
+
+/// Whether every corner of `checks` lies on its page of `pages`.
+pub(crate) fn corners_on(checks: &[(u32, i64, i64)], pages: &[PageBox]) -> bool {
+    checks.iter().all(|(page, x, y)| {
+        pages
+            .iter()
+            .find(|p| p.number == *page)
+            .is_some_and(|p| on_page(*x, *y, p))
+    })
+}
+
+/// Page rows as boxes.
+pub(crate) fn page_boxes(rows: &[PageRow]) -> Vec<PageBox> {
+    rows.iter()
+        .map(|p| PageBox {
+            number: p.page,
+            width: p.width,
+            height: p.height,
+            rotation: p.rotation,
+        })
+        .collect()
 }
 
 impl<T> Change<T> {
@@ -426,6 +473,7 @@ impl<T> Change<T> {
             custom_fields: Vec::new(),
             tabs: TabWrites::default(),
             preparation: None,
+            pages: Vec::new(),
             value,
         }
     }
@@ -446,6 +494,7 @@ impl<T> Change<T> {
             custom_fields: self.custom_fields,
             tabs: self.tabs,
             preparation: self.preparation,
+            pages: self.pages,
             value,
         }
     }
@@ -467,16 +516,44 @@ impl<T> Change<T> {
             .push((audit_effect(action, details), self.state.status));
     }
 
-    /// Adds the tabs `writes` adds to the recipient `holder`, with their
-    /// audit event (by `tabId` and type only, spec §5.7). Nothing for none.
-    pub(crate) fn add_tabs(&mut self, holder: u32, writes: TabWrites) {
-        if writes.is_empty() {
+    /// Adds the tabs `placed` adds to the recipient `holder`, with their
+    /// audit event (by `tabId` and type only, spec §5.7): its rows and
+    /// sources, and, after the send, the anchor tabs placed inline, the
+    /// sources' states and the pages they rest on (module documentation).
+    /// Nothing for none.
+    pub(crate) fn add_placed(&mut self, holder: u32, placed: PlacedTabs) {
+        if placed.is_empty() {
             return;
         }
-        let details = writes.audit_details(holder);
+        let details = placed.audit_details(holder);
         self.events
             .push((audit_effect(ADD_TABS_ACTION, details), self.state.status));
+        let PlacedTabs {
+            writes,
+            placed,
+            placed_sources,
+            absent_sources,
+            pages,
+        } = placed;
         self.tabs.extend(writes);
+        if !(placed.is_empty() && placed_sources.is_empty() && absent_sources.is_empty()) {
+            let preparation = self
+                .preparation
+                .get_or_insert_with(PreparationWrite::default);
+            preparation.placed.extend(placed);
+            preparation.placed_sources.extend(placed_sources);
+            preparation.absent_sources.extend(absent_sources);
+        }
+        for write in pages {
+            match self
+                .pages
+                .iter_mut()
+                .find(|p| p.document_id == write.document_id)
+            {
+                Some(known) => known.checks.extend(write.checks),
+                None => self.pages.push(write),
+            }
+        }
     }
 
     /// Writes the preparation `write` with this change, with its `prepare`
@@ -510,6 +587,7 @@ impl<T> Change<T> {
             || !self.custom_fields.is_empty()
             || !self.tabs.is_empty()
             || self.preparation.as_ref().is_some_and(|p| !p.is_empty())
+            || !self.pages.is_empty()
     }
 
     /// The envelope's row after the change. `last_status_at` moves only with
@@ -731,6 +809,7 @@ where
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
+    write_pages(&mut *tx, target, &change.pages).await?;
     write_tabs(&mut *tx, target, &change.tabs).await?;
     let mut taken = Vec::new();
     if let Some(preparation) = &change.preparation {
@@ -938,6 +1017,63 @@ async fn write_custom_fields(
         }
         .map_err(store_error)?;
         done(written, "a custom field was not written")?;
+    }
+    Ok(())
+}
+
+/// Stores the pages a call after the send opened, in `tx`, each with
+/// `insert_pages_if_none` (spec §9.4, Task 6's conditions). `Inserted`: done.
+/// `ListExists`: the list a read stored meanwhile is read in `tx`, and every
+/// corner of the call's tabs on that document must lie on it.
+// READING: a stored list that the call's tabs do not fit ends the whole
+// call as a lost race (`ENVELOPE_INVALID_STATUS`, nothing stored): the
+// change has been decided and cannot leave out one item any more. The
+// closure of such a write already checks each item against a list that a
+// read stored before the write's own read (`Held::pages`), so this only
+// meets a list committed between that read and this insert.
+// READING: `BlobNotCurrent` cannot happen after the send, as documents and
+// working copies no longer change: it is a server fault, the whole call
+// fails closed with `500`.
+async fn write_pages(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    writes: &[PagesWrite],
+) -> Result<(), WriteError> {
+    let account = target.caller.account.id;
+    let viewer = target.caller.viewer;
+    let envelope_id = target.envelope_id;
+    for write in writes {
+        let inserted = tx
+            .insert_pages_if_none(
+                account,
+                &viewer,
+                envelope_id,
+                write.document_id,
+                write.opened_blob,
+                &write.pages,
+            )
+            .await
+            .map_err(store_error)?;
+        match inserted {
+            InsertPages::Inserted => {}
+            InsertPages::ListExists => {
+                let stored = tx
+                    .pages(account, &viewer, envelope_id, write.document_id)
+                    .await
+                    .map_err(store_error)?;
+                let stored = page_boxes(&stored);
+                if stored.is_empty() || !corners_on(&write.checks, &stored) {
+                    return Err(WriteError::Lost);
+                }
+            }
+            InsertPages::BlobNotCurrent => {
+                return Err(ApiError::internal(
+                    "write",
+                    &"an opened document's blob is no longer current",
+                )
+                .into());
+            }
+        }
     }
     Ok(())
 }
