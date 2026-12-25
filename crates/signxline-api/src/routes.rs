@@ -22,9 +22,9 @@ use crate::documents;
 use crate::envelopes;
 use crate::error::ApiError;
 use crate::folders;
-use crate::guard::Caller;
 use crate::host::require_rest_host;
 use crate::list;
+use crate::pages;
 use crate::recipients;
 use crate::state::ApiState;
 use crate::tabs;
@@ -487,9 +487,8 @@ fn handler_for(
         }
         Operation::TabsGetDocumentTabs => get(tabs::get_document_tabs),
         Operation::FormDataGetFormData => get(tabs::get_form_data),
-        // Served from Task 12 of Plan 1.4b; until then `500`.
-        Operation::PagesGetPageImages => get(not_served_yet),
-        Operation::PagesGetPageImage => get(not_served_yet),
+        Operation::PagesGetPageImages => get(pages::get_page_images),
+        Operation::PagesGetPageImage => get(pages::get_page_image),
         Operation::ConnectGetConnectConfigs => get(connect::list_configs),
         Operation::ConnectPostConnectConfiguration => post(connect::create_config).layer(small),
         Operation::ConnectPutConnectConfiguration => put(connect::update_config).layer(small),
@@ -499,14 +498,6 @@ fn handler_for(
         Operation::ConnectHmacCreateConnectSecret => post(connect::create_secret),
         Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
     }
-}
-
-/// The handler of an operation that is in the contract but not built yet
-/// (Plan 1.4b, Tasks 11 and 12 replace it). It takes [`Caller`], so the
-/// bearer check, the account guard and the `signature` scope run first, and
-/// then answers `500` with an empty body, reading nothing.
-pub async fn not_served_yet(_caller: Caller) -> ApiError {
-    ApiError::internal("route", &"not served yet")
 }
 
 /// No operation matches the path.

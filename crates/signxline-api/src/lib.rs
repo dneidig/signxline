@@ -8,7 +8,8 @@
 //! §8.8), document intake, the operations on envelopes, their recipients,
 //! documents, custom fields and audit events (spec §8.2, §8.3, §8.6), and
 //! the account's consumer disclosure (spec §8.7), and its Connect
-//! configurations and HMAC keys (Plan 1.7). It depends on `signxline-core`,
+//! configurations and HMAC keys (Plan 1.7), and the pages and page images
+//! of a document with their cache (Plan 1.4b spec §8). It depends on `signxline-core`,
 //! `signxline-store`, `signxline-oauth`, `signxline-connect` and
 //! `signxline-convert`, never on `apps/signxline` or `signxline-pdf` (its
 //! tests use `signxline-pdf` and `png` for an in-process renderer, as
@@ -32,6 +33,7 @@ pub mod jobs;
 pub mod json;
 pub mod list;
 pub mod model;
+pub mod pages;
 pub mod prepare;
 pub mod recipients;
 pub mod render;

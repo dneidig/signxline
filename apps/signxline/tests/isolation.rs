@@ -19,11 +19,13 @@
 //! sender, a non-admin writing the disclosure) changes nothing, and the same
 //! call with the right token succeeds. Its five tab operations (Plan 1.4b
 //! Task 11) act on the tabs every draft's signer 1 holds; the writes among
-//! them must succeed for every item (`Case::whole`). Until Plan 1.4b builds
-//! them (Task 12), its two page operations are `Kind::Pending`: their
-//! refusals are checked, their success not yet.
+//! them must succeed for every item (`Case::whole`). Its two page
+//! operations (Plan 1.4b Task 12) read page 1 of document 1, a real
+//! one-page Letter PDF ([`real_pdf`]), so that each finds its page.
 
 mod common;
+#[path = "../../../crates/signxline-api/tests/common/pdf.rs"]
+mod pdf;
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
@@ -303,10 +305,37 @@ async fn send(e: &Env, req: Request<Body>) -> Res {
     let status = res.status();
     let headers = res.headers().clone();
     let body = to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec();
+    let body = body_text(&headers, body);
     Res {
         status,
         headers,
-        body: String::from_utf8(body).unwrap(),
+        body,
+    }
+}
+
+/// An answer's body as text. A PDF or a PNG (a document's bytes, a page
+/// image, Plan 1.4b Task 12) is binary: after a check that it starts as its
+/// type does, its bytes that are not UTF-8 are replaced. Every other answer
+/// must be UTF-8, as before.
+fn body_text(headers: &HeaderMap, body: Vec<u8>) -> String {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let magic: Option<&[u8]> = match content_type {
+        Some("application/pdf") => Some(&b"%PDF-"[..]),
+        Some("image/png") => Some(&b"\x89PNG\r\n\x1a\n"[..]),
+        _ => None,
+    };
+    match magic {
+        Some(magic) => {
+            assert!(
+                body.starts_with(magic),
+                "a {} body that does not start as one",
+                content_type.unwrap_or_default()
+            );
+            String::from_utf8_lossy(&body).into_owned()
+        }
+        None => String::from_utf8(body).unwrap(),
     }
 }
 
@@ -1176,11 +1205,10 @@ async fn api_tokens(x: &ApiEnv) -> ApiTokens {
     }
 }
 
-/// `len` bytes that start with the PDF header, as the API tests' `pdf`.
-fn pdf(len: usize) -> Vec<u8> {
-    let mut bytes = b"%PDF-1.7\n".to_vec();
-    bytes.resize(len, b'x');
-    bytes
+/// The test writer's one-page Letter PDF ("Hello" in Helvetica 12), so
+/// that every page operation finds a page (Plan 1.4b Task 12).
+fn real_pdf() -> Vec<u8> {
+    pdf::letter()
 }
 
 /// A document of a definition, `doc{id}.pdf`, with its content inline.
@@ -1224,7 +1252,7 @@ fn draft_definition() -> Value {
     json!({
         "status": "created",
         "emailSubject": "Isolation",
-        "documents": [inline_doc(1, &pdf(100))],
+        "documents": [inline_doc(1, &real_pdf())],
         "recipients": {"signers": [signer]},
         "customFields": {
             "textCustomFields": [{"fieldId": "5", "name": "A", "value": "a"}],
@@ -1328,12 +1356,6 @@ enum Kind {
     /// The move, which names its envelopes in its body: one the caller may
     /// not see does not exist, and nothing moves.
     Move,
-    /// Temporary (Plan 1.4b, Tasks 1 to 12): an operation of the contract
-    /// whose handler is not built yet. Only the two refusals every
-    /// operation has are checked (another account's path, a token without
-    /// `signature`), and no success. Tasks 11 and 12 move each arm to its
-    /// full kind, and Task 12 deletes this one.
-    Pending,
 }
 
 /// What an operation's request carries beyond its path.
@@ -1418,7 +1440,7 @@ impl Case {
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
-    use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move, Pending};
+    use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move};
     match op {
         Operation::AccountsGetAccount => Case::new(Method::GET, "", AccountRead),
         Operation::ConsumerDisclosureGetConsumerDisclosure => {
@@ -1486,7 +1508,7 @@ fn case(op: Operation) -> Case {
         }
         Operation::DocumentsPutDocuments => {
             Case::new(Method::PUT, "/envelopes/{envelopeId}/documents", Envelope)
-                .body(|_: &str| json!({"documents": [inline_doc(2, &pdf(20))]}))
+                .body(|_: &str| json!({"documents": [inline_doc(2, &real_pdf())]}))
         }
         Operation::DocumentsGetDocument => Case::new(
             Method::GET,
@@ -1600,12 +1622,12 @@ fn case(op: Operation) -> Case {
         Operation::PagesGetPageImages => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/documents/{documentId}/pages",
-            Pending,
+            Envelope,
         ),
         Operation::PagesGetPageImage => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
-            Pending,
+            Envelope,
         ),
         Operation::ConnectGetConnectConfigs => Case::new(Method::GET, "/connect", AdminOnly),
         Operation::ConnectPostConnectConfiguration => {
@@ -1665,7 +1687,7 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
             "application/json",
             serde_json::to_vec(&make(envelope)).unwrap(),
         )),
-        Payload::Pdf => Some(("application/pdf", pdf(20))),
+        Payload::Pdf => Some(("application/pdf", real_pdf())),
         Payload::Tabs(make) => {
             let tabs = signer_tabs(e, envelope).await;
             Some((
@@ -1903,7 +1925,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
             let what = format!("{name}: a2, not an admin");
             assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
         }
-        Kind::AccountRead | Kind::Create | Kind::Pending => {}
+        Kind::AccountRead | Kind::Create => {}
     }
     let after = snapshot(e, t, &ea, &eb).await;
     for ((what, was), (_, now)) in before.iter().zip(&after) {
@@ -1945,15 +1967,6 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         Kind::Create => {
             let res = call(e, c, e.a, &ea, &t.a1).await;
             assert_success(&res, &format!("{name}: a1 on A"));
-        }
-        // No handler yet: the right caller passes the guard and gets the
-        // placeholder's `500` with an empty body. Once a real handler is
-        // wired, this fails until the arm moves to its full kind.
-        Kind::Pending => {
-            let res = call(e, c, e.a, &ea, &t.a1).await;
-            let what = format!("{name}: a1 on ea, not served yet");
-            assert_eq!(res.status, StatusCode::INTERNAL_SERVER_ERROR, "{what}");
-            assert!(res.body.is_empty(), "{what}: a body");
         }
     }
 }
