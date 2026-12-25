@@ -22,6 +22,11 @@
 //! them must succeed for every item (`Case::whole`). Its two page
 //! operations (Plan 1.4b Task 12) read page 1 of document 1, a real
 //! one-page Letter PDF ([`real_pdf`]), so that each finds its page.
+//!
+//! `cached_image_not_served_across_accounts` and `other_senders_tabs_hidden`
+//! (Plan 1.4b Task 13) add a cached page image refused to another account,
+//! and the tab operations refused to a sender of the same account who is
+//! not the envelope's.
 
 mod common;
 #[path = "../../../crates/signxline-api/tests/common/pdf.rs"]
@@ -1988,4 +1993,169 @@ async fn every_api_operation_isolated() {
         check_operation(&x, &t, *op, &c).await;
     }
     assert_eq!(seen.len(), ROUTES.len(), "the operations covered");
+}
+
+// ------------------------------------------- cached images and tabs (1.4b)
+
+/// The signature every PNG file starts with.
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// How many bytes each window of a PNG that is looked for in an answer has.
+const WINDOW: usize = 32;
+/// The width of the default image of a Letter page (no `dpi`, no maximum),
+/// which the cache keeps (Plan 1.4b Task 12, `page_image_default`).
+const DEFAULT_IMAGE_WIDTH: u32 = 799;
+
+/// The path of page 1's image of document 1 of `envelope`, under `account`.
+fn page_image_path(account: AccountId, envelope: &str) -> String {
+    let rest = format!("/envelopes/{envelope}/documents/1/pages/1/page_image");
+    rest_path(account, &rest)
+}
+
+/// `GET` of page 1's image of `envelope` on `account`'s path with `token`:
+/// the status, the headers and the raw body, read up to 8 MiB. A page image
+/// is binary, so it does not go through [`send`].
+async fn fetch_image(
+    e: &Env,
+    account: AccountId,
+    envelope: &str,
+    token: &str,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let req = bearer_get(&page_image_path(account, envelope), token);
+    let res = e.http.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = to_bytes(res.into_body(), 8 << 20).await.unwrap().to_vec();
+    (status, headers, body)
+}
+
+/// A JSON body as a value.
+fn json_of(body: &str, what: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: not JSON"))
+}
+
+/// Whether any [`WINDOW`]-byte window of `value` is in `haystack`.
+fn holds_window(haystack: &[u8], value: &[u8]) -> bool {
+    assert!(value.len() >= WINDOW, "shorter than a window");
+    let seen: HashSet<&[u8]> = haystack.windows(WINDOW).collect();
+    value.windows(WINDOW).any(|w| seen.contains(w))
+}
+
+/// Plan 1.4b Task 13: a page image of A's envelope, rendered and cached for
+/// its sender, is served to nobody else. B's token on A's path is refused
+/// by the account guard, as every operation's "on B's path" refusal in
+/// [`check_operation`] (`USER_AUTHENTICATION_FAILED`, `401`); B's token on
+/// B's own path with A's envelope ID finds no envelope. Neither answer
+/// holds any part of the image, nor of its base64.
+#[tokio::test]
+async fn cached_image_not_served_across_accounts() {
+    let x = api_env().await;
+    let t = api_tokens(&x).await;
+    let e = &x.e;
+    let ea = create_draft(e, e.a, &t.a1).await;
+
+    // A's sender fetches the image: a PNG, rendered and cached.
+    let (status, headers, png) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's page image");
+    assert_eq!(
+        header_str(&headers, header::CONTENT_TYPE),
+        Some("image/png"),
+        "a1's page image"
+    );
+    assert!(png.starts_with(PNG_MAGIC), "a1's page image is not a PNG");
+    assert!(png.len() >= WINDOW, "a1's page image is too short");
+    // The cache holds it: a row for page 1 of the document's bytes at the
+    // default width.
+    let id: EnvelopeId = ea.parse().expect("an envelope ID");
+    let viewer = Viewer {
+        user: e.a1.id,
+        admin: true,
+    };
+    let mut tx = e._app.store.begin().await.unwrap();
+    let documents = tx.documents(e.a, &viewer, id).await.unwrap();
+    assert_eq!(documents.len(), 1, "ea's documents");
+    let blob = documents[0].blob_id;
+    let cached = tx
+        .page_image(e.a, &viewer, id, blob, 1, DEFAULT_IMAGE_WIDTH)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(cached.is_some(), "the image was not cached");
+    // A second fetch, from the cache, answers the same image.
+    let (status, _, again) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's cached page image");
+    assert!(again == png, "the cached image differs");
+
+    // B's token on A's path, then on B's own path with A's envelope ID.
+    let base64 = STANDARD.encode(&png);
+    let refusals = [
+        (e.a, ApiError::UserAuthenticationFailed, "b1 on A's path"),
+        (
+            e.b,
+            ApiError::EnvelopeDoesNotExist,
+            "b1 on B's path with ea",
+        ),
+    ];
+    for (account, error, what) in refusals {
+        let res = send(e, bearer_get(&page_image_path(account, &ea), &t.b1)).await;
+        assert_api_error(&res, &error, what);
+        let body = res.body.as_bytes();
+        assert!(!holds_window(body, &png), "{what}: the image is in it");
+        assert!(
+            !holds_window(body, base64.as_bytes()),
+            "{what}: the image's base64 is in it"
+        );
+    }
+
+    // Still A's sender's, from the cache.
+    let (status, _, last) = fetch_image(e, e.a, &ea, &t.a1).await;
+    assert_eq!(status, StatusCode::OK, "a1's image after the refusals");
+    assert!(last == png, "the image changed after the refusals");
+}
+
+/// Plan 1.4b Task 13: a non-admin member of A (`a2`, a sender) who is not
+/// the sender of a1's envelope can neither read, write nor delete its tabs:
+/// each of the five tab operations answers `ENVELOPE_DOES_NOT_EXIST`, and
+/// the signer's tabs, as a1 reads them, are the same JSON afterwards. Then
+/// a1's own calls succeed, so no refusal is vacuous.
+#[tokio::test]
+async fn other_senders_tabs_hidden() {
+    let x = api_env().await;
+    let t = api_tokens(&x).await;
+    let e = &x.e;
+    let ea = create_draft(e, e.a, &t.a1).await;
+    let tabs_path = format!("/envelopes/{ea}/recipients/1/tabs");
+    let before = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(
+        before["textTabs"].as_array().is_some_and(|l| !l.is_empty()),
+        "signer 1 holds no text tab"
+    );
+
+    let ops = [
+        Operation::RecipientsGetRecipientTabs,
+        Operation::TabsGetDocumentTabs,
+        Operation::RecipientsPostRecipientTabs,
+        Operation::RecipientsPutRecipientTabs,
+        Operation::RecipientsDeleteRecipientTabs,
+    ];
+    for op in ops {
+        let c = case(op);
+        let res = call(e, &c, e.a, &ea, &t.a2).await;
+        let what = format!("{}: a2 on a1's envelope", op.operation_id());
+        assert_api_error(&res, &ApiError::EnvelopeDoesNotExist, &what);
+    }
+    let after = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(after == before, "a2's refused calls changed the tabs");
+
+    // The same five operations with a1's own token succeed: the reads, then
+    // the writes and the delete, each on the tabs as they stand by then.
+    for op in ops {
+        let c = case(op);
+        let res = call(e, &c, e.a, &ea, &t.a1).await;
+        let what = format!("{}: a1 on its own envelope", op.operation_id());
+        assert_success(&res, &what);
+        let answer = json_of(&res.body, &what);
+        assert!(!has_error_details(&answer), "{what}: an item failed");
+    }
+    let changed = json_of(&read_ok(e, e.a, &tabs_path, &t.a1).await, "the tabs");
+    assert!(changed != before, "a1's own calls changed nothing");
 }
