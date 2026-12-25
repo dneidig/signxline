@@ -61,7 +61,9 @@ corrected; the points where the plan had to read the spec are listed under
 from the spec and the code on upstream `main` at `2f6c2f4`. It is reviewed by
 a separate strong-model pass before Task 1 starts. It was amended after
 Task 8 for the maintainer's answers of 2026-12-24 (spec §18): Task 11a
-(form data) and the code `ANCHOR_TAB_STRING_NOT_FOUND`.
+(form data) and the code `ANCHOR_TAB_STRING_NOT_FOUND`; and after Task 12
+for spec §9.5 and §9.6, which fall to this plan because Plan 1.7 merged
+first: Task 13a.
 
 ## Global Constraints
 
@@ -3441,6 +3443,152 @@ Strong review before the commit.
     client programs as written but not run.
 - [ ] **Step 4: Review and commit** `test: isolation, logs and SDK smoke for tabs and pages`.
 
+### Task 13a: Anchors on converted documents and tabs in Connect messages
+
+Added after Task 12, because Plan 1.7 merged first (`e0c5039` merged
+upstream `f614154`): spec §9.5 and §9.6, and the
+[design owners](../../paths/design-owners.md) rows "Anchors on converted
+documents" and "Tabs in Connect payloads", give both to this plan. Written
+against the branch at `fc5b434` and upstream `main` at `4a67f46`; if
+`main` is merged in first, the names below are read on the merged tree.
+
+**Safety-critical:** yes. `crates/signxline-api/src/connect.rs` also holds
+the HMAC key operations (`create_secret`, `list_secrets`), so the file is
+treated as code that handles keys. Strong review before the commit.
+
+**Files:**
+- Create: `apps/signxline/tests/logs_connect_tabs.rs`
+- Modify: `crates/signxline-api/src/connect.rs` (`enqueue`),
+  `crates/signxline-api/src/tabs.rs` (a read of all tabs by account and
+  viewer), `crates/signxline-connect/src/payload.rs` (`Message::summary`),
+  `crates/signxline-connect/tests/payload.rs`,
+  `apps/signxline/tests/connect.rs`, `apps/signxline/tests/convert.rs`
+- Not changed: `apps/signxline/tests/logs_connect.rs` and its test
+  `failures_log_no_secret`.
+
+**Interfaces:** `crate::tabs::read_all` (Task 11) takes a `&Caller` but
+uses only its account ID and viewer; it gains a sibling (or becomes a thin
+wrapper over one) that takes `AccountId` and `&Viewer`, so that `enqueue`
+reads with `target.account()` and `target.viewer()`, which every `Target`
+has, the system's of the prepare job included. `crate::tabs::embed`
+(Task 11) is called from `enqueue` unchanged.
+
+**§9.5, converted documents.** The send already converts a document that is
+not a PDF before it prepares (Plan 1.7), and the `prepare_envelope` job
+leaves a draft with such a document to the send (`jobs.rs`, the READING on
+non-PDF documents). What is missing is the test spec §9.5 asks for
+(conformance scenario 2):
+- `anchor_tabs_placed_on_converted_documents` in
+  `apps/signxline/tests/convert.rs`, skipped without
+  `SIGNXLINE_TEST_GOTENBERG_URL` as the test beside it. It creates an
+  envelope with two documents, the HTML `<p>marker-html</p>` and the
+  existing `agreement.docx` fixture (which holds `marker-docx`), and one
+  signer with two anchor `signHereTabs`, `anchorString` `marker-html` and
+  `marker-docx`. Run twice, as `html_word_and_excel_are_sent_as_pdfs`:
+  created with `status=sent`, and created as a draft and then sent with
+  `PUT`. Asserts: the envelope is `sent`; `GET …/recipients/1/tabs`
+  answers two `signHereTabs`, one on each document (`documentId` 1 and
+  2), each with `pageNumber` `"1"` and an `xPosition` and `yPosition`
+  that parse as integers; `GET …/documents/{id}/pages` answers one page
+  for each document. Through `rest()`, which already uses the real render
+  worker (`set_render_for_tests`).
+- If the test fails, the bug is fixed in the send path, never by loosening
+  the test.
+
+**§9.6, tabs in Connect messages.** 1.7 builds one snapshot per event with
+everything any receiver asked for, and cuts each message to its receiver
+(`payload.rs`, `Message::summary`). `includeData` `tabs` already keeps
+`recipients` in the message (1.7); the recipients carry no tabs yet.
+- `enqueue`: when any receiver `wants("tabs")`, the recipients of the
+  snapshot get each signer's tabs, read in the event's transaction with
+  `crate::tabs::read_all` and embedded with `crate::tabs::embed`, exactly
+  as `GET /envelopes/{id}?include=recipients,tabs` answers them (a signer
+  without tabs gets an empty `tabs` object; other recipient types get no
+  `tabs`). The read uses the target's account and viewer, so no path
+  without a caller gains a failure.
+- The snapshot's size (`MAX_SUMMARY`): tabs can make a summary too large
+  that fitted before (up to 10,000 tabs an envelope). When the summary
+  with tabs does not fit, the snapshot is stored without them, so a
+  receiver that asked for `recipients` (or other parts) only keeps its
+  summary; receivers that asked for `tabs` then get the summary without
+  tabs, and their messages say so with `data.tabsOmitted` `true`. Only
+  when the summary without tabs does not fit either does today's rule
+  apply (no snapshot, `data.summaryOmitted`). Recorded in D-0145 (Task
+  14). No marker is needed: a snapshot stored with tabs gives every
+  signer a `tabs` object (empty when it has none). `tabsOmitted` is
+  signxline's own flag, as D-0175's are, and is set where those are: in
+  `Message::body`, through the `omitted` list `build` writes into `data`,
+  so it counts toward the body's `max`. It is set for a receiver that
+  `wants("tabs")` only when a summary is in the body (never beside
+  `summaryOmitted`, never without a snapshot) and that summary has no
+  `recipients` or has a signer without `tabs`. That also covers a
+  receiver that began to ask for tabs after the event, as
+  `documentsOmitted` does.
+- The fit is a pure function that `enqueue` calls, taking the bound as an
+  argument (for example `fit_summary(&mut EnvelopeResponse, max)`, its
+  name the builder's), so that it can be tested without a store.
+- `Message::summary`: when its receiver does not `wants("tabs")`, `tabs`
+  is removed from every recipient object of every list in `recipients`,
+  so a receiver that asked for `recipients` only gets no tabs even when
+  another receiver's snapshot holds them.
+- Tests:
+  - `crates/signxline-connect/tests/payload.rs`, new
+    `tabs_only_for_receivers_that_ask`: a snapshot whose signer holds
+    `tabs` gives, with `includeData` `["tabs"]`, `[" Tabs"]` (any case,
+    as the other words) and `["recipients", "tabs"]`, a body whose signer
+    holds the same `tabs`; with `["recipients"]` a body whose signer has
+    no `tabs` and keeps every other field; with `[]` no
+    `envelopeSummary` at all. A snapshot whose signer has no `tabs`, and
+    one without `recipients`, give a `["tabs"]` receiver
+    `data.tabsOmitted` `true`; a `["recipients"]` receiver gets no
+    `tabsOmitted`; a snapshot whose recipients have no signers gives
+    neither; a body that also carries `summaryOmitted` has no
+    `tabsOmitted`. The existing assertion
+    `parts(settings(&["tabs"])) == ["recipients"]` stays.
+  - `apps/signxline/tests/connect.rs`, new
+    `messages_hold_tabs_when_asked`: two configurations, one with
+    `includeData` `["tabs"]`, one with `["recipients"]`; an envelope sent
+    with a fixed `signHereTabs` and a `textTabs` whose `value` is a fixed
+    string. The first receiver's `envelope-sent` body holds, in
+    `data.envelopeSummary.recipients.signers[0].tabs`, an object equal to
+    the answer of `GET …/recipients/1/tabs` read right after the send;
+    the second receiver's signer has no `tabs`. The file's `Env::configure`
+    asks for `["recipients"]` and `Env::send` sends no tabs, so the test
+    uses a new helper or calls `POST …/connect` and `POST /envelopes`
+    itself; the existing helpers and tests stay as they are.
+  - The size rule, as unit tests of the fit function in
+    `crates/signxline-api/src/connect.rs` (`MAX_SUMMARY` is a constant,
+    not configuration), with a small bound: a summary that fits with its
+    tabs keeps them; one that fits only without them comes back with no
+    signer holding `tabs` and every other field kept; one that fits
+    neither way gives no snapshot, as today.
+  - `apps/signxline/tests/logs_connect_tabs.rs`, a new test binary (the
+    metrics handle and the log buffer are process-wide, so a test in
+    `logs_connect.rs` would change the counts `failures_log_no_secret`
+    asserts): sends to a receiver asking for `tabs`, which first fails
+    and then succeeds (a `Receiver` that answers `500`, then is switched
+    to `200` with `answer`, and the bounded `wait_for`, as
+    `a_failing_receiver_keeps_its_order_and_delays_no_other` in
+    `connect.rs` does, so the test cannot hang), an envelope whose `textTabs` `value` and
+    `tabLabel` and an anchor tab's `anchorString` (placed in the PDF) are
+    random tokens, asserts that the work happened (the delivery that
+    succeeded holds the `textTabs` value), and fails if any token
+    appears in the captured logs (spec §13).
+- [ ] **Step 1: Write the tests.** Expected: the two Connect tests fail
+  (no tabs in the messages) until Step 2; the conversion test passes or
+  shows a bug in the send path.
+- [ ] **Step 2: Implement** the two changes above.
+- [ ] **Step 3:** `cargo test -p signxline-connect --test payload`,
+  `cargo test -p signxline --test connect --test logs_connect --test logs_connect_tabs --test convert`,
+  `make lint`, and the other checks the project's rules ask for before a
+  commit. `make test-convert` runs the conversion test against Gotenberg;
+  pulling its two images is an install on the builder's machine and needs
+  the sign-off of the person directing the work. Where it cannot run
+  there, the CI run of the branch
+  (`make test-convert` is a job of `ci.yml`) is its result, and the pull
+  request names which.
+- [ ] **Step 4: Review and commit** `feat(api): tabs in Connect messages and anchors on converted documents`.
+
 ### Task 14: Decisions, matrix and documentation
 
 **Safety-critical:** no.
@@ -3492,7 +3640,12 @@ Strong review before the commit.
   and the auto-place page for the error without a code; the entry says
   that the message is signxline's own words and that the maintainer chose
   the code and accepted the text of those issues as its source (on #6,
-  2026-12-24; question 4).
+  2026-12-24; question 4). From Task 13a, in D-0145: `includeData` `tabs`
+  embeds each signer's tabs in the message's recipients as
+  `include=recipients,tabs` answers them, `recipients` alone embeds none,
+  the tabs are read in the event's transaction, and a summary too large
+  with its tabs is stored without them (`data.tabsOmitted`); with the Connect page
+  of the JSON SIM format and the 1.7 spec as sources.
 - [ ] **Step 2: Matrix.** Rows for tabs (the 18 types, refused lists and
   fields, signers only), anchors, `transformPdfFields` (with the sentence
   spec §15 asks for: adding or deleting a tab that did not come from a
@@ -3501,7 +3654,9 @@ Strong review before the commit.
   `tabId`s; and that the `eSign` prefix is matched only in that case),
   pages and page images (PNG only, `imageBytes`, `GET …/pages` failing as a
   whole), the own
-  code `TAB_DOES_NOT_EXIST`, form data (spec §5.8: no account setting for
+  code `TAB_DOES_NOT_EXIST`, the own Connect flag `data.tabsOmitted`
+  (Task 13a, beside D-0175's flags), tabs in Connect messages for signers
+  only, form data (spec §5.8: no account setting for
   downloading form data and no sharing, and every caller who sees the
   envelope, its sender or any admin of the account, may read it, where
   the reference page names the sender, callers the envelope is shared
@@ -3585,7 +3740,7 @@ check.
 | §8.4 Access and slots | 8, 12, 13 |
 | §9.1 to §9.3 Preparation, when, stamp check | 9 (`envelopeIdStamping`), 9a (build ID), 9c, 10 |
 | §9.4 Anchors after the send | 9d (`place_after_send`), 11 |
-| §9.5, §9.6 Converted documents, Connect | not in this plan unless 1.7 merged first: then a task after 13 adds them, as the spec says |
+| §9.5, §9.6 Converted documents, Connect | 13a (1.7 merged first) |
 | §10.1, §10.2 Process, protocol | 7, 8 |
 | §10.3 Outcomes | 8, 9c |
 | §10.4 Configuration | 8, 14 |
