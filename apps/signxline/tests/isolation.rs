@@ -17,8 +17,10 @@
 //! merged with the OAuth router: each refusal (another account's path, a
 //! token without `signature`, an envelope of another account or of another
 //! sender, a non-admin writing the disclosure) changes nothing, and the same
-//! call with the right token succeeds. Until Plan 1.4b builds them (Tasks 11
-//! and 12), its seven tab and page operations are `Kind::Pending`: their
+//! call with the right token succeeds. Its five tab operations (Plan 1.4b
+//! Task 11) act on the tabs every draft's signer 1 holds; the writes among
+//! them must succeed for every item (`Case::whole`). Until Plan 1.4b builds
+//! them (Task 12), its two page operations are `Kind::Pending`: their
 //! refusals are checked, their success not yet.
 
 mod common;
@@ -47,15 +49,16 @@ use signxline_api::routes::ACCOUNT_PREFIX;
 use signxline_api::{ApiError, ApiState, BuildId, Operation, ROUTES};
 use signxline_connect::Settings;
 use signxline_core::connect::UserFilter;
-use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
+use signxline_core::tabs::TabType;
+use signxline_core::{AccountId, EnvelopeId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
     AccessClaims, AccountGuard, Clock, FixedClock, OAuthError, OAuthState, Principal, TokenKeys,
     random, token,
 };
 use signxline_store::{
-    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey, User,
-    UserStatus,
+    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey,
+    TabFilter, TabKind, TabRow, User, UserStatus, Viewer,
 };
 use time::OffsetDateTime;
 use tower::ServiceExt;
@@ -1200,13 +1203,29 @@ fn person(id: u32, order: u32) -> Value {
 }
 
 /// A draft with the document 1, the signer 1 and the text custom field 5,
-/// so that every child ID the paths name exists.
+/// so that every child ID the paths name exists. Signer 1 holds a fixed
+/// text tab and the radio group `iso` with two radios, which the tab
+/// operations name (Plan 1.4b Task 11).
 fn draft_definition() -> Value {
+    let mut signer = person(1, 1);
+    signer["tabs"] = json!({
+        "textTabs": [{
+            "documentId": "1", "pageNumber": "1", "xPosition": "100", "yPosition": "100",
+            "tabLabel": "iso",
+        }],
+        "radioGroupTabs": [{
+            "groupName": "iso", "documentId": "1",
+            "radios": [
+                {"pageNumber": "1", "xPosition": "100", "yPosition": "200", "value": "a"},
+                {"pageNumber": "1", "xPosition": "100", "yPosition": "230", "value": "b"},
+            ],
+        }],
+    });
     json!({
         "status": "created",
         "emailSubject": "Isolation",
         "documents": [inline_doc(1, &pdf(100))],
-        "recipients": {"signers": [person(1, 1)]},
+        "recipients": {"signers": [signer]},
         "customFields": {
             "textCustomFields": [{"fieldId": "5", "name": "A", "value": "a"}],
         },
@@ -1276,6 +1295,18 @@ fn assert_success(res: &Res, what: &str) {
     assert!(res.status.is_success(), "{what}: {}", res.status);
 }
 
+/// Whether `value` holds an `errorDetails` at any depth: an item that
+/// failed in an answer of several items.
+fn has_error_details(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, v)| key == "errorDetails" || has_error_details(v)),
+        Value::Array(items) => items.iter().any(has_error_details),
+        _ => false,
+    }
+}
+
 /// What an operation is refused for and succeeds with, beyond the two
 /// refusals every operation has (another account's path, a token without
 /// `signature`).
@@ -1312,6 +1343,9 @@ enum Payload {
     Json(fn(&str) -> Value),
     /// A PDF, as `application/pdf`, as the API tests' `put_binary` sends it.
     Pdf,
+    /// JSON, made from the ID of the envelope the call is about and its
+    /// signer 1's tabs ([`signer_tabs`]), read from the store first.
+    Tabs(fn(&str, &Value) -> Value),
 }
 
 /// How the suite calls one operation.
@@ -1326,6 +1360,9 @@ struct Case {
     query: &'static str,
     payload: Payload,
     kind: Kind,
+    /// An answer of several items, each of which must succeed: no
+    /// `errorDetails` at any depth (the tab writes, Plan 1.4b Task 11).
+    whole: bool,
 }
 
 impl Case {
@@ -1337,12 +1374,27 @@ impl Case {
             query: "",
             payload: Payload::Empty,
             kind,
+            whole: false,
         }
     }
 
     fn body(self, make: fn(&str) -> Value) -> Case {
         Case {
             payload: Payload::Json(make),
+            ..self
+        }
+    }
+
+    fn tabs(self, make: fn(&str, &Value) -> Value) -> Case {
+        Case {
+            payload: Payload::Tabs(make),
+            ..self
+        }
+    }
+
+    fn whole(self) -> Case {
+        Case {
+            whole: true,
             ..self
         }
     }
@@ -1491,27 +1543,56 @@ fn case(op: Operation) -> Case {
         Operation::RecipientsGetRecipientTabs => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
-            Pending,
+            Envelope,
         ),
         Operation::RecipientsPostRecipientTabs => Case::new(
             Method::POST,
             "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
-            Pending,
-        ),
+            Envelope,
+        )
+        .body(|_: &str| {
+            json!({"textTabs": [{
+                "documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+            }]})
+        })
+        .whole(),
         Operation::RecipientsPutRecipientTabs => Case::new(
             Method::PUT,
             "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
-            Pending,
-        ),
+            Envelope,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"], "tabLabel": "changed"}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{
+                        "tabId": tabs["radioGroupTabs"][0]["radios"][1]["tabId"],
+                        "selected": "true",
+                    }],
+                }],
+            })
+        })
+        .whole(),
         Operation::RecipientsDeleteRecipientTabs => Case::new(
             Method::DELETE,
             "/envelopes/{envelopeId}/recipients/{recipientId}/tabs",
-            Pending,
-        ),
+            Envelope,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"]}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{"tabId": tabs["radioGroupTabs"][0]["radios"][0]["tabId"]}],
+                }],
+            })
+        })
+        .whole(),
         Operation::TabsGetDocumentTabs => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/documents/{documentId}/tabs",
-            Pending,
+            Envelope,
         ),
         Operation::PagesGetPageImages => Case::new(
             Method::GET,
@@ -1582,12 +1663,71 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
             serde_json::to_vec(&make(envelope)).unwrap(),
         )),
         Payload::Pdf => Some(("application/pdf", pdf(20))),
+        Payload::Tabs(make) => {
+            let tabs = signer_tabs(e, envelope).await;
+            Some((
+                "application/json",
+                serde_json::to_vec(&make(envelope, &tabs)).unwrap(),
+            ))
+        }
     };
     send(e, rest_req(c.method.clone(), &uri, token, body)).await
 }
 
+/// The signer 1's tabs of the envelope `envelope`, of whichever account
+/// holds it, read straight from the store as an admin of that account (so
+/// that no token of the call reads them, and every refusal names a tab that
+/// exists), as `EnvelopeRecipientTabs` lists them for what the bodies take:
+/// each text tab's `tabId`, and each radio group's `groupName`,
+/// `documentId` and its radios' `tabId`s, by `seq`.
+async fn signer_tabs(e: &Env, envelope: &str) -> Value {
+    let id: EnvelopeId = envelope.parse().expect("an envelope ID");
+    let mut tx = e._app.store.begin().await.unwrap();
+    for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
+        let viewer = Viewer { user, admin: true };
+        if tx
+            .get_envelope(account, id, &viewer)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            continue;
+        }
+        let rows = tx
+            .tabs(account, &viewer, id, &TabFilter::default())
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let rows: Vec<&TabRow> = rows.iter().filter(|t| t.recipient_id == 1).collect();
+        let texts: Vec<Value> = rows
+            .iter()
+            .filter(|t| t.tab_type == TabKind::Tab(TabType::Text))
+            .map(|t| json!({"tabId": t.tab_id.to_string()}))
+            .collect();
+        let groups: Vec<Value> = rows
+            .iter()
+            .filter(|t| t.tab_type == TabKind::Tab(TabType::RadioGroup))
+            .map(|g| {
+                let radios: Vec<Value> = rows
+                    .iter()
+                    .filter(|t| t.parent_tab_id == Some(g.tab_id))
+                    .map(|t| json!({"tabId": t.tab_id.to_string()}))
+                    .collect();
+                json!({
+                    "groupName": g.props.group_name,
+                    "documentId": g.document_id.map(|d| d.to_string()),
+                    "radios": radios,
+                })
+            })
+            .collect();
+        return json!({"textTabs": texts, "radioGroupTabs": groups});
+    }
+    panic!("the envelope is in no account");
+}
+
 /// What a refusal must leave as it was, each with its name: the two
-/// envelopes and their audit events as their senders read them, the
+/// envelopes, their audit events and their signer 1's tabs as their
+/// senders read them, the
 /// envelopes each account lists, each account's disclosure, and its Connect
 /// configurations and keys as the store has them.
 async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static str, String)> {
@@ -1609,6 +1749,14 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
         (
             "eb",
             read_ok(e, e.b, &format!("/envelopes/{eb}"), &t.b1).await,
+        ),
+        (
+            "ea's tabs of signer 1",
+            read_ok(e, e.a, &format!("/envelopes/{ea}/recipients/1/tabs"), &t.a1).await,
+        ),
+        (
+            "eb's tabs of signer 1",
+            read_ok(e, e.b, &format!("/envelopes/{eb}/recipients/1/tabs"), &t.b1).await,
         ),
         ("A's envelopes", read_ok(e, e.a, LIST_ALL, &t.admin_a).await),
         ("B's envelopes", read_ok(e, e.b, LIST_ALL, &t.b1).await),
@@ -1768,6 +1916,11 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 let res = call(e, c, account, envelope, token).await;
                 let what = format!("{name}: {who}");
                 assert_success(&res, &what);
+                if c.whole {
+                    let answer: Value = serde_json::from_str(&res.body)
+                        .unwrap_or_else(|_| panic!("{what}: not JSON"));
+                    assert!(!has_error_details(&answer), "{what}: an item failed");
+                }
                 if c.kind != Kind::Envelope {
                     assert!(
                         res.body.contains(envelope.as_str()),

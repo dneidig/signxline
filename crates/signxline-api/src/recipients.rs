@@ -55,8 +55,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::rejection::RawPathParamsRejection;
-use axum::extract::{RawPathParams, Request, State};
+use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
+use axum::extract::{Query, RawPathParams, Request, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -239,7 +239,7 @@ pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, Ap
 
 /// A request's `recipientId`, or `INVALID_RECIPIENT_ID`, which repeats the
 /// ID only as [`shown_id`] allows.
-fn checked_id(raw: &str) -> Result<u32, ApiError> {
+pub(crate) fn checked_id(raw: &str) -> Result<u32, ApiError> {
     caller_id(raw).map_err(|_| ApiError::InvalidRecipientId {
         recipient_id: shown_id(raw),
     })
@@ -341,6 +341,11 @@ pub struct RecipientResponse {
     pub signed_date_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declined_date_time: Option<String>,
+    /// A signer's tabs (`EnvelopeRecipientTabs`), embedded by
+    /// `include_tabs=true` or `include=recipients,tabs` (Plan 1.4b Task 11);
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Value>,
 }
 
 /// A recipient of a request: as stored, or why it was not applied.
@@ -456,22 +461,51 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
         delivered_date_time: opt_date_time(row.delivered_at)?,
         signed_date_time: opt_date_time(row.completed_at)?,
         declined_date_time: opt_date_time(row.declined_at)?,
+        tabs: None,
     })
 }
 
 // ----------------------------------------------------------- operations
 
-/// `Recipients_GetRecipients`: the envelope's recipients. The query
+/// The query of `GET …/recipients`: `include_tabs` only; the other
 /// parameters the contract lists are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct RecipientsQuery {
+    #[serde(default)]
+    pub include_tabs: Option<String>,
+}
+
+/// `Recipients_GetRecipients`: the envelope's recipients, and with
+/// `include_tabs=true` (in any ASCII case) each signer's tabs, read in the
+/// same transaction (Plan 1.4b Task 11). The other query parameters the
+/// contract lists are ignored.
+// READING: any other value of `include_tabs` embeds nothing, and a query
+// that cannot be read is read as none, as before Task 11.
 pub async fn get_recipients(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
     params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<RecipientsQuery>, QueryRejection>,
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
+    let include_tabs = query.ok().is_some_and(|Query(q)| {
+        q.include_tabs
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    });
     let target = Target::new(&state, &caller, envelope_id, None);
-    let fresh = Fresh::load(&target).await?;
-    response(&fresh.recipients, fresh.envelope.current_routing_order).map(Json)
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let held = if include_tabs {
+        Some(crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?)
+    } else {
+        None
+    };
+    tx.rollback().await.map_err(store_error)?;
+    let mut answer = response(&fresh.recipients, fresh.envelope.current_routing_order)?;
+    if let Some((tabs, sources)) = held {
+        crate::tabs::embed(&mut answer, &fresh.recipients, &tabs, &sources)?;
+    }
+    Ok(Json(answer))
 }
 
 /// `Recipients_PostRecipients`: adds recipients (module documentation).
@@ -626,7 +660,7 @@ fn planned_tabs<T>(
 
 /// Whether `holder` takes tabs in `state` (spec §5.7): always on a draft;
 /// after the send only while it is `created`.
-fn takes_tabs(state: &EnvelopeState, holder: u32) -> bool {
+pub(crate) fn takes_tabs(state: &EnvelopeState, holder: u32) -> bool {
     state.status == EnvelopeStatus::Created
         || state
             .recipients

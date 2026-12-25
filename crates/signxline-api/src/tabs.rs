@@ -48,40 +48,70 @@
 //! opened ([`PlacedTabs`]), or the item's error; `write.rs` writes them in
 //! the call's one compare-and-set transaction.
 //!
+//! **The tab operations** (Task 11, spec §5.6, §5.7, §9.4). `GET
+//! …/recipients/{recipientId}/tabs` and `GET …/documents/{documentId}/tabs`
+//! answer stored tabs with only the properties each type's definition in
+//! the spec file declares ([`tab_json`]); [`embed`] puts them in the
+//! signers of `include_tabs=true` and `include=recipients,tabs`. `POST`,
+//! `PUT` and `DELETE …/recipients/{recipientId}/tabs` change one signer's
+//! tabs item by item, an item's error answered on it (D-0006), in one
+//! write with one audit event (`add_tabs`, `update_tabs`, `delete_tabs`);
+//! a call that writes nothing writes no event. After the send a `POST`
+//! places its tabs inline as `POST …/recipients` does, and a `PUT` that
+//! moves a tab onto a document without stored pages opens it first: both
+//! write at the version of their first read.
+//!
 //! Nothing here names a value: errors carry item paths (`textTabs[2]`,
 //! `radioGroupTabs[0].value`) and IDs only, and every type that holds request
 //! text has a hand-written `Debug` of lengths and IDs.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
 
+use axum::Json;
 use axum::body::Bytes;
-use serde_json::{Map, Value};
-use signxline_core::envelope::{RecipientKind, caller_id};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, Request, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use signxline_core::envelope::{EnvelopeStatus, RecipientKind, caller_id};
 use signxline_core::geometry::PageBox;
 use signxline_core::tabs::anchor::queries;
-use signxline_core::tabs::numerical::{LocalePolicy, NumericalInput};
+use signxline_core::tabs::numerical::{
+    LocalePolicy, MAX_AMOUNT, MIN_AMOUNT, Numerical, NumericalInput, stored_text,
+};
 use signxline_core::tabs::{
-    AnchorInput, AnchorSpec, ListItemInput, MAX_TABS_PER_ENVELOPE, MAX_TABS_PER_REQUEST, Placement,
-    REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, Tab, TabContext, TabError, TabInput,
-    TabProps, TabType, check_tab,
+    Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_TABS_PER_ENVELOPE, MAX_TABS_PER_REQUEST,
+    Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule, Tab, TabContext,
+    TabError, TabInput, TabProps, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, DocumentRow, PageRow, SourceFields, SourceState, TabKind, TabOrigin,
-    TabPosition, TabRow, Tx, Viewer,
+    AnchorSourceRow, BlobMeta, Detach, DocumentRow, PageRow, RecipientRow, SourceFields,
+    SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, Viewer,
 };
 
-use crate::envelopes::store_error;
-use crate::error::ApiError;
+use crate::envelopes::{
+    PathParams, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
+};
+use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
+use crate::json::parse_json;
+use crate::model::{bool_text, shown_id};
 use crate::prepare::{
     AnchorSourceWork, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
     check_complete, invalid_on,
 };
-use crate::recipients::RecipientsInput;
+use crate::recipients::{RecipientsInput, RecipientsResponse, checked_id, takes_tabs};
 use crate::state::ApiState;
-use crate::write::{PagesWrite, corners_on, page_boxes};
+use crate::write::{
+    Change, Fresh, Held, PagesWrite, Retry, TabEdits, Target, corners_on, page_boxes,
+    write_envelope_with,
+};
 
 /// The name a radio group's ignored `tooltip` is logged under, once per
 /// account and process (spec §5.2, D-0005).
@@ -1027,6 +1057,26 @@ impl PlacedTabs {
         }
     }
 
+    /// Adds `other`'s rows, placed tabs, sources' states and pages after
+    /// these, one page list per document (Task 11: the items of one call
+    /// make one write and one audit event).
+    pub(crate) fn merge(&mut self, other: PlacedTabs) {
+        self.writes.extend(other.writes);
+        self.placed.extend(other.placed);
+        self.placed_sources.extend(other.placed_sources);
+        self.absent_sources.extend(other.absent_sources);
+        for write in other.pages {
+            match self
+                .pages
+                .iter_mut()
+                .find(|p| p.document_id == write.document_id)
+            {
+                Some(known) => known.checks.extend(write.checks),
+                None => self.pages.push(write),
+            }
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.writes.is_empty()
             && self.placed.is_empty()
@@ -1220,6 +1270,23 @@ impl SentEnvelope {
             .collect()
     }
 
+    /// The pages this call opened of the documents that had none stored,
+    /// each with the blob it opened, and no corner to check yet (Task 11).
+    pub(crate) fn opened(&self) -> Vec<PagesWrite> {
+        self.documents
+            .iter()
+            .filter(|d| d.stored.is_none())
+            .filter_map(|d| {
+                Some(PagesWrite {
+                    document_id: d.document_id,
+                    opened_blob: d.blob.id,
+                    pages: d.opened.clone()?,
+                    checks: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
     fn find(&self, document_id: u32) -> Option<&SentDocument> {
         self.documents.iter().find(|d| d.document_id == document_id)
     }
@@ -1303,18 +1370,9 @@ pub(crate) async fn place_after_send(
     let opens = needed
         .iter()
         .any(|d| sent.find(*d).is_some_and(|doc| doc.pages().is_none()));
-    if out.writes.sources.is_empty() && !opens {
-        // Every page is known: the fixed-tab check alone, as on a draft.
-        for tab in &fixed {
-            let pages = sent
-                .find(tab.document_id)
-                .and_then(SentDocument::pages)
-                .ok_or_else(|| fault("a fixed tab on a document without pages"))?;
-            if !corners_on(&[(tab.page, tab.x, tab.y)], &pages) {
-                return Err(invalid_on(tab.document_id));
-            }
-        }
-    } else {
+    // When every page is known and no anchor is searched, the fixed-tab
+    // check below is all, as on a draft.
+    if !out.writes.sources.is_empty() || opens {
         let mut documents = Vec::with_capacity(needed.len());
         for document_id in &needed {
             let doc = sent
@@ -1349,7 +1407,8 @@ pub(crate) async fn place_after_send(
             mode: PrepareMode::AfterSend,
             documents,
             sources,
-            fixed: fixed.clone(),
+            // Checked below, once the pages this call opened are kept.
+            fixed: Vec::new(),
             sender_labels: BTreeMap::new(),
             recipients: Vec::new(),
             stored_tab_count: others,
@@ -1453,6 +1512,19 @@ pub(crate) async fn place_after_send(
         }
     }
 
+    // The fixed tabs against the pages known now, stored or opened above
+    // (Task 11): the pages a call opened stay known in `sent` when a fixed
+    // tab off its page fails the item, for the next item and for the call.
+    for tab in &fixed {
+        let pages = sent
+            .find(tab.document_id)
+            .and_then(SentDocument::pages)
+            .ok_or_else(|| fault("a fixed tab on a document without pages"))?;
+        if !corners_on(&[(tab.page, tab.x, tab.y)], &pages) {
+            return Err(invalid_on(tab.document_id));
+        }
+    }
+
     // The pages this call opened that the rows need, with the corners on
     // them, for the write (`write.rs`, `write_pages`).
     for document_id in &needed {
@@ -1485,6 +1557,2170 @@ pub(crate) async fn place_after_send(
         });
     }
     Ok(out)
+}
+
+// ------------------------------------------- the tab operations (Task 11)
+
+/// The audit action of tabs changed by `PUT …/recipients/{recipientId}/tabs`:
+/// the tabs by `tabId` and type only (spec §5.7).
+pub const UPDATE_TABS_ACTION: &str = "update_tabs";
+
+/// The audit action of tabs deleted by
+/// `DELETE …/recipients/{recipientId}/tabs`: the tabs by `tabId` and type
+/// only (spec §5.7).
+pub const DELETE_TABS_ACTION: &str = "delete_tabs";
+
+/// The path parameters of the tab operations.
+const RECIPIENT_ID_PARAM: &str = "recipientId";
+const DOCUMENT_ID_PARAM: &str = "documentId";
+
+/// The `status` every stored tab answers.
+// READING: no tab is signed or filled before signing is built, so every
+// stored tab, placed or not, is `active`.
+const ACTIVE: &str = "active";
+
+/// Every tab row and anchor source of the envelope, as `caller` may see
+/// them, read in `tx`: the rows by `seq`, the sources by ID.
+pub(crate) async fn read_all(
+    tx: &mut (dyn Tx + '_),
+    caller: &Caller,
+    envelope_id: EnvelopeId,
+) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
+    let account = caller.account.id;
+    let tabs = tx
+        .tabs(account, &caller.viewer, envelope_id, &TabFilter::default())
+        .await
+        .map_err(store_error)?;
+    let sources = tx
+        .anchor_sources(account, &caller.viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
+    Ok((tabs, sources))
+}
+
+// -------------------------------------------------------------- answers
+
+fn set(m: &mut Map<String, Value>, key: &str, value: impl Into<String>) {
+    m.insert(key.to_owned(), Value::String(value.into()));
+}
+
+/// `anchorUnits` as the spec file spells it.
+fn units_name(units: Units) -> &'static str {
+    match units {
+        Units::Pixels => "pixels",
+        Units::Points => "points",
+        Units::Inches => "inches",
+        Units::Mms => "mms",
+        Units::Cms => "cms",
+    }
+}
+
+/// `anchorHorizontalAlignment` as the spec file spells it.
+fn alignment_name(alignment: Alignment) -> &'static str {
+    match alignment {
+        Alignment::Left => "left",
+        Alignment::Right => "right",
+    }
+}
+
+/// The anchor fields of a tab that came from an anchor, as checked (their
+/// defaults filled in, D-0141).
+fn set_anchor(m: &mut Map<String, Value>, a: &AnchorSpec) {
+    set(m, "anchorString", a.text.clone());
+    set(m, "anchorXOffset", a.x_offset.to_string());
+    set(m, "anchorYOffset", a.y_offset.to_string());
+    set(m, "anchorUnits", units_name(a.units));
+    set(
+        m,
+        "anchorIgnoreIfNotPresent",
+        bool_text(a.ignore_if_not_present),
+    );
+    set(m, "anchorCaseSensitive", bool_text(a.case_sensitive));
+    set(m, "anchorMatchWholeWord", bool_text(a.whole_word));
+    set(
+        m,
+        "anchorAllowWhiteSpaceInCharacters",
+        bool_text(a.allow_white_space),
+    );
+    set(m, "anchorHorizontalAlignment", alignment_name(a.alignment));
+}
+
+/// The types whose definition in the spec file declares `locked` and
+/// `required`.
+fn declares_flags(t: TabType) -> bool {
+    matches!(
+        t,
+        TabType::Checkbox
+            | TabType::Company
+            | TabType::Date
+            | TabType::Email
+            | TabType::List
+            | TabType::Number
+            | TabType::Numerical
+            | TabType::Text
+            | TabType::Title
+    )
+}
+
+/// The types whose definition in the spec file declares `maxLength`.
+fn declares_max_length(t: TabType) -> bool {
+    matches!(
+        t,
+        TabType::Company
+            | TabType::Date
+            | TabType::Email
+            | TabType::Number
+            | TabType::Numerical
+            | TabType::Text
+            | TabType::Title
+    )
+}
+
+/// One tab as an answer shows it: a placed row, or a `pending` anchor
+/// source, which has no document, page or position yet (spec §5.6).
+struct Shown<'a> {
+    tab_id: TabId,
+    recipient_id: u32,
+    document_id: Option<u32>,
+    position: Option<(u32, i64, i64)>,
+    size: Option<(u32, u32)>,
+    label: &'a str,
+    value: &'a str,
+    locked: Option<bool>,
+    required: Option<bool>,
+    tab_order: Option<u32>,
+    props: &'a TabProps,
+    /// The anchor it came from: its own for a source, its source's for a
+    /// tab placed from one.
+    anchor: Option<&'a AnchorSpec>,
+}
+
+impl<'a> Shown<'a> {
+    /// A stored row; `sources` hold the source of an anchor-placed one.
+    fn row(row: &'a TabRow, sources: &'a [AnchorSourceRow]) -> Shown<'a> {
+        let anchor = match row.origin {
+            TabOrigin::Anchor { source_id } => sources
+                .iter()
+                .find(|s| s.source_id == source_id)
+                .map(|s| &s.anchor),
+            TabOrigin::Fixed | TabOrigin::Transform { .. } => None,
+        };
+        Shown {
+            tab_id: row.tab_id,
+            recipient_id: row.recipient_id,
+            document_id: row.document_id,
+            position: row.position.map(|p| (p.page, p.x, p.y)),
+            size: row.position.map(|p| (p.width, p.height)),
+            label: &row.label,
+            value: &row.value,
+            locked: row.locked,
+            required: row.required,
+            tab_order: row.tab_order,
+            props: &row.props,
+            anchor,
+        }
+    }
+
+    /// A source not placed yet, under its own ID.
+    // READING: a `pending` source answers the size its tabs will have
+    // (`width`, `height`), but no document, page or position.
+    fn source(source: &'a AnchorSourceRow) -> Shown<'a> {
+        let f = &source.fields;
+        Shown {
+            tab_id: source.source_id,
+            recipient_id: source.recipient_id,
+            document_id: None,
+            position: None,
+            size: f.width.zip(f.height),
+            label: &f.label,
+            value: &f.value,
+            locked: f.locked,
+            required: f.required,
+            tab_order: f.tab_order,
+            props: &f.props,
+            anchor: Some(&source.anchor),
+        }
+    }
+}
+
+fn set_position(m: &mut Map<String, Value>, s: &Shown<'_>) {
+    if let Some((page, x, y)) = s.position {
+        set(m, "pageNumber", page.to_string());
+        set(m, "xPosition", x.to_string());
+        set(m, "yPosition", y.to_string());
+    }
+}
+
+fn set_flags(m: &mut Map<String, Value>, s: &Shown<'_>) {
+    if let Some(locked) = s.locked {
+        set(m, "locked", bool_text(locked));
+    }
+    if let Some(required) = s.required {
+        set(m, "required", bool_text(required));
+    }
+}
+
+fn set_font(m: &mut Map<String, Value>, p: &TabProps) {
+    if let Some(font) = &p.font {
+        set(m, "font", font.clone());
+    }
+    if let Some(size) = p.font_size {
+        set(m, "fontSize", size.as_str());
+    }
+    if let Some(bold) = p.bold {
+        set(m, "bold", bool_text(bold));
+    }
+}
+
+/// The numerical fields of a `numerical` tab (spec §5.5): the amounts as
+/// `stored_text`, the bounds only where they are not the defaults, and the
+/// locale policy as checked when one was sent.
+// READING: the default bounds (`MIN_AMOUNT`, `MAX_AMOUNT`) are not
+// answered, as they were not sent.
+fn set_numerical(m: &mut Map<String, Value>, n: &Numerical) {
+    if let Some(value) = n.value {
+        set(m, "numericalValue", stored_text(value));
+    }
+    if n.min != MIN_AMOUNT {
+        set(m, "minNumericalValue", stored_text(n.min));
+    }
+    if n.max != MAX_AMOUNT {
+        set(m, "maxNumericalValue", stored_text(n.max));
+    }
+    set(m, "validationType", n.validation_type.as_str());
+    let p = &n.policy;
+    let sent = p.culture.is_some()
+        || p.currency_code.is_some()
+        || p.positive.is_some()
+        || p.negative.is_some()
+        || p.long_currency;
+    if sent {
+        let mut policy = Map::new();
+        for (key, field) in [
+            ("cultureName", &p.culture),
+            ("currencyCode", &p.currency_code),
+            ("currencyPositiveFormat", &p.positive),
+            ("currencyNegativeFormat", &p.negative),
+        ] {
+            if let Some(v) = field {
+                set(&mut policy, key, v.clone());
+            }
+        }
+        set(
+            &mut policy,
+            "useLongCurrencyFormat",
+            bool_text(p.long_currency),
+        );
+        m.insert("localePolicy".to_owned(), Value::Object(policy));
+    }
+}
+
+/// A tab of type `t` (not a radio group), held by the recipient whose
+/// `recipientIdGuid` is `guid`, with only the properties its type's
+/// definition in the spec file declares (spec §5.6): numbers as strings,
+/// `name` and `tooltip` when they are not empty, the flags and the font
+/// when they were sent.
+fn tab_json(t: TabType, s: &Shown<'_>, guid: &str) -> Value {
+    let mut m = Map::new();
+    set(&mut m, "tabId", s.tab_id.to_string());
+    set(&mut m, "recipientId", s.recipient_id.to_string());
+    set(&mut m, "recipientIdGuid", guid);
+    if let Some(document_id) = s.document_id {
+        set(&mut m, "documentId", document_id.to_string());
+    }
+    set_position(&mut m, s);
+    if let Some((width, height)) = s.size {
+        set(&mut m, "width", width.to_string());
+        set(&mut m, "height", height.to_string());
+    }
+    set(&mut m, "tabType", t.type_name());
+    set(&mut m, "tabLabel", s.label);
+    set(&mut m, "status", ACTIVE);
+    if let Some(a) = s.anchor {
+        set_anchor(&mut m, a);
+    }
+    if let Some(order) = s.tab_order {
+        set(&mut m, "tabOrder", order.to_string());
+    }
+    let p = s.props;
+    if !p.tooltip.is_empty() {
+        set(&mut m, "tooltip", p.tooltip.clone());
+    }
+    if t != TabType::List && !p.name.is_empty() {
+        set(&mut m, "name", p.name.clone());
+    }
+    if declares_flags(t) {
+        set_flags(&mut m, s);
+    }
+    let signing = matches!(t, TabType::SignHere | TabType::InitialHere);
+    if signing {
+        if let Some(scale) = p.scale_value {
+            set(&mut m, "scaleValue", scale.to_string());
+        }
+        if let Some(optional) = p.optional {
+            set(&mut m, "optional", bool_text(optional));
+        }
+    } else {
+        if t != TabType::Checkbox {
+            set(&mut m, "value", s.value);
+        }
+        set_font(&mut m, p);
+    }
+    if declares_max_length(t)
+        && let Some(max) = p.max_length
+    {
+        set(&mut m, "maxLength", max.to_string());
+    }
+    if t == TabType::Checkbox {
+        set(&mut m, "selected", bool_text(p.selected.unwrap_or(false)));
+    }
+    if t == TabType::List {
+        let items = p
+            .list_items
+            .iter()
+            .map(|i| {
+                let mut item = Map::new();
+                set(&mut item, "text", i.text.clone());
+                set(&mut item, "value", i.value.clone());
+                set(&mut item, "selected", bool_text(i.selected));
+                Value::Object(item)
+            })
+            .collect();
+        m.insert("listItems".to_owned(), Value::Array(items));
+    }
+    if t == TabType::Numerical
+        && let Some(n) = &p.numerical
+    {
+        set_numerical(&mut m, n);
+    }
+    Value::Object(m)
+}
+
+/// A radio, with the properties the spec file's `radio` declares (no size,
+/// no document: its group's).
+fn radio_json(s: &Shown<'_>) -> Value {
+    let mut m = Map::new();
+    set(&mut m, "tabId", s.tab_id.to_string());
+    set_position(&mut m, s);
+    set(&mut m, "status", ACTIVE);
+    set(&mut m, "value", s.value);
+    set(
+        &mut m,
+        "selected",
+        bool_text(s.props.selected.unwrap_or(false)),
+    );
+    set_flags(&mut m, s);
+    if let Some(order) = s.tab_order {
+        set(&mut m, "tabOrder", order.to_string());
+    }
+    set_font(&mut m, s.props);
+    if let Some(a) = s.anchor {
+        set_anchor(&mut m, a);
+    }
+    Value::Object(m)
+}
+
+/// A radio group with `radios` (spec §5.6): its `groupName`, `documentId`,
+/// recipient and type; not the `tooltip` (ignored, spec §5.2) nor a `value`
+/// (the selection is answered on the radios).
+fn group_json(group: &TabRow, guid: &str, radios: Vec<Value>) -> Value {
+    let mut m = Map::new();
+    if let Some(document_id) = group.document_id {
+        set(&mut m, "documentId", document_id.to_string());
+    }
+    set(&mut m, "groupName", group.props.group_name.clone());
+    set(&mut m, "recipientId", group.recipient_id.to_string());
+    set(&mut m, "recipientIdGuid", guid);
+    set(&mut m, "tabType", TabType::RadioGroup.type_name());
+    m.insert("radios".to_owned(), Value::Array(radios));
+    Value::Object(m)
+}
+
+/// Which tabs an answer holds: those of one recipient, or those on one
+/// document, on some of its pages.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    recipient: Option<u32>,
+    document: Option<u32>,
+    pages: Option<&'a [u32]>,
+}
+
+/// The tabs `scope` names as the contract's `EnvelopeRecipientTabs` or
+/// `EnvelopeDocumentTabs` (spec §5.6, "Order"): one list per type in the
+/// order of [`TabType::ALL`], empty ones left out; in each list the placed
+/// rows by `seq`, then (for a recipient) the type's `pending` sources by ID.
+/// A radio group holds its radios by `seq`, then its `pending` anchored
+/// radios; a page filter leaves out the radios on other pages (and those
+/// not placed), and a group with none left. `guids` give each recipient's
+/// `recipientIdGuid`.
+fn tabs_object(
+    scope: Scope<'_>,
+    tabs: &[TabRow],
+    sources: &[AnchorSourceRow],
+    guids: &BTreeMap<u32, String>,
+) -> Result<Map<String, Value>, ApiError> {
+    let guid = |recipient_id: u32| {
+        guids
+            .get(&recipient_id)
+            .map(String::as_str)
+            .ok_or_else(|| ApiError::internal("tabs", &"a tab of no recipient"))
+    };
+    let of_recipient = |id: u32| scope.recipient.is_none_or(|r| r == id);
+    let on_document = |id: Option<u32>| scope.document.is_none_or(|d| Some(d) == id);
+    let on_pages = |p: Option<TabPosition>| match scope.pages {
+        None => true,
+        Some(pages) => p.is_some_and(|p| pages.contains(&p.page)),
+    };
+    let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+    let mut out = Map::new();
+    for t in TabType::ALL {
+        let kind = TabKind::Tab(t);
+        let mut list = Vec::new();
+        let rows = tabs
+            .iter()
+            .filter(|r| r.tab_type == kind && of_recipient(r.recipient_id))
+            .filter(|r| on_document(r.document_id));
+        for row in rows {
+            if t != TabType::RadioGroup {
+                if on_pages(row.position) {
+                    list.push(tab_json(
+                        t,
+                        &Shown::row(row, sources),
+                        guid(row.recipient_id)?,
+                    ));
+                }
+                continue;
+            }
+            let mut radios: Vec<Value> = tabs
+                .iter()
+                .filter(|r| r.tab_type == TabKind::Radio && r.parent_tab_id == Some(row.tab_id))
+                .filter(|r| on_pages(r.position))
+                .map(|r| radio_json(&Shown::row(r, sources)))
+                .collect();
+            if scope.pages.is_none() {
+                radios.extend(
+                    sources
+                        .iter()
+                        .filter(pending)
+                        .filter(|s| s.group_tab_id == Some(row.tab_id))
+                        .map(|s| radio_json(&Shown::source(s))),
+                );
+            }
+            if !radios.is_empty() {
+                list.push(group_json(row, guid(row.recipient_id)?, radios));
+            }
+        }
+        // A source not placed lies on no document yet.
+        if t != TabType::RadioGroup && scope.document.is_none() {
+            let unplaced = sources
+                .iter()
+                .filter(pending)
+                .filter(|s| s.tab_type == kind && s.group_tab_id.is_none())
+                .filter(|s| of_recipient(s.recipient_id));
+            for s in unplaced {
+                list.push(tab_json(t, &Shown::source(s), guid(s.recipient_id)?));
+            }
+        }
+        if !list.is_empty() {
+            out.insert(t.list_name().to_owned(), Value::Array(list));
+        }
+    }
+    Ok(out)
+}
+
+/// Each recipient's `recipientIdGuid`, by `recipientId`.
+fn guids_of(rows: &[RecipientRow]) -> BTreeMap<u32, String> {
+    rows.iter()
+        .map(|r| (r.recipient_id, r.recipient_id_guid.to_string()))
+        .collect()
+}
+
+/// Embeds in each signer of `response` its tabs (`include_tabs=true`,
+/// `include=recipients,tabs`), as `GET …/recipients/{recipientId}/tabs`
+/// answers them; a signer without tabs gets an empty object. `rows` are the
+/// envelope's recipients, `tabs` and `sources` its tabs, all read in the
+/// transaction of the answer.
+pub(crate) fn embed(
+    response: &mut RecipientsResponse,
+    rows: &[RecipientRow],
+    tabs: &[TabRow],
+    sources: &[AnchorSourceRow],
+) -> Result<(), ApiError> {
+    let guids = guids_of(rows);
+    for signer in &mut response.signers {
+        let id = signer
+            .recipient_id
+            .parse::<u32>()
+            .map_err(|e| ApiError::internal("tabs", &e))?;
+        let scope = Scope {
+            recipient: Some(id),
+            document: None,
+            pages: None,
+        };
+        signer.tabs = Some(Value::Object(tabs_object(scope, tabs, sources, &guids)?));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- reads
+
+/// The recipient `raw` names in `fresh`, or `INVALID_RECIPIENT_ID`, which
+/// repeats the ID only as [`shown_id`] allows.
+fn recipient_of<'a>(fresh: &'a Fresh, raw: &str) -> Result<&'a RecipientRow, ApiError> {
+    let id = checked_id(raw)?;
+    fresh
+        .recipients
+        .iter()
+        .find(|r| r.recipient_id == id)
+        .ok_or_else(|| ApiError::InvalidRecipientId {
+            recipient_id: shown_id(raw),
+        })
+}
+
+/// The signer `raw` names in `fresh`, whose tabs a write changes.
+// READING: tabs belong to signers (spec §5.7). A write naming a carbon
+// copy or a certified delivery, which hold none, is refused as a whole
+// with `INVALID_REQUEST_PARAMETER`, as a carbon copy's tabs are.
+fn signer_of<'a>(fresh: &'a Fresh, raw: &str) -> Result<&'a RecipientRow, ApiError> {
+    let row = recipient_of(fresh, raw)?;
+    if row.kind != RecipientKind::Signer {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    Ok(row)
+}
+
+fn document_ids(fresh: &Fresh) -> Vec<u32> {
+    fresh.documents.iter().map(|d| d.document_id).collect()
+}
+
+/// `Recipients_GetRecipientTabs`: the tabs of the recipient, read in one
+/// transaction (spec §5.6). An unknown recipient is `INVALID_RECIPIENT_ID`.
+pub async fn get_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let raw = path_param(&params, RECIPIENT_ID_PARAM)?;
+    let target = Target::new(&state, &caller, envelope_id, None);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let holder = recipient_of(&fresh, raw)?.recipient_id;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    tx.rollback().await.map_err(store_error)?;
+    let scope = Scope {
+        recipient: Some(holder),
+        document: None,
+        pages: None,
+    };
+    let guids = guids_of(&fresh.recipients);
+    let object = tabs_object(scope, &tabs, &sources, &guids)?;
+    Ok(Json(Value::Object(object)))
+}
+
+/// The query of `GET …/documents/{documentId}/tabs`: `page_numbers` only;
+/// `include_anchor_tab_locations` and `include_metadata` are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct DocumentTabsQuery {
+    #[serde(default)]
+    pub page_numbers: Option<String>,
+}
+
+/// `page_numbers`: a comma list of page numbers, each at least 1, else
+/// `INVALID_REQUEST_PARAMETER`.
+// READING: each number is read as a caller ID (digits, no sign, no leading
+// zero), with white space around it allowed; an empty item (`"1,"`, `""`)
+// is refused.
+fn page_numbers(raw: &str) -> Result<Vec<u32>, ApiError> {
+    raw.split(',')
+        .map(|n| caller_id(n.trim()).map_err(|_| ApiError::InvalidRequestParameter))
+        .collect()
+}
+
+/// `Tabs_GetDocumentTabs`: the tabs of every recipient on the document,
+/// filtered by `page_numbers` (spec §5.6). A source not placed yet lies on
+/// no document and is left out; an anchored radio not placed yet is in its
+/// group, unless pages are named. An unknown document is
+/// `DOCUMENT_DOES_NOT_EXIST`.
+// READING: a `documentId` that is not a caller ID names no document:
+// `INVALID_REQUEST_PARAMETER`.
+pub async fn get_document_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    query: Result<Query<DocumentTabsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let raw = path_param(&params, DOCUMENT_ID_PARAM)?;
+    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
+    let pages = query
+        .page_numbers
+        .as_deref()
+        .map(page_numbers)
+        .transpose()?;
+    let target = Target::new(&state, &caller, envelope_id, None);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
+    if !fresh.documents.iter().any(|d| d.document_id == document_id) {
+        return Err(ApiError::DocumentDoesNotExist { document_id });
+    }
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    tx.rollback().await.map_err(store_error)?;
+    let scope = Scope {
+        recipient: None,
+        document: Some(document_id),
+        pages: pages.as_deref(),
+    };
+    let guids = guids_of(&fresh.recipients);
+    let object = tabs_object(scope, &tabs, &sources, &guids)?;
+    Ok(Json(Value::Object(object)))
+}
+
+// --------------------------------------------------------------- writes
+
+/// What a tab write reads before the envelope: the envelope and the
+/// recipient its path names, the client's address, and its items
+/// ([`parse_tabs`]: every error there is the whole call's, and so is more
+/// than [`MAX_TABS_PER_REQUEST`] items).
+struct TabCall {
+    envelope_id: EnvelopeId,
+    recipient: String,
+    client_ip: Option<String>,
+    parsed: ParsedTabs,
+}
+
+impl TabCall {
+    async fn read(params: &PathParams, req: Request) -> Result<TabCall, ApiError> {
+        let envelope_id = path_envelope_id(params)?;
+        let recipient = path_param(params, RECIPIENT_ID_PARAM)?.to_owned();
+        let client_ip = client_ip(&req);
+        let body = optional_json_body(req).await?;
+        let value: Value = parse_json(&body)?;
+        let parsed = parse_tabs(Some(&value))?;
+        check_request_count(parsed.items.len())?;
+        Ok(TabCall {
+            envelope_id,
+            recipient,
+            client_ip,
+            parsed,
+        })
+    }
+
+    /// Logs the ignored `tooltip` of a radio group, once per account and
+    /// process, after the write committed (as `…/recipients` does).
+    fn note_tooltip(&self, state: &ApiState, caller: &Caller) {
+        if self.parsed.tooltip {
+            state.ignored.note_all(caller.account.id, &[TOOLTIP_FIELD]);
+        }
+    }
+}
+
+/// One item alone, for [`plan`].
+fn one_item(item: &TabItem) -> ParsedTabs {
+    ParsedTabs {
+        items: vec![item.clone()],
+        tooltip: false,
+    }
+}
+
+/// The `errorDetails` of `error`, as JSON.
+fn details_json(error: &ApiError) -> Result<Value, ApiError> {
+    let details = ErrorDetails::of_item(error)?;
+    serde_json::to_value(details).map_err(|e| ApiError::internal("tabs", &e))
+}
+
+/// The answer of an item that failed with `error` (D-0006): its
+/// `errorDetails`; for a radio group, which declares none, in each of the
+/// radios it sent (spec §5.7). Nothing of what it sent is repeated.
+fn item_error(item: &TabItem, error: &ApiError) -> Result<Value, ApiError> {
+    let details = details_json(error)?;
+    if item.tab_type != TabType::RadioGroup {
+        return Ok(json!({"errorDetails": details}));
+    }
+    let radios: Vec<Value> = item
+        .input
+        .radios
+        .iter()
+        .map(|_| json!({"errorDetails": details.clone()}))
+        .collect();
+    Ok(json!({"radios": radios}))
+}
+
+/// The answer of one radio of an item that failed with `error`.
+fn radio_error_json(error: &ApiError) -> Result<Value, ApiError> {
+    Ok(json!({"errorDetails": details_json(error)?}))
+}
+
+/// The answers of `items` in the lists of their types, each in the order
+/// sent: the request's tabs (D-0006).
+fn listed_answers(items: &[TabItem], answers: Vec<Value>) -> Value {
+    let mut out = Map::new();
+    for (item, answer) in items.iter().zip(answers) {
+        let list = out
+            .entry(item.tab_type.list_name())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(list) = list {
+            list.push(answer);
+        }
+    }
+    Value::Object(out)
+}
+
+/// The answer of an item a `POST` added, as written: its row; its source,
+/// as the first tab placed from it when one was placed at once (after the
+/// send), else as a source not placed; or its group with its radios.
+fn placed_json(t: TabType, placed: &PlacedTabs, guid: &str) -> Result<Value, ApiError> {
+    let fault = || ApiError::internal("tabs", &"an added item has no row");
+    let sources = &placed.writes.sources;
+    let rows: Vec<&TabRow> = placed.writes.tabs.iter().chain(&placed.placed).collect();
+    let unplaced: Vec<&AnchorSourceRow> = sources
+        .iter()
+        .filter(|s| !placed.placed_sources.contains(&s.source_id))
+        .collect();
+    if t == TabType::RadioGroup {
+        let group = rows
+            .iter()
+            .find(|r| r.tab_type == TabKind::Tab(TabType::RadioGroup))
+            .ok_or_else(fault)?;
+        let mut radios: Vec<Value> = rows
+            .iter()
+            .filter(|r| r.parent_tab_id == Some(group.tab_id))
+            .map(|r| radio_json(&Shown::row(r, sources)))
+            .collect();
+        radios.extend(
+            unplaced
+                .iter()
+                .filter(|s| s.group_tab_id == Some(group.tab_id))
+                .map(|s| radio_json(&Shown::source(s))),
+        );
+        return Ok(group_json(group, guid, radios));
+    }
+    if let Some(row) = rows.first() {
+        return Ok(tab_json(t, &Shown::row(row, sources), guid));
+    }
+    let source = unplaced.first().ok_or_else(fault)?;
+    Ok(tab_json(t, &Shown::source(source), guid))
+}
+
+/// `Recipients_PostRecipientTabs`: adds the request's tabs to the signer
+/// (spec §5.7), each item checked by [`plan`] beside those before it; an
+/// item that fails is answered with its `errorDetails` and the others are
+/// committed, with one `add_tabs` event. On a draft one write with
+/// [`Retry::Fresh`]. After the send only a signer still `created` takes
+/// tabs, placed inline as `POST …/recipients` places them (spec §9.4):
+/// worker work first on a read that is rolled back, then one write at its
+/// version ([`Retry::Never`]); the pages it opened are stored after the
+/// write ([`store_opened`]). Answers `201`.
+pub async fn post_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let call = TabCall::read(&params, req).await?;
+    let mut target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let first = Fresh::load(&target).await?;
+    first.check_open()?;
+    signer_of(&first, &call.recipient)?;
+    let answers = if first.envelope.status == EnvelopeStatus::Created {
+        let write = |fresh: &Fresh, held: &Held| post_on_draft(fresh, held, &call);
+        write_envelope_with(&target, Retry::Fresh, true, write).await?
+    } else {
+        let posted = place_posted(&target, &call).await?;
+        // The worker work may take long: the write has the time after it.
+        target.stamp();
+        let version = posted.version;
+        let write = |fresh: &Fresh, held: &Held| post_after_send(fresh, held, &call, &posted);
+        let answers = write_envelope_with(&target, Retry::Never { version }, true, write).await?;
+        store_opened(&target, posted.sent.opened()).await;
+        answers
+    };
+    call.note_tooltip(&state, &caller);
+    let answer = listed_answers(&call.parsed.items, answers);
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// The write of a `POST` on a draft: each item planned on the envelope as
+/// the write reads it, beside the items before it.
+// READING: an envelope sent between the call's first read and its write had
+// no worker work done for it: its items fail with `ENVELOPE_INVALID_STATUS`
+// ([`EnvelopeTabs::draft`] false), as in `POST …/recipients`.
+fn post_on_draft(
+    fresh: &Fresh,
+    held: &Held,
+    call: &TabCall,
+) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_open()?;
+    let row = signer_of(fresh, &call.recipient)?;
+    let holder = row.recipient_id;
+    let guid = row.recipient_id_guid.to_string();
+    let env = EnvelopeTabs {
+        envelope_id: fresh.envelope.id,
+        draft: fresh.envelope.status == EnvelopeStatus::Created,
+        documents: document_ids(fresh),
+        pages: &held.pages,
+        tabs: &held.tabs,
+        sources: &held.sources,
+    };
+    let mut added = TabWrites::default();
+    let mut answers = Vec::with_capacity(call.parsed.items.len());
+    for item in &call.parsed.items {
+        match plan(&env, &added, holder, &one_item(item), false) {
+            Ok(writes) => {
+                answers.push(placed_json(
+                    item.tab_type,
+                    &PlacedTabs::of(writes.clone()),
+                    &guid,
+                )?);
+                added.extend(writes);
+            }
+            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            Err(e) => answers.push(item_error(item, &e)?),
+        }
+    }
+    let mut change = fresh.unchanged().with(answers);
+    change.add_placed(holder, PlacedTabs::of(added));
+    Ok(change)
+}
+
+/// The tabs of a `POST` after the send, placed on the read at `version`,
+/// one result per item; and the documents that read opened.
+struct Posted {
+    version: u64,
+    items: Vec<Result<PlacedTabs, ApiError>>,
+    sent: SentEnvelope,
+}
+
+/// The first read of a `POST` after the send (rolled back), then each item
+/// planned on it and placed inline with no transaction open, within one
+/// `api.send_budget_secs` for the call, as `POST …/recipients` does: what
+/// an item opened, the next one uses. An item's error fails that item; a
+/// server fault fails the call.
+async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, ApiError> {
+    let state = target.state;
+    let viewer = target.viewer();
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, target).await?;
+    let held = Held::read(&mut *tx, target, &fresh).await?;
+    let mut sent = SentEnvelope::read(
+        &mut *tx,
+        target.account().id,
+        &viewer,
+        target.envelope_id,
+        &fresh.documents,
+        &held.pages,
+    )
+    .await?;
+    tx.rollback().await.map_err(store_error)?;
+    fresh.check_open()?;
+    // A sent envelope never becomes a draft again; fail closed.
+    if fresh.envelope.status == EnvelopeStatus::Created {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
+    let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
+    let takes = takes_tabs(&fresh.state(), holder);
+    // Only a caller's request places tabs after the send (fail closed).
+    let caller = target.caller().ok_or_else(|| {
+        ApiError::internal("tabs", &"tabs placed after the send without a caller")
+    })?;
+    let budget = Duration::from_secs(state.config.send_budget_secs);
+    let deadline = tokio::time::Instant::now() + budget;
+    let stored = count_of(&held.tabs, &held.sources);
+    let documents = document_ids(&fresh);
+    let mut added = TabWrites::default();
+    let mut counted = 0;
+    let mut items = Vec::with_capacity(call.parsed.items.len());
+    for item in &call.parsed.items {
+        let pages = sent.pages();
+        let env = EnvelopeTabs {
+            envelope_id: fresh.envelope.id,
+            draft: takes,
+            documents: documents.clone(),
+            pages: &pages,
+            tabs: &held.tabs,
+            sources: &held.sources,
+        };
+        let planned = plan(&env, &added, holder, &one_item(item), false);
+        let placed = match planned {
+            Ok(writes) => {
+                let others = stored + counted;
+                place_after_send(state, caller, &mut sent, holder, writes, others, deadline).await
+            }
+            Err(e) => Err(e),
+        };
+        if matches!(placed, Err(ApiError::Internal)) {
+            return Err(ApiError::Internal);
+        }
+        if let Ok(p) = &placed {
+            added.extend(p.writes.clone());
+            counted += p.count();
+        }
+        items.push(placed);
+    }
+    Ok(Posted {
+        version: fresh.envelope.version,
+        items,
+        sent,
+    })
+}
+
+/// The write of a `POST` after the send, at the version of its first read:
+/// each item's placement, checked against the pages the write's own read
+/// finds stored ([`PlacedTabs::checked_against`]); one `add_tabs` event for
+/// the items applied.
+fn post_after_send(
+    fresh: &Fresh,
+    held: &Held,
+    call: &TabCall,
+    posted: &Posted,
+) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_open()?;
+    let row = signer_of(fresh, &call.recipient)?;
+    let guid = row.recipient_id_guid.to_string();
+    if posted.items.len() != call.parsed.items.len() {
+        return Err(ApiError::internal("tabs", &"an item was not placed"));
+    }
+    let mut merged = PlacedTabs::default();
+    let mut answers = Vec::with_capacity(posted.items.len());
+    for (item, placed) in call.parsed.items.iter().zip(&posted.items) {
+        match placed.clone().and_then(|p| p.checked_against(&held.pages)) {
+            Ok(p) => {
+                answers.push(placed_json(item.tab_type, &p, &guid)?);
+                merged.merge(p);
+            }
+            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            Err(e) => answers.push(item_error(item, &e)?),
+        }
+    }
+    let mut change = fresh.unchanged().with(answers);
+    change.add_placed(row.recipient_id, merged);
+    Ok(change)
+}
+
+/// Stores the pages a call after the send opened (`opened`), each with
+/// `insert_pages_if_none` in one transaction of its own, once the call's
+/// write committed; a list stored meanwhile is kept (`ListExists`). A
+/// failure is logged and changes nothing of the answer.
+// READING: the pages an item opened stay stored when that item fails
+// after its `Open` (a fixed tab off its page, an anchor not found, a move
+// off its page), as a read of the document would store them (spec §9.4):
+// they are the document's, whatever became of the item. They are stored
+// only after a write that committed, so a call that lost its race stores
+// none, and with no audit event and no version, like a read's. Those an
+// applied item rests on were written with its tabs already.
+async fn store_opened(target: &Target<'_>, opened: Vec<PagesWrite>) {
+    if opened.is_empty() {
+        return;
+    }
+    if insert_opened(target, &opened).await.is_err() {
+        tracing::warn!("the pages a tab call opened were not stored");
+    }
+}
+
+async fn insert_opened(target: &Target<'_>, opened: &[PagesWrite]) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    for write in opened {
+        tx.insert_pages_if_none(
+            account,
+            &viewer,
+            target.envelope_id,
+            write.document_id,
+            write.opened_blob,
+            &write.pages,
+        )
+        .await
+        .map_err(store_error)?;
+    }
+    tx.commit().await.map_err(store_error)
+}
+
+// ----------------------------------------------- finding the stored tabs
+
+/// A stored tab a `PUT` or `DELETE` item names: a row, or a `pending`
+/// source (answered under its own ID, spec §5.6).
+#[derive(Clone, Copy)]
+enum Found<'a> {
+    Row(&'a TabRow),
+    Source(&'a AnchorSourceRow),
+}
+
+impl<'a> Found<'a> {
+    fn id(self) -> TabId {
+        match self {
+            Found::Row(row) => row.tab_id,
+            Found::Source(source) => source.source_id,
+        }
+    }
+
+    fn kind(self) -> TabKind {
+        match self {
+            Found::Row(row) => row.tab_type,
+            Found::Source(source) => source.tab_type,
+        }
+    }
+
+    fn shown(self, sources: &'a [AnchorSourceRow]) -> Shown<'a> {
+        match self {
+            Found::Row(row) => Shown::row(row, sources),
+            Found::Source(source) => Shown::source(source),
+        }
+    }
+}
+
+/// A `tabId` as sent, when it is not empty.
+fn sent_id(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| !s.is_empty())
+}
+
+/// The tab of `holder` that a non-group item names by `tabId` in its own
+/// list (a tab of another type is not found): a row, else a `pending`
+/// source. A radio is only ever named through its group.
+fn find_tab<'a>(
+    tabs: &'a [TabRow],
+    sources: &'a [AnchorSourceRow],
+    holder: u32,
+    item: &TabItem,
+) -> Option<Found<'a>> {
+    let sent = sent_id(item.input.tab_id.as_deref())?;
+    let kind = TabKind::Tab(item.tab_type);
+    let row = tabs.iter().find(|t| {
+        t.recipient_id == holder
+            && t.tab_type == kind
+            && t.parent_tab_id.is_none()
+            && is_id(t.tab_id, sent)
+    });
+    if let Some(row) = row {
+        return Some(Found::Row(row));
+    }
+    sources
+        .iter()
+        .find(|s| {
+            s.state == SourceState::Pending
+                && s.recipient_id == holder
+                && s.tab_type == kind
+                && s.group_tab_id.is_none()
+                && is_id(s.source_id, sent)
+        })
+        .map(Found::Source)
+}
+
+/// The radio group of `holder` a group item names by its `groupName` (byte
+/// for byte) together with its `documentId` (the spec file's `radioGroup`
+/// has no `tabId`).
+fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a TabRow> {
+    let document = item
+        .input
+        .document_id
+        .as_deref()
+        .and_then(|d| caller_id(d).ok())?;
+    let name = item.input.group_name.as_deref().unwrap_or_default();
+    tabs.iter().find(|t| {
+        t.recipient_id == holder
+            && t.tab_type == TabKind::Tab(TabType::RadioGroup)
+            && t.document_id == Some(document)
+            && t.props.group_name == name
+    })
+}
+
+/// The radio of `group` a radio of a group item names by `tabId`: a row,
+/// else a `pending` anchored radio.
+fn find_radio<'a>(
+    tabs: &'a [TabRow],
+    sources: &'a [AnchorSourceRow],
+    group: &TabRow,
+    sent: Option<&str>,
+) -> Option<Found<'a>> {
+    let sent = sent_id(sent)?;
+    let row = tabs.iter().find(|t| {
+        t.tab_type == TabKind::Radio
+            && t.parent_tab_id == Some(group.tab_id)
+            && is_id(t.tab_id, sent)
+    });
+    if let Some(row) = row {
+        return Some(Found::Row(row));
+    }
+    sources
+        .iter()
+        .find(|s| {
+            s.state == SourceState::Pending
+                && s.group_tab_id == Some(group.tab_id)
+                && is_id(s.source_id, sent)
+        })
+        .map(Found::Source)
+}
+
+/// The details of the one audit event of a `PUT` or `DELETE`: the recipient
+/// and each tab the call wrote as `tabId:type`, as `add_tabs` names them.
+fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
+    let tabs: Vec<String> = written
+        .iter()
+        .map(|(id, kind)| format!("{id}:{}", kind_name(*kind)))
+        .collect();
+    BTreeMap::from([
+        ("recipient_id".to_owned(), holder.to_string()),
+        ("tabs".to_owned(), tabs.join(",")),
+    ])
+}
+
+/// Whether a field was sent with a value.
+fn present_text(field: &Option<String>) -> bool {
+    field.as_deref().is_some_and(|s| !s.is_empty())
+}
+
+// ------------------------------------------------------------------- PUT
+
+/// `Recipients_PutRecipientTabs`: changes the signer's tabs the request
+/// names (spec §5.7, plan reading 9): each by `tabId` in its own list, a
+/// radio group by `groupName` and `documentId`, its radios by `tabId`. The
+/// stored tab is read back into core's input, the sent fields laid over it
+/// (anchor fields, `tabId` and `recipientId` ignored) and the whole checked
+/// again by `check_tab`, so every move is checked at once against the
+/// stored pages. A moved anchor-placed tab is detached (spec §6.6); a moved
+/// transformed tab stays `transform`. One `update_tabs` event for the
+/// call. After the send only a signer still `created` takes changes, and a
+/// move onto a document without stored pages opens it first
+/// ([`open_for_put`]); that call writes at the version of its read
+/// ([`Retry::Never`]), every other one with [`Retry::Fresh`]. Answers
+/// `200` with the request's tabs.
+pub async fn put_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let call = TabCall::read(&params, req).await?;
+    let mut target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let opened = open_for_put(&target, &call).await?;
+    let answers = match &opened {
+        None => {
+            let write = |fresh: &Fresh, held: &Held| put_change(fresh, held, &call, None);
+            write_envelope_with(&target, Retry::Fresh, true, write).await?
+        }
+        Some(opened) => {
+            // The worker work may take long: the write has the time after it.
+            target.stamp();
+            let version = opened.version;
+            let write = |fresh: &Fresh, held: &Held| put_change(fresh, held, &call, Some(opened));
+            let retry = Retry::Never { version };
+            let answers = write_envelope_with(&target, retry, true, write).await?;
+            store_opened(&target, opened.sent.opened()).await;
+            answers
+        }
+    };
+    call.note_tooltip(&state, &caller);
+    Ok(Json(listed_answers(&call.parsed.items, answers)))
+}
+
+/// The documents a `PUT` after the send opened, on its read at `version`,
+/// and the error of each that could not be opened.
+struct Opened {
+    version: u64,
+    sent: SentEnvelope,
+    errors: BTreeMap<u32, ApiError>,
+}
+
+/// The documents the items of a `PUT` move a stored row onto with a
+/// position they send (`documentId`, `pageNumber`, `xPosition` or
+/// `yPosition`): those whose pages the check of the move needs.
+fn moved_onto(held: &Held, holder: u32, parsed: &ParsedTabs) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for item in &parsed.items {
+        if item.tab_type == TabType::RadioGroup {
+            let Some(group) = find_group(&held.tabs, holder, item) else {
+                continue;
+            };
+            for radio in &item.input.radios {
+                let found = find_radio(&held.tabs, &held.sources, group, radio.tab_id.as_deref());
+                let moves = [&radio.page_number, &radio.x_position, &radio.y_position]
+                    .into_iter()
+                    .any(present_text);
+                if moves && matches!(found, Some(Found::Row(_))) {
+                    out.extend(group.document_id);
+                }
+            }
+            continue;
+        }
+        let Some(Found::Row(row)) = find_tab(&held.tabs, &held.sources, holder, item) else {
+            continue;
+        };
+        let i = &item.input;
+        let moves = [&i.document_id, &i.page_number, &i.x_position, &i.y_position]
+            .into_iter()
+            .any(present_text);
+        if moves {
+            let sent = i.document_id.as_deref().and_then(|d| caller_id(d).ok());
+            out.extend(sent.or(row.document_id));
+        }
+    }
+    out
+}
+
+/// A row that is never written: a fixed tab at the top-left corner of page
+/// 1 of `document_id`, for [`place_after_send`] to `Open` the document
+/// (only the pages it opens are kept).
+fn probe_row(envelope_id: EnvelopeId, holder: u32, document_id: u32) -> TabRow {
+    TabRow {
+        envelope_id,
+        tab_id: TabId::new(),
+        recipient_id: holder,
+        tab_type: TabKind::Tab(TabType::Text),
+        parent_tab_id: None,
+        origin: TabOrigin::Fixed,
+        document_id: Some(document_id),
+        position: Some(TabPosition {
+            page: 1,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }),
+        label: String::new(),
+        value: String::new(),
+        locked: None,
+        required: None,
+        tab_order: None,
+        props: TabProps::default(),
+        seq: 0,
+    }
+}
+
+/// The first read of a `PUT` (rolled back). After the send, for a signer
+/// still `created`, each document the items move a stored row onto that has
+/// no stored pages is opened through the preparer, with no transaction
+/// open, within one `api.send_budget_secs` (spec §5.7, §9.4). `None` when no
+/// document needs it: the write then rests on nothing outside its
+/// transaction.
+async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Opened>, ApiError> {
+    let state = target.state;
+    let viewer = target.viewer();
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, target).await?;
+    let held = Held::read(&mut *tx, target, &fresh).await?;
+    fresh.check_open()?;
+    let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
+    let after_send = fresh.envelope.status != EnvelopeStatus::Created;
+    let documents = document_ids(&fresh);
+    let wanted: BTreeSet<u32> = if after_send && takes_tabs(&fresh.state(), holder) {
+        moved_onto(&held, holder, &call.parsed)
+            .into_iter()
+            .filter(|d| documents.contains(d) && !held.pages.contains_key(d))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    if wanted.is_empty() {
+        tx.rollback().await.map_err(store_error)?;
+        return Ok(None);
+    }
+    let mut sent = SentEnvelope::read(
+        &mut *tx,
+        target.account().id,
+        &viewer,
+        target.envelope_id,
+        &fresh.documents,
+        &held.pages,
+    )
+    .await?;
+    tx.rollback().await.map_err(store_error)?;
+    // Only a caller's request opens a document after the send (fail closed).
+    let caller = target
+        .caller()
+        .ok_or_else(|| ApiError::internal("tabs", &"tabs moved after the send without a caller"))?;
+    let budget = Duration::from_secs(state.config.send_budget_secs);
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut errors = BTreeMap::new();
+    for document_id in wanted {
+        let probe = TabWrites {
+            tabs: vec![probe_row(fresh.envelope.id, holder, document_id)],
+            sources: Vec::new(),
+        };
+        match place_after_send(state, caller, &mut sent, holder, probe, 0, deadline).await {
+            Ok(_) => {}
+            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            Err(e) => {
+                errors.insert(document_id, e);
+            }
+        }
+    }
+    Ok(Some(Opened {
+        version: fresh.envelope.version,
+        sent,
+        errors,
+    }))
+}
+
+/// A stored tab or source read back into core's input, as if it were sent
+/// again: the inverse of `check_tab`'s reading, so a `PUT` checks the whole
+/// tab with the sent fields over it. A placed row is fixed at its position
+/// (its anchor, if any, is not searched again); a source keeps its anchor.
+fn stored_input(s: &Shown<'_>) -> TabInput {
+    let p = s.props;
+    let numerical = match &p.numerical {
+        Some(n) => NumericalInput {
+            numerical_value: n.value.map(stored_text),
+            min_numerical_value: (n.min != MIN_AMOUNT).then(|| stored_text(n.min)),
+            max_numerical_value: (n.max != MAX_AMOUNT).then(|| stored_text(n.max)),
+            validation_type: Some(n.validation_type.as_str().to_owned()),
+            locale_policy: n.policy.clone(),
+        },
+        None => NumericalInput::default(),
+    };
+    let anchor = match (s.position, s.anchor) {
+        (None, Some(a)) => anchor_input_of(a),
+        _ => AnchorInput::default(),
+    };
+    let text = |v: &dyn fmt::Display| Some(v.to_string());
+    TabInput {
+        tab_id: None,
+        document_id: s.document_id.and_then(|d| text(&d)),
+        page_number: s.position.and_then(|(page, _, _)| text(&page)),
+        x_position: s.position.and_then(|(_, x, _)| text(&x)),
+        y_position: s.position.and_then(|(_, _, y)| text(&y)),
+        anchor,
+        tab_label: Some(s.label.to_owned()),
+        name: Some(p.name.clone()),
+        tooltip: Some(p.tooltip.clone()),
+        locked: s.locked.map(bool_text),
+        required: s.required.map(bool_text),
+        tab_order: s.tab_order.and_then(|o| text(&o)),
+        recipient_id: None,
+        width: s.size.and_then(|(w, _)| text(&w)),
+        height: s.size.and_then(|(_, h)| text(&h)),
+        scale_value: p.scale_value.and_then(|v| text(&v)),
+        value: Some(s.value.to_owned()),
+        font: p.font.clone(),
+        font_size: p.font_size.map(|f| f.as_str().to_owned()),
+        bold: p.bold.map(bool_text),
+        max_length: p.max_length.and_then(|m| text(&m)),
+        optional: p.optional.map(bool_text),
+        selected: p.selected.map(bool_text),
+        group_name: None,
+        radios: Vec::new(),
+        list_items: p
+            .list_items
+            .iter()
+            .map(|i| ListItemInput {
+                text: Some(i.text.clone()),
+                value: Some(i.value.clone()),
+                selected: Some(bool_text(i.selected)),
+            })
+            .collect(),
+        numerical,
+    }
+}
+
+/// A stored anchor as core's input, every field spelled out.
+fn anchor_input_of(a: &AnchorSpec) -> AnchorInput {
+    AnchorInput {
+        text: Some(a.text.clone()),
+        x_offset: Some(a.x_offset.to_string()),
+        y_offset: Some(a.y_offset.to_string()),
+        units: Some(units_name(a.units).to_owned()),
+        ignore_if_not_present: Some(bool_text(a.ignore_if_not_present)),
+        case_sensitive: Some(bool_text(a.case_sensitive)),
+        match_whole_word: Some(bool_text(a.whole_word)),
+        allow_white_space: Some(bool_text(a.allow_white_space)),
+        horizontal_alignment: Some(alignment_name(a.alignment).to_owned()),
+    }
+}
+
+/// The sent fields of a `PUT` item laid over the stored ones (`stored`):
+/// a field sent wins. The anchor fields, `tabId` and `recipientId` are
+/// ignored (plan reading 9).
+// READING: `listItems` replace the stored items only when the request sends
+// some (an empty list keeps them), and `localePolicy` replaces the stored
+// policy only when one of its fields is sent, as a request cannot tell an
+// absent list or policy from an empty one here.
+fn overlay(stored: TabInput, sent: &TabInput) -> TabInput {
+    let or = |sent: &Option<String>, stored: Option<String>| sent.clone().or(stored);
+    let n = &sent.numerical;
+    let sp = &n.locale_policy;
+    let policy_sent = sp.culture.is_some()
+        || sp.currency_code.is_some()
+        || sp.positive.is_some()
+        || sp.negative.is_some()
+        || sp.long_currency;
+    let kept = stored.numerical;
+    TabInput {
+        tab_id: None,
+        document_id: or(&sent.document_id, stored.document_id),
+        page_number: or(&sent.page_number, stored.page_number),
+        x_position: or(&sent.x_position, stored.x_position),
+        y_position: or(&sent.y_position, stored.y_position),
+        anchor: stored.anchor,
+        tab_label: or(&sent.tab_label, stored.tab_label),
+        name: or(&sent.name, stored.name),
+        tooltip: or(&sent.tooltip, stored.tooltip),
+        locked: or(&sent.locked, stored.locked),
+        required: or(&sent.required, stored.required),
+        tab_order: or(&sent.tab_order, stored.tab_order),
+        recipient_id: None,
+        width: or(&sent.width, stored.width),
+        height: or(&sent.height, stored.height),
+        scale_value: or(&sent.scale_value, stored.scale_value),
+        value: or(&sent.value, stored.value),
+        font: or(&sent.font, stored.font),
+        font_size: or(&sent.font_size, stored.font_size),
+        bold: or(&sent.bold, stored.bold),
+        max_length: or(&sent.max_length, stored.max_length),
+        optional: or(&sent.optional, stored.optional),
+        selected: or(&sent.selected, stored.selected),
+        group_name: stored.group_name,
+        radios: Vec::new(),
+        list_items: if sent.list_items.is_empty() {
+            stored.list_items
+        } else {
+            sent.list_items.clone()
+        },
+        numerical: NumericalInput {
+            numerical_value: or(&n.numerical_value, kept.numerical_value),
+            min_numerical_value: or(&n.min_numerical_value, kept.min_numerical_value),
+            max_numerical_value: or(&n.max_numerical_value, kept.max_numerical_value),
+            validation_type: or(&n.validation_type, kept.validation_type),
+            locale_policy: if policy_sent {
+                sp.clone()
+            } else {
+                kept.locale_policy
+            },
+        },
+    }
+}
+
+/// Whether a changed tab of type `t` takes the value its check computed:
+/// the types that keep a sent value, `list` (its selected item) and
+/// `numerical` (its display). Any other keeps its stored value, a value
+/// sent for it ignored.
+fn takes_new_value(t: TabType) -> bool {
+    matches!(
+        t,
+        TabType::Text
+            | TabType::Email
+            | TabType::Number
+            | TabType::Date
+            | TabType::Note
+            | TabType::List
+            | TabType::Numerical
+    )
+}
+
+/// A changed tab's size (D-0003): a type that takes `width` and `height`
+/// has the sent ones, else the stored ones; `signHere` is sized again only
+/// when `scaleValue` is sent, `initialHere` only when one of `width`,
+/// `height` and `scaleValue` is.
+// READING: otherwise the stored size stays, so a transformed tab keeps its
+// field's size and a change of `fontSize` alone keeps the height.
+fn new_size(
+    t: TabType,
+    tab: &Tab,
+    sent: &TabInput,
+    stored: Option<(u32, u32)>,
+) -> Result<(u32, u32), ApiError> {
+    let checked = tab.width.zip(tab.height);
+    let again = match t.size_rule() {
+        SizeRule::Size => true,
+        SizeRule::ScaleOnly => present_text(&sent.scale_value),
+        SizeRule::SizeAndScale => [&sent.width, &sent.height, &sent.scale_value]
+            .into_iter()
+            .any(present_text),
+        SizeRule::NoSize => false,
+    };
+    let size = if again { checked } else { stored.or(checked) };
+    size.ok_or_else(|| ApiError::internal("tabs", &"a changed tab has no size"))
+}
+
+/// A core refusal of a radio checked alone (as `radios[0]` of a group) on
+/// the path of the radio `j` of `item`.
+fn radio_error(e: TabError, item: &TabItem, j: usize) -> ApiError {
+    match e {
+        TabError::Invalid { path } => {
+            let alone = format!("{}.radios[0]", item.path());
+            let path = match path.strip_prefix(&alone) {
+                Some(rest) => format!("{}.radios[{j}]{rest}", item.path()),
+                None => path,
+            };
+            ApiError::InvalidParameterAt { path }
+        }
+        other => tab_error(other),
+    }
+}
+
+/// What one item of a `PUT` changes, applied only when the item succeeds.
+#[derive(Default)]
+struct Staged {
+    /// The tabs and sources the item named and changed: a later item
+    /// naming one of them again is `TAB_DOES_NOT_EXIST`. A radio only
+    /// deselected by the item's choice is not named.
+    named: Vec<TabId>,
+    updated: Vec<(TabRow, Detach)>,
+    sources: Vec<AnchorSourceRow>,
+    clears: bool,
+    /// The corners of the moves onto documents this call opened.
+    corners: Vec<(u32, (u32, i64, i64))>,
+}
+
+/// The answer of one radio of a group item of a `PUT`.
+enum RadioOutcome {
+    Row(usize),
+    Source(usize),
+    Failed(Value),
+}
+
+/// One `PUT …/tabs` as its write decides it.
+struct Put<'a> {
+    holder: u32,
+    guid: String,
+    documents: Vec<u32>,
+    /// The stored pages, and those this call opened.
+    pages: &'a BTreeMap<u32, Vec<PageBox>>,
+    /// The documents this call opened.
+    opened: BTreeSet<u32>,
+    /// The documents this call could not open, with why.
+    open_errors: Option<&'a BTreeMap<u32, ApiError>>,
+    draft: bool,
+    held: &'a Held,
+    /// The tabs and sources the items before named and changed (not those
+    /// only deselected by another radio's choice): named again, they are
+    /// `TAB_DOES_NOT_EXIST`.
+    seen: BTreeSet<TabId>,
+    edits: TabEdits,
+    written: Vec<(TabId, TabKind)>,
+    corners: BTreeMap<u32, Vec<(u32, i64, i64)>>,
+}
+
+impl Put<'_> {
+    fn check_raw(&self, t: TabType, input: &TabInput, index: usize) -> Result<Tab, TabError> {
+        let pages_of = |document: u32| self.pages.get(&document).cloned();
+        let pages: &dyn Fn(u32) -> Option<Vec<PageBox>> = &pages_of;
+        let ctx = TabContext {
+            holder: self.holder,
+            documents: &self.documents,
+            pages: Some(pages),
+            index,
+        };
+        check_tab(t, input, &ctx)
+    }
+
+    /// A stored row moved onto `document`. On a draft, a document without
+    /// stored pages leaves the check to preparation. After the send its
+    /// pages must be known: one this call opened has them written with the
+    /// change, with the corner; one it could not open fails the item with
+    /// why.
+    // READING: a move after the send onto a document whose pages are not
+    // known to the write, although the call's first read did not open it,
+    // is a race the call lost: the item fails with `ENVELOPE_INVALID_STATUS`.
+    fn landing(
+        &self,
+        document: u32,
+        corner: (u32, i64, i64),
+        staged: &mut Staged,
+    ) -> Result<(), ApiError> {
+        if self.opened.contains(&document) {
+            staged.corners.push((document, corner));
+            return Ok(());
+        }
+        if self.draft || self.pages.contains_key(&document) {
+            return Ok(());
+        }
+        match self.open_errors.and_then(|errors| errors.get(&document)) {
+            Some(e) => Err(e.clone()),
+            None => Err(ApiError::EnvelopeInvalidStatus),
+        }
+    }
+
+    /// Applies what a successful item changes.
+    fn apply(&mut self, staged: Staged) {
+        self.seen.extend(staged.named);
+        for (row, detach) in staged.updated {
+            if !self.written.contains(&(row.tab_id, row.tab_type)) {
+                self.written.push((row.tab_id, row.tab_type));
+            }
+            self.edits.updated.push((row, detach));
+        }
+        for source in staged.sources {
+            if !self.written.contains(&(source.source_id, source.tab_type)) {
+                self.written.push((source.source_id, source.tab_type));
+            }
+            self.edits.sources_updated.push(source);
+        }
+        self.edits.clears_marks |= staged.clears;
+        for (document, corner) in staged.corners {
+            self.corners.entry(document).or_default().push(corner);
+        }
+    }
+
+    /// A non-group item: the tab it names, changed and checked again.
+    fn tab(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
+        let found = find_tab(&self.held.tabs, &self.held.sources, self.holder, item)
+            .filter(|f| !self.seen.contains(&f.id()))
+            .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
+        if item.bad_long_currency {
+            return Err(ApiError::InvalidParameterAt {
+                path: format!("{}.localePolicy.useLongCurrencyFormat", item.path()),
+            });
+        }
+        let t = item.tab_type;
+        let shown = found.shown(&self.held.sources);
+        let mut input = overlay(stored_input(&shown), &item.input);
+        if matches!(found, Found::Source(_)) {
+            // READING: a source not placed yet keeps its anchor, which
+            // cannot change (plan reading 9): the position fields a `PUT`
+            // sends for it are ignored.
+            input.document_id = None;
+            input.page_number = None;
+            input.x_position = None;
+            input.y_position = None;
+        }
+        if t == TabType::InitialHere {
+            // Its stored size is scaled already: sized again from what is
+            // sent only.
+            input.width = item.input.width.clone();
+            input.height = item.input.height.clone();
+        }
+        let tab = self.check_raw(t, &input, item.index).map_err(tab_error)?;
+        let (width, height) = new_size(t, &tab, &item.input, shown.size)?;
+        let label = if item.input.tab_label.is_some() {
+            tab.label.clone()
+        } else {
+            shown.label.to_owned()
+        };
+        let value = if takes_new_value(t) {
+            tab.value.clone()
+        } else {
+            shown.value.to_owned()
+        };
+        let mut staged = Staged::default();
+        match found {
+            Found::Row(row) => {
+                let Placement::Fixed {
+                    document_id,
+                    page,
+                    x,
+                    y,
+                } = tab.placement
+                else {
+                    return Err(ApiError::internal(
+                        "tabs",
+                        &"a stored tab checked as anchored",
+                    ));
+                };
+                let corner = (page, x, y);
+                let moved = row.document_id != Some(document_id)
+                    || row.position.map(|p| (p.page, p.x, p.y)) != Some(corner);
+                if moved {
+                    self.landing(document_id, corner, &mut staged)?;
+                }
+                let anchored = matches!(row.origin, TabOrigin::Anchor { .. });
+                let (origin, detach) = if moved && anchored {
+                    let new_source_id = TabId::new();
+                    (TabOrigin::Fixed, Detach::Yes { new_source_id })
+                } else {
+                    (row.origin, Detach::No)
+                };
+                let new = TabRow {
+                    origin,
+                    document_id: Some(document_id),
+                    position: Some(TabPosition {
+                        page,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }),
+                    label,
+                    value,
+                    locked: tab.locked,
+                    required: tab.required,
+                    tab_order: tab.tab_order,
+                    props: tab.props,
+                    ..row.clone()
+                };
+                let transformed = matches!(row.origin, TabOrigin::Transform { .. });
+                staged.clears = !transformed && (new.label != row.label || new.value != row.value);
+                let answer = tab_json(t, &Shown::row(&new, &self.held.sources), &self.guid);
+                staged.named.push(new.tab_id);
+                staged.updated.push((new, detach));
+                Ok((staged, answer))
+            }
+            Found::Source(source) => {
+                let new = AnchorSourceRow {
+                    fields: SourceFields {
+                        width: Some(width),
+                        height: Some(height),
+                        label,
+                        value,
+                        locked: tab.locked,
+                        required: tab.required,
+                        tab_order: tab.tab_order,
+                        props: tab.props,
+                    },
+                    ..source.clone()
+                };
+                staged.clears = new.fields.label != source.fields.label
+                    || new.fields.value != source.fields.value;
+                let answer = tab_json(t, &Shown::source(&new), &self.guid);
+                staged.named.push(new.source_id);
+                staged.sources.push(new);
+                Ok((staged, answer))
+            }
+        }
+    }
+
+    /// One radio `j` of a group item, changed and checked again as a radio
+    /// of its group, on its group's document (a radio carries none).
+    fn radio(
+        &self,
+        item: &TabItem,
+        j: usize,
+        group: &TabRow,
+        found: Found<'_>,
+        sent: &RadioInput,
+        staged: &mut Staged,
+    ) -> Result<RadioOutcome, ApiError> {
+        let fault = |what: &'static str| ApiError::internal("tabs", &what);
+        let document = group
+            .document_id
+            .ok_or_else(|| fault("a group has no document"))?;
+        let shown = found.shown(&self.held.sources);
+        let text = |v: &dyn fmt::Display| Some(v.to_string());
+        let anchor = match (shown.position, shown.anchor) {
+            (None, Some(a)) => anchor_input_of(a),
+            _ => AnchorInput::default(),
+        };
+        let p = shown.props;
+        // A `pending` anchored radio keeps its anchor: a sent position is
+        // ignored, as for a source of another type.
+        let placed = matches!(found, Found::Row(_));
+        let position = |sent: &Option<String>, stored: Option<String>| {
+            if placed {
+                sent.clone().or(stored)
+            } else {
+                None
+            }
+        };
+        let merged = RadioInput {
+            tab_id: None,
+            page_number: position(
+                &sent.page_number,
+                shown.position.and_then(|(page, _, _)| text(&page)),
+            ),
+            x_position: position(
+                &sent.x_position,
+                shown.position.and_then(|(_, x, _)| text(&x)),
+            ),
+            y_position: position(
+                &sent.y_position,
+                shown.position.and_then(|(_, _, y)| text(&y)),
+            ),
+            anchor,
+            value: sent.value.clone().or_else(|| Some(shown.value.to_owned())),
+            selected: sent.selected.clone().or_else(|| p.selected.map(bool_text)),
+            locked: sent.locked.clone().or_else(|| shown.locked.map(bool_text)),
+            required: sent
+                .required
+                .clone()
+                .or_else(|| shown.required.map(bool_text)),
+        };
+        let input = TabInput {
+            document_id: text(&document),
+            group_name: Some(group.props.group_name.clone()),
+            radios: vec![merged],
+            ..TabInput::default()
+        };
+        let tab = self
+            .check_raw(TabType::RadioGroup, &input, item.index)
+            .map_err(|e| radio_error(e, item, j))?;
+        let checked = tab
+            .props
+            .radios
+            .into_iter()
+            .next()
+            .ok_or_else(|| fault("a checked group has no radio"))?;
+        let props = TabProps {
+            selected: Some(checked.selected),
+            ..p.clone()
+        };
+        match found {
+            Found::Row(row) => {
+                let Placement::Fixed { page, x, y, .. } = checked.placement else {
+                    return Err(fault("a stored radio checked as anchored"));
+                };
+                let corner = (page, x, y);
+                let moved = row.position.map(|q| (q.page, q.x, q.y)) != Some(corner);
+                if moved {
+                    self.landing(document, corner, staged)?;
+                }
+                let anchored = matches!(row.origin, TabOrigin::Anchor { .. });
+                let (origin, detach) = if moved && anchored {
+                    let new_source_id = TabId::new();
+                    (TabOrigin::Fixed, Detach::Yes { new_source_id })
+                } else {
+                    (row.origin, Detach::No)
+                };
+                let new = TabRow {
+                    origin,
+                    position: row.position.map(|q| TabPosition { page, x, y, ..q }),
+                    value: checked.value,
+                    locked: checked.locked,
+                    required: checked.required,
+                    props,
+                    ..row.clone()
+                };
+                let transformed = matches!(row.origin, TabOrigin::Transform { .. });
+                staged.clears |= !transformed && new.value != row.value;
+                staged.updated.push((new, detach));
+                Ok(RadioOutcome::Row(staged.updated.len() - 1))
+            }
+            Found::Source(source) => {
+                let new = AnchorSourceRow {
+                    fields: SourceFields {
+                        value: checked.value,
+                        locked: checked.locked,
+                        required: checked.required,
+                        props,
+                        ..source.fields.clone()
+                    },
+                    ..source.clone()
+                };
+                staged.clears |= new.fields.value != source.fields.value;
+                staged.sources.push(new);
+                Ok(RadioOutcome::Source(staged.sources.len() - 1))
+            }
+        }
+    }
+
+    /// A group item: the group its `groupName` and `documentId` name, and
+    /// the radios it lists by `tabId`, each changed or failed on its own. A
+    /// radio the group does not hold is `TAB_DOES_NOT_EXIST` on that radio.
+    // READING: a radio sent with `selected` true is the group's selection:
+    // every other radio of the group is deselected in the same write; two
+    // radios sent selected fail the item with `INVALID_REQUEST_PARAMETER`
+    // on its `radios`. The group's own `value` and `tooltip` are ignored in
+    // a `PUT`, and its `groupName` and `documentId` cannot change, as they
+    // name it.
+    fn group(&self, item: &TabItem) -> Result<(Staged, Value), ApiError> {
+        let group = find_group(&self.held.tabs, self.holder, item)
+            .ok_or_else(|| ApiError::TabDoesNotExist { path: item.path() })?;
+        let mut staged = Staged::default();
+        let mut outcomes = Vec::with_capacity(item.input.radios.len());
+        let mut listed: BTreeSet<TabId> = BTreeSet::new();
+        let mut chosen: Vec<TabId> = Vec::new();
+        for (j, sent) in item.input.radios.iter().enumerate() {
+            let found = find_radio(
+                &self.held.tabs,
+                &self.held.sources,
+                group,
+                sent.tab_id.as_deref(),
+            )
+            .filter(|f| !self.seen.contains(&f.id()) && !listed.contains(&f.id()))
+            .map(|f| self.latest(f));
+            let Some(found) = found else {
+                let path = format!("{}.radios[{j}]", item.path());
+                let error = ApiError::TabDoesNotExist { path };
+                outcomes.push(RadioOutcome::Failed(radio_error_json(&error)?));
+                continue;
+            };
+            listed.insert(found.id());
+            match self.radio(item, j, group, found, sent, &mut staged) {
+                Ok(outcome) => {
+                    let selected = match &outcome {
+                        RadioOutcome::Row(i) => staged.updated[*i].0.props.selected,
+                        RadioOutcome::Source(i) => staged.sources[*i].fields.props.selected,
+                        RadioOutcome::Failed(_) => None,
+                    };
+                    if present_text(&sent.selected) && selected == Some(true) {
+                        chosen.push(found.id());
+                    }
+                    staged.named.push(found.id());
+                    outcomes.push(outcome);
+                }
+                Err(ApiError::Internal) => return Err(ApiError::Internal),
+                Err(e) => outcomes.push(RadioOutcome::Failed(radio_error_json(&e)?)),
+            }
+        }
+        if chosen.len() > 1 {
+            return Err(ApiError::InvalidParameterAt {
+                path: format!("{}.radios", item.path()),
+            });
+        }
+        if let [chosen] = chosen.as_slice() {
+            self.deselect_others(group, *chosen, &mut staged);
+        }
+        let radios = outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                RadioOutcome::Row(i) => {
+                    radio_json(&Shown::row(&staged.updated[i].0, &self.held.sources))
+                }
+                RadioOutcome::Source(i) => radio_json(&Shown::source(&staged.sources[i])),
+                RadioOutcome::Failed(answer) => answer,
+            })
+            .collect();
+        let answer = group_json(group, &self.guid, radios);
+        Ok((staged, answer))
+    }
+
+    /// The tab or source `found` as the items before this one left it:
+    /// its last change in this call, else as stored.
+    fn latest<'s>(&'s self, found: Found<'s>) -> Found<'s> {
+        let id = found.id();
+        match found {
+            Found::Row(_) => self
+                .edits
+                .updated
+                .iter()
+                .rev()
+                .find(|(row, _)| row.tab_id == id)
+                .map_or(found, |(row, _)| Found::Row(row)),
+            Found::Source(_) => self
+                .edits
+                .sources_updated
+                .iter()
+                .rev()
+                .find(|source| source.source_id == id)
+                .map_or(found, Found::Source),
+        }
+    }
+
+    /// Deselects every radio of `group` but `chosen`, so that the group
+    /// keeps one selection (core refuses two): those the item changed, and
+    /// every other one as the items before left it, a radio the item
+    /// listed but failed on included.
+    // READING: a radio whose own change failed is still deselected when
+    // another radio of its group is chosen: the choice is the group's.
+    fn deselect_others(&self, group: &TabRow, chosen: TabId, staged: &mut Staged) {
+        for (row, _) in &mut staged.updated {
+            if row.tab_id != chosen {
+                row.props.selected = Some(false);
+            }
+        }
+        for source in &mut staged.sources {
+            if source.source_id != chosen {
+                source.fields.props.selected = Some(false);
+            }
+        }
+        let rows: BTreeSet<TabId> = staged.updated.iter().map(|(r, _)| r.tab_id).collect();
+        for row in &self.held.tabs {
+            let of_group =
+                row.tab_type == TabKind::Radio && row.parent_tab_id == Some(group.tab_id);
+            if !of_group || row.tab_id == chosen || rows.contains(&row.tab_id) {
+                continue;
+            }
+            let Found::Row(latest) = self.latest(Found::Row(row)) else {
+                continue;
+            };
+            if latest.props.selected == Some(true) {
+                let mut new = latest.clone();
+                new.props.selected = Some(false);
+                staged.updated.push((new, Detach::No));
+            }
+        }
+        let sources: BTreeSet<TabId> = staged.sources.iter().map(|s| s.source_id).collect();
+        for source in &self.held.sources {
+            let of_group =
+                source.state == SourceState::Pending && source.group_tab_id == Some(group.tab_id);
+            if !of_group || source.source_id == chosen || sources.contains(&source.source_id) {
+                continue;
+            }
+            let Found::Source(latest) = self.latest(Found::Source(source)) else {
+                continue;
+            };
+            if latest.fields.props.selected == Some(true) {
+                let mut new = latest.clone();
+                new.fields.props.selected = Some(false);
+                staged.sources.push(new);
+            }
+        }
+    }
+}
+
+/// The write of a `PUT` (module documentation of [`put_recipient_tabs`]):
+/// each item on the envelope as the write reads it and as the items before
+/// it left it; with `opened`, the pages of the documents its first read
+/// opened, for the documents still without stored pages.
+// READING: each item answers its tabs as that item left them; a later item
+// of the same call may change one of them again (a radio deselected by a
+// later choice), and the stored state is the last.
+fn put_change(
+    fresh: &Fresh,
+    held: &Held,
+    call: &TabCall,
+    opened: Option<&Opened>,
+) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_open()?;
+    let row = signer_of(fresh, &call.recipient)?;
+    let holder = row.recipient_id;
+    let takes = takes_tabs(&fresh.state(), holder);
+    let mut pages = held.pages.clone();
+    let mut opened_pages: BTreeMap<u32, PagesWrite> = BTreeMap::new();
+    if let Some(opened) = opened {
+        for write in opened.sent.opened() {
+            if let Entry::Vacant(slot) = pages.entry(write.document_id) {
+                slot.insert(page_boxes(&write.pages));
+                opened_pages.insert(write.document_id, write);
+            }
+        }
+    }
+    let mut put = Put {
+        holder,
+        guid: row.recipient_id_guid.to_string(),
+        documents: document_ids(fresh),
+        pages: &pages,
+        opened: opened_pages.keys().copied().collect(),
+        open_errors: opened.map(|o| &o.errors),
+        draft: fresh.envelope.status == EnvelopeStatus::Created,
+        held,
+        seen: BTreeSet::new(),
+        edits: TabEdits::default(),
+        written: Vec::new(),
+        corners: BTreeMap::new(),
+    };
+    let mut answers = Vec::with_capacity(call.parsed.items.len());
+    for item in &call.parsed.items {
+        let outcome = if !takes {
+            // After the send only a signer still `created` takes changes.
+            Err(ApiError::EnvelopeInvalidStatus)
+        } else if item.tab_type == TabType::RadioGroup {
+            put.group(item)
+        } else {
+            put.tab(item)
+        };
+        match outcome {
+            Ok((staged, answer)) => {
+                put.apply(staged);
+                answers.push(answer);
+            }
+            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            Err(e) => answers.push(item_error(item, &e)?),
+        }
+    }
+    let Put {
+        edits,
+        written,
+        corners,
+        ..
+    } = put;
+    let mut change = fresh.unchanged().with(answers);
+    if !edits.is_empty() {
+        for (document_id, checks) in corners {
+            if let Some(mut write) = opened_pages.remove(&document_id) {
+                write.checks = checks;
+                change.pages.push(write);
+            }
+        }
+        change.edit_tabs(UPDATE_TABS_ACTION, edit_details(holder, &written), edits);
+    }
+    Ok(change)
+}
+
+// ---------------------------------------------------------------- DELETE
+
+/// `Recipients_DeleteRecipientTabs`: deletes the signer's tabs the request
+/// names, each by `tabId` in its own list, a radio by `tabId` in its group
+/// item (named by `groupName` and `documentId`); a group goes with its last
+/// radio, a source with its last placed tab (`delete_tab`), and a `pending`
+/// source by its own ID (`delete_anchor_source`). An item or radio naming
+/// nothing the signer holds, or named twice, is `TAB_DOES_NOT_EXIST`. One
+/// `delete_tabs` event for the call, one write with [`Retry::Fresh`].
+/// Answers `200` with each tab as it was.
+pub async fn delete_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let call = TabCall::read(&params, req).await?;
+    let target = Target::new(&state, &caller, call.envelope_id, call.client_ip.clone());
+    let write = |fresh: &Fresh, held: &Held| delete_change(fresh, held, &call);
+    let answers = write_envelope_with(&target, Retry::Fresh, true, write).await?;
+    call.note_tooltip(&state, &caller);
+    Ok(Json(listed_answers(&call.parsed.items, answers)))
+}
+
+/// What a `DELETE` has decided so far.
+#[derive(Default)]
+struct Deletes {
+    seen: BTreeSet<TabId>,
+    edits: TabEdits,
+    written: Vec<(TabId, TabKind)>,
+}
+
+impl Deletes {
+    fn take(&mut self, found: Found<'_>) {
+        self.seen.insert(found.id());
+        self.written.push((found.id(), found.kind()));
+        match found {
+            Found::Row(row) => {
+                self.edits.deleted.push(row.tab_id);
+                let transformed = matches!(row.origin, TabOrigin::Transform { .. });
+                self.edits.clears_marks |= !transformed;
+            }
+            Found::Source(source) => {
+                self.edits.sources_deleted.push(source.source_id);
+                self.edits.clears_marks = true;
+            }
+        }
+    }
+}
+
+fn delete_change(
+    fresh: &Fresh,
+    held: &Held,
+    call: &TabCall,
+) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_open()?;
+    let row = signer_of(fresh, &call.recipient)?;
+    let holder = row.recipient_id;
+    let guid = row.recipient_id_guid.to_string();
+    let takes = takes_tabs(&fresh.state(), holder);
+    let mut deletes = Deletes::default();
+    let mut answers = Vec::with_capacity(call.parsed.items.len());
+    for item in &call.parsed.items {
+        if !takes {
+            // After the send only a signer still `created` takes changes.
+            answers.push(item_error(item, &ApiError::EnvelopeInvalidStatus)?);
+            continue;
+        }
+        let missing = ApiError::TabDoesNotExist { path: item.path() };
+        if item.tab_type != TabType::RadioGroup {
+            let found = find_tab(&held.tabs, &held.sources, holder, item)
+                .filter(|f| !deletes.seen.contains(&f.id()));
+            match found {
+                Some(found) => {
+                    answers.push(tab_json(item.tab_type, &found.shown(&held.sources), &guid));
+                    deletes.take(found);
+                }
+                None => answers.push(item_error(item, &missing)?),
+            }
+            continue;
+        }
+        let Some(group) = find_group(&held.tabs, holder, item) else {
+            answers.push(item_error(item, &missing)?);
+            continue;
+        };
+        let mut radios = Vec::with_capacity(item.input.radios.len());
+        for (j, sent) in item.input.radios.iter().enumerate() {
+            let found = find_radio(&held.tabs, &held.sources, group, sent.tab_id.as_deref())
+                .filter(|f| !deletes.seen.contains(&f.id()));
+            match found {
+                Some(found) => {
+                    radios.push(radio_json(&found.shown(&held.sources)));
+                    deletes.take(found);
+                }
+                None => {
+                    let path = format!("{}.radios[{j}]", item.path());
+                    radios.push(radio_error_json(&ApiError::TabDoesNotExist { path })?);
+                }
+            }
+        }
+        answers.push(group_json(group, &guid, radios));
+    }
+    let mut change = fresh.unchanged().with(answers);
+    let details = edit_details(holder, &deletes.written);
+    change.edit_tabs(DELETE_TABS_ACTION, details, deletes.edits);
+    Ok(change)
 }
 
 #[cfg(test)]

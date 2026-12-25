@@ -72,6 +72,11 @@
 //!   else it is a fault (fail closed);
 //! - a tab added while a document has `transformPdfFields`: the mark of
 //!   every such document, nothing else;
+//! - (Task 11, `PUT` and `DELETE …/tabs`, [`TabEdits`]) a tab or anchor
+//!   source that is not transformed deleted, or its `tabLabel` or `value`
+//!   changed: the same. A transformed tab changed or deleted clears
+//!   nothing (a moved one keeps origin `transform`, and the next row that
+//!   remakes transformed tabs remakes it);
 //! - a recipient added or removed, or a `routingOrder` changed: for every
 //!   document with `transformPdfFields`, `take_derived_blobs` (`All`), its
 //!   transformed tabs deleted and its mark cleared (its pages stay).
@@ -518,6 +523,9 @@ pub(crate) struct Change<T> {
     /// The pages tabs placed after the send rest on, written before the
     /// tabs ([`write_pages`]); one entry per document.
     pub(crate) pages: Vec<PagesWrite>,
+    /// The tabs and sources `PUT` and `DELETE …/tabs` change or delete,
+    /// written after the tabs added ([`write_tab_edits`], Plan 1.4b Task 11).
+    pub(crate) tab_edits: TabEdits,
     /// The preparation error the prepare job stores: its code and the
     /// document it names (spec §9.2). Written in the envelope's
     /// preparation state ([`Change::prep`]).
@@ -536,6 +544,36 @@ pub(crate) struct PagesWrite {
     pub(crate) opened_blob: BlobId,
     pub(crate) pages: Vec<PageRow>,
     pub(crate) checks: Vec<(u32, i64, i64)>,
+}
+
+/// What `PUT` and `DELETE …/recipients/{recipientId}/tabs` write of the
+/// envelope's stored tabs (Plan 1.4b Task 11): rows and `pending` sources
+/// changed, then rows and `pending` sources deleted, in that order.
+/// `Debug` shows what the rows' own `Debug` shows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabEdits {
+    /// Each row as it will be, and whether `update_tab` detaches it from
+    /// its anchor source (a moved anchor-placed tab, spec §6.6).
+    pub(crate) updated: Vec<(TabRow, Detach)>,
+    /// `pending` sources as they will be (their anchor unchanged).
+    pub(crate) sources_updated: Vec<AnchorSourceRow>,
+    pub(crate) deleted: Vec<TabId>,
+    /// `pending` sources set `deleted`.
+    pub(crate) sources_deleted: Vec<TabId>,
+    /// The rows of spec §9.2's table that only these operations reach: a
+    /// tab or source that is not transformed deleted, or its `tabLabel` or
+    /// `value` changed. On a caller's write of a draft it clears the mark
+    /// of every document with `transformPdfFields`, as a tab added does.
+    pub(crate) clears_marks: bool,
+}
+
+impl TabEdits {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.updated.is_empty()
+            && self.sources_updated.is_empty()
+            && self.deleted.is_empty()
+            && self.sources_deleted.is_empty()
+    }
 }
 
 /// Whether every corner of `checks` lies on its page of `pages`.
@@ -581,6 +619,7 @@ impl<T> Change<T> {
             tabs: TabWrites::default(),
             preparation: None,
             pages: Vec::new(),
+            tab_edits: TabEdits::default(),
             store_error: None,
             value,
         }
@@ -604,6 +643,7 @@ impl<T> Change<T> {
             tabs: self.tabs,
             preparation: self.preparation,
             pages: self.pages,
+            tab_edits: self.tab_edits,
             store_error: self.store_error,
             value,
         }
@@ -668,6 +708,29 @@ impl<T> Change<T> {
         }
     }
 
+    /// Changes or deletes stored tabs with this change (`PUT` and `DELETE
+    /// …/tabs`), with its one audit event `action` of `details` (by `tabId`
+    /// and type only, spec §5.7). Nothing for none: a call that writes
+    /// nothing writes no event and keeps the version.
+    pub(crate) fn edit_tabs(
+        &mut self,
+        action: &'static str,
+        details: BTreeMap<String, String>,
+        edits: TabEdits,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        self.events
+            .push((audit_effect(action, details), self.state.status));
+        let mine = &mut self.tab_edits;
+        mine.updated.extend(edits.updated);
+        mine.sources_updated.extend(edits.sources_updated);
+        mine.deleted.extend(edits.deleted);
+        mine.sources_deleted.extend(edits.sources_deleted);
+        mine.clears_marks |= edits.clears_marks;
+    }
+
     /// Writes the preparation `write` with this change, with its `prepare`
     /// audit event (when it has one) before the core's `send`, with the
     /// status before it. Nothing for an empty one.
@@ -725,6 +788,7 @@ impl<T> Change<T> {
             || !self.tabs.is_empty()
             || self.preparation.as_ref().is_some_and(|p| !p.is_empty())
             || !self.pages.is_empty()
+            || !self.tab_edits.is_empty()
     }
 
     /// The envelope's row after the change. `last_status_at` moves only with
@@ -983,13 +1047,17 @@ where
     let mut discard =
         write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     if clearing {
-        let tabs_added = !change.tabs.is_empty();
+        // A tab added, and (Plan 1.4b Task 11) a tab that is not
+        // transformed deleted or its label or value changed, clear the
+        // marks alike.
+        let tabs_added = !change.tabs.is_empty() || change.tab_edits.clears_marks;
         let routing = routing_changed(&fresh.recipients, &change.state.recipients);
         discard.extend(clear_transforms(&mut *tx, target, tabs_added, routing).await?);
     }
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
     write_pages(&mut *tx, target, &change.pages).await?;
     write_tabs(&mut *tx, target, &change.tabs).await?;
+    write_tab_edits(&mut *tx, target, &change.tab_edits).await?;
     if let Some(preparation) = &change.preparation {
         discard
             .extend(write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?);
@@ -1464,6 +1532,51 @@ pub(crate) async fn write_tabs(
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not added")?;
+    }
+    Ok(())
+}
+
+/// Writes in `tx` what `PUT` and `DELETE …/tabs` change ([`TabEdits`]):
+/// the rows, then the `pending` sources, changed; then the rows deleted
+/// (`delete_tab`: a source left with no placed tab becomes `deleted`, a
+/// group goes with its last radio), then the `pending` sources deleted. A
+/// row or source the store did not write is a fault: the call's own read in
+/// the same transaction found it.
+async fn write_tab_edits(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    edits: &TabEdits,
+) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    let envelope_id = target.envelope_id;
+    for (tab, detach) in &edits.updated {
+        let written = tx
+            .update_tab(account, &viewer, envelope_id, tab, *detach)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not changed")?;
+    }
+    for source in &edits.sources_updated {
+        let written = tx
+            .update_anchor_source(account, &viewer, envelope_id, source.source_id, source)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not changed")?;
+    }
+    for tab_id in &edits.deleted {
+        let written = tx
+            .delete_tab(account, &viewer, envelope_id, *tab_id)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not deleted")?;
+    }
+    for source_id in &edits.sources_deleted {
+        let written = tx
+            .delete_anchor_source(account, &viewer, envelope_id, *source_id)
+            .await
+            .map_err(store_error)?;
+        done(written, "an anchor source was not deleted")?;
     }
     Ok(())
 }

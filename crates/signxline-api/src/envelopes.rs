@@ -108,7 +108,7 @@ use crate::json::{content_type_is, json_body, parse_json};
 use crate::model::{
     DocumentInput, EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary,
     EnvelopeUpdate, EnvelopeUpdateSummary, IncludeQuery, Includes, UpdateQuery, bool_text,
-    date_time, envelope_uri, opt_date_time,
+    date_time, envelope_uri, includes_tabs, opt_date_time,
 };
 use crate::prepare::{
     DocumentWork, PREPARE_ACTION, Preparation, PrepareMode, PrepareWork, PreparedInput, WriteInput,
@@ -1158,7 +1158,9 @@ async fn write_rows(
 // --------------------------------------------------------------------- get
 
 /// `Envelopes_GetEnvelope`: the envelope (spec §8.2), with what `include`
-/// embeds. Its other query parameters are ignored.
+/// embeds. `include=recipients,tabs` also embeds each signer's tabs, read in
+/// the same transaction; `tabs` without `recipients` embeds nothing (Plan
+/// 1.4b Task 11). Its other query parameters are ignored.
 pub async fn get_envelope(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
@@ -1168,6 +1170,7 @@ pub async fn get_envelope(
     let envelope_id = path_envelope_id(&params)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let includes = Includes::parse(query.include.as_deref());
+    let with_tabs = includes.recipients && includes_tabs(query.include.as_deref());
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let row = tx
@@ -1175,7 +1178,15 @@ pub async fn get_envelope(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
-    let response = embedded_response(&mut *tx, &caller, &row, includes).await?;
+    let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
+    if with_tabs && let Some(recipients) = response.recipients.as_mut() {
+        let rows = tx
+            .recipients(caller.account.id, &caller.viewer, envelope_id)
+            .await
+            .map_err(store_error)?;
+        let (tabs, sources) = crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?;
+        crate::tabs::embed(recipients, &rows, &tabs, &sources)?;
+    }
     tx.rollback().await.map_err(store_error)?;
     Ok(Json(response))
 }

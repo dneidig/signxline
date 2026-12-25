@@ -228,6 +228,16 @@ impl Includes {
     }
 }
 
+/// Whether the comma list `raw` of `include` names `tabs` (in any case, as
+/// [`Includes::parse`] reads its items). It embeds tabs only together with
+/// `recipients` (Plan 1.4b Task 11): the caller checks both.
+pub fn includes_tabs(raw: Option<&str>) -> bool {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .any(|item| item.eq_ignore_ascii_case("tabs"))
+}
+
 /// The body of `PUT /envelopes/{envelopeId}` (the contract's `envelope`): the
 /// fields an update reads. [`crate::fields`] refuses or logs others before
 /// this type is parsed.
@@ -520,6 +530,16 @@ mod tests {
             }
         );
         assert_eq!(Includes::parse(Some("tabs,folders")), Includes::default());
+    }
+
+    #[test]
+    fn includes_tabs_reads_its_own_item() {
+        assert!(!includes_tabs(None));
+        assert!(!includes_tabs(Some("")));
+        assert!(!includes_tabs(Some("recipients,documents")));
+        assert!(!includes_tabs(Some("tabsx,xtabs")));
+        assert!(includes_tabs(Some("recipients, Tabs ")));
+        assert!(includes_tabs(Some("tabs")));
     }
 
     /// Lead 2 of the Task 6 review: each request type accepts an unknown

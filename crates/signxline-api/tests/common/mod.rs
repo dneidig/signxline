@@ -78,6 +78,10 @@ pub const REST_HOST: &str = "api.example";
 pub const ISS: &str = "https://auth.example";
 /// The largest response body the tests read.
 const MAX_BODY: usize = 1 << 20;
+/// The largest response body [`Env::send_bytes_large`] reads: an answer that
+/// echoes a request of `TABS_BODY_LIMIT` (8 MiB) can pass [`MAX_BODY`]
+/// (Plan 1.4b Task 11).
+const LARGE_BODY: usize = 32 << 20;
 
 pub fn t0() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
@@ -417,6 +421,76 @@ impl Env {
         body: Option<(String, Vec<u8>)>,
     ) -> (StatusCode, HeaderMap, Value) {
         let (status, headers, bytes) = self.send_bytes(REST_HOST, method, path, token, body).await;
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/json"));
+        let value = if is_json {
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            if let Err(errors) = self.contract.check_response(op_id, status.as_u16(), &value) {
+                panic!("{op_id} {status}: the answer breaks the contract: {errors:?}");
+            }
+            value
+        } else if bytes.is_empty() {
+            Value::Null
+        } else {
+            Value::String(String::from_utf8_lossy(&bytes).into_owned())
+        };
+        (status, headers, value)
+    }
+
+    /// As [`Env::send_bytes`], reading an answer of up to [`LARGE_BODY`].
+    pub async fn send_bytes_large(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<(String, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host);
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = match body {
+            Some((content_type, bytes)) => req
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes)),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = to_bytes(res.into_body(), LARGE_BODY)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, headers, body)
+    }
+
+    /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
+    /// JSON answer is checked against the contract as `call` checks it.
+    pub async fn call_large(
+        &self,
+        op_id: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let body = body.map(|body| {
+            (
+                "application/json".to_owned(),
+                serde_json::to_vec(body).unwrap(),
+            )
+        });
+        let (status, headers, bytes) = self
+            .send_bytes_large(REST_HOST, method, path, token, body)
+            .await;
         let is_json = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
