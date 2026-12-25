@@ -7969,6 +7969,27 @@ definitions:
       includeDocuments:
         type: string
     type: object
+  envelopeFormData:
+    properties:
+      emailSubject:
+        type: string
+      envelopeId:
+        type: string
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      prefillFormData:
+        $ref: '#/definitions/prefillFormData'
+      recipientFormData:
+        items:
+          $ref: '#/definitions/recipientFormData'
+        type: array
+      sentDateTime:
+        type: string
+      status:
+        type: string
+    type: object
   envelopeId:
     properties:
       agreementAttribute:
@@ -8787,6 +8808,23 @@ definitions:
       startPosition:
         type: string
       totalSetSize:
+        type: string
+    type: object
+  formDataItem:
+    properties:
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      listSelectedValue:
+        type: string
+      name:
+        type: string
+      numericalValue:
+        type: string
+      originalNumericalValue:
+        type: string
+      originalValue:
+        type: string
+      value:
         type: string
     type: object
   formulaTab:
@@ -12953,6 +12991,19 @@ definitions:
       userNameLocked:
         type: string
     type: object
+  prefillFormData:
+    properties:
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      senderEmail:
+        type: string
+      senderName:
+        type: string
+      senderUserId:
+        type: string
+    type: object
   prefillTabs:
     properties:
       checkboxTabs:
@@ -13262,6 +13313,27 @@ definitions:
       includeDocuments:
         type: string
       recipientEventStatusCode:
+        type: string
+    type: object
+  recipientFormData:
+    properties:
+      DeclinedTime:
+        type: string
+      DeliveredTime:
+        type: string
+      SentTime:
+        type: string
+      SignedTime:
+        type: string
+      email:
+        type: string
+      formData:
+        items:
+          $ref: '#/definitions/formDataItem'
+        type: array
+      name:
+        type: string
+      recipientId:
         type: string
     type: object
   recipientGroup:
@@ -17988,6 +18060,31 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopedocumenttabs/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/form_data:
+    get:
+      operationId: FormData_GetFormData
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopeFormData'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeformdata/get/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

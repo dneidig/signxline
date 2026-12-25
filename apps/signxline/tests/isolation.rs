@@ -1594,6 +1594,9 @@ fn case(op: Operation) -> Case {
             "/envelopes/{envelopeId}/documents/{documentId}/tabs",
             Envelope,
         ),
+        Operation::FormDataGetFormData => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}/form_data", Envelope)
+        }
         Operation::PagesGetPageImages => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/documents/{documentId}/pages",

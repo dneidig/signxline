@@ -2,7 +2,8 @@
 //! tabs back by recipient, by document and embedded in the recipients;
 //! `POST`, `PUT` and `DELETE …/recipients/{recipientId}/tabs` on drafts and
 //! after the send; the rows of the clearing table only these operations
-//! reach; the limits, the audit event and the races. The tests read real
+//! reach; the limits, the audit event and the races; and the envelope's
+//! form data (Task 11a, spec §5.8). The tests read real
 //! PDFs of the test writer through the in-process `LocalRenderer`
 //! (`env_pdf()`), or answer with a `ScriptedRenderer`.
 
@@ -2096,4 +2097,336 @@ async fn include_tabs_echo_stores_nothing_twice() {
     let one = recipients.iter().find(|r| r.recipient_id == 1).unwrap();
     assert_eq!(one.email, "changed@example.test");
     assert_eq!(get_tabs(&e, &token, id, "1").await, before);
+}
+
+// --------------------------------------------------------------- form data
+
+/// `GET …/envelopes/{id}/form_data`.
+async fn form_data(e: &Env, token: &str, id: EnvelopeId) -> (StatusCode, Value) {
+    let op = ("FormData_GetFormData", Method::GET);
+    e.on_envelope(op, id, "/form_data", token, None).await
+}
+
+/// `GET …/envelopes/{id}/form_data`, which must succeed.
+async fn form_data_ok(e: &Env, token: &str, id: EnvelopeId) -> Value {
+    let (status, body) = form_data(e, token, id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// `GET …/recipients`, which must succeed.
+async fn listed_recipients(e: &Env, token: &str, id: EnvelopeId) -> Value {
+    let op = ("Recipients_GetRecipients", Method::GET);
+    let (status, body) = e.on_envelope(op, id, "/recipients", token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// The keys of a JSON object.
+fn keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The item of `recipientFormData` of `recipient_id`.
+fn form_recipient<'a>(got: &'a Value, recipient_id: &str) -> &'a Value {
+    got["recipientFormData"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["recipientId"] == recipient_id)
+        .unwrap()
+}
+
+/// The `formData` items of `recipient_id`.
+fn form_items(got: &Value, recipient_id: &str) -> Vec<Value> {
+    form_recipient(got, recipient_id)["formData"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// A fixed tab on page 1 of document 1 at x 100 and `y`, with `fields`.
+fn fixed_with(y: &str, fields: Value) -> Value {
+    let mut tab = fixed("100", y);
+    for (key, value) in fields.as_object().unwrap() {
+        tab[key.as_str()] = value.clone();
+    }
+    tab
+}
+
+/// The name each item of `GET …/recipients/{id}/tabs` stands for, list by
+/// list in the order of `TabType::ALL`: a tab's `tabLabel`, a group's
+/// `groupName`.
+fn names_of(read: &Value) -> Vec<Value> {
+    TabType::ALL
+        .iter()
+        .flat_map(|t| {
+            read.get(t.list_name())
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|tab| match tab.get("groupName") {
+            Some(name) => name.clone(),
+            None => tab["tabLabel"].clone(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn form_data_answers_stored_values() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut one = person(1, 1);
+    one["tabs"] = json!({
+        "signHereTabs": [fixed("100", "100")],
+        "textTabs": [fixed_with("140", json!({"tabLabel": "company_name", "value": "Acme"}))],
+        "checkboxTabs": [
+            fixed_with("180", json!({"tabLabel": "agree", "selected": "true"})),
+            fixed_with("220", json!({"tabLabel": "optin"})),
+        ],
+        "radioGroupTabs": [group("plan", "1", json!([
+            radio("1", "100", "260", "a"),
+            {"pageNumber": "1", "xPosition": "100", "yPosition": "300", "value": "b",
+             "selected": "true"},
+        ]))],
+        "listTabs": [fixed_with("340", json!({"tabLabel": "colour", "listItems": [
+            {"text": "Red", "value": "r"},
+            {"text": "Blue", "value": "b", "selected": "true"},
+        ]}))],
+        "numericalTabs": [fixed_with("380", json!({
+            "tabLabel": "amount", "numericalValue": "-50000", "validationType": "currency",
+        }))],
+    });
+    let definition = json!({
+        "status": "created",
+        "emailSubject": "Form data",
+        "documents": [inline_doc(1, &letter_hello())],
+        "recipients": {"signers": [one], "carbonCopies": [person(2, 2)]},
+    });
+    let id = e.create_envelope(&token, &definition).await;
+
+    let got = form_data_ok(&e, &token, id).await;
+    assert_eq!(
+        keys(&got),
+        BTreeSet::from([
+            "envelopeId",
+            "emailSubject",
+            "status",
+            "recipientFormData",
+            "formData",
+        ]),
+        "{got}"
+    );
+    let envelope = get_envelope(&e, &token, id, "").await;
+    assert_eq!(got["envelopeId"], id.to_string());
+    assert_eq!(got["emailSubject"], envelope["emailSubject"]);
+    assert_eq!(got["emailSubject"], "Form data");
+    assert_eq!(got["status"], envelope["status"]);
+    assert_eq!(got["status"], "created");
+    assert!(got.get("sentDateTime").is_none(), "{got}");
+    assert!(got.get("prefillFormData").is_none(), "{got}");
+
+    // Recipient 1, then recipient 2, as `GET …/recipients` answers them.
+    let listed = listed_recipients(&e, &token, id).await;
+    let people = got["recipientFormData"].as_array().unwrap();
+    assert_eq!(people.len(), 2, "{got}");
+    let answered = [signer(&listed["signers"], "1"), &listed["carbonCopies"][0]];
+    for (item, from) in people.iter().zip(answered) {
+        assert_eq!(
+            keys(item),
+            BTreeSet::from(["recipientId", "name", "email", "formData"]),
+            "{item}"
+        );
+        assert_eq!(item["recipientId"], from["recipientId"]);
+        assert_eq!(item["name"], from["name"]);
+        assert_eq!(item["email"], from["email"]);
+    }
+    assert_eq!(people[0]["recipientId"], "1");
+    assert_eq!(people[1]["recipientId"], "2");
+    assert_eq!(people[1]["formData"], json!([]));
+
+    let expected = json!([
+        {"name": "signHere", "value": "", "originalValue": ""},
+        {"name": "company_name", "value": "Acme", "originalValue": "Acme"},
+        {"name": "amount", "value": "($50,000.00)", "originalValue": "($50,000.00)",
+         "numericalValue": "-50,000.00", "originalNumericalValue": "-50,000.00"},
+        {"name": "agree", "value": "true", "originalValue": "true"},
+        {"name": "optin", "value": "false", "originalValue": "false"},
+        {"name": "plan", "value": "b", "originalValue": "b"},
+        {"name": "colour", "value": "b", "originalValue": "b", "listSelectedValue": "b"},
+    ]);
+    assert_eq!(people[0]["formData"], expected);
+    // The same names, in the same order, as `GET …/recipients/1/tabs`.
+    let names: Vec<Value> = form_items(&got, "1")
+        .iter()
+        .map(|item| item["name"].clone())
+        .collect();
+    assert_eq!(names, names_of(&get_tabs(&e, &token, id, "1").await));
+    // Recipient 1's items, then recipient 2's (none).
+    assert_eq!(got["formData"], expected);
+}
+
+#[tokio::test]
+async fn form_data_recipients_in_listed_order() {
+    // A carbon copy with the lowest ID and routing order, then two signers
+    // with tabs: `GET …/recipients` answers the signers first, so neither
+    // the store's order nor the order of IDs gives this answer.
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut two = person(2, 2);
+    two["tabs"] = json!({
+        "textTabs": [fixed_with("100", json!({"tabLabel": "first", "value": "1"}))],
+    });
+    let mut three = person(3, 3);
+    three["tabs"] = json!({
+        "textTabs": [fixed_with("140", json!({"tabLabel": "second", "value": "2"}))],
+    });
+    let definition = json!({
+        "status": "created",
+        "emailSubject": "Form data order",
+        "documents": [inline_doc(1, &letter_hello())],
+        "recipients": {"signers": [two, three], "carbonCopies": [person(1, 1)]},
+    });
+    let id = e.create_envelope(&token, &definition).await;
+
+    let got = form_data_ok(&e, &token, id).await;
+    let listed = listed_recipients(&e, &token, id).await;
+    let listed_ids: Vec<Value> = listed["signers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(listed["carbonCopies"].as_array().unwrap())
+        .map(|r| r["recipientId"].clone())
+        .collect();
+    let ids: Vec<Value> = got["recipientFormData"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["recipientId"].clone())
+        .collect();
+    assert_eq!(ids, listed_ids, "{got}");
+    assert_eq!(ids, vec![json!("2"), json!("3"), json!("1")], "{got}");
+
+    let first = json!({"name": "first", "value": "1", "originalValue": "1"});
+    let second = json!({"name": "second", "value": "2", "originalValue": "2"});
+    assert_eq!(form_items(&got, "2"), vec![first.clone()]);
+    assert_eq!(form_items(&got, "3"), vec![second.clone()]);
+    assert_eq!(form_items(&got, "1"), Vec::<Value>::new());
+    // Every recipient's items in turn.
+    assert_eq!(got["formData"], json!([first, second]), "{got}");
+}
+
+#[tokio::test]
+async fn form_data_unplaced_and_placed_anchors() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let tabs = json!({"textTabs": [
+        {"anchorString": "/sn1/", "tabLabel": "a1", "value": "v"},
+        {"anchorString": "/zz/", "tabLabel": "gone", "anchorIgnoreIfNotPresent": "true"},
+    ]});
+    let id = e
+        .create_envelope(
+            &token,
+            &definition("created", vec![inline_doc(1, &two_pages())], tabs),
+        )
+        .await;
+    let a1 = json!({"name": "a1", "value": "v", "originalValue": "v"});
+    let gone = json!({"name": "gone", "value": "", "originalValue": ""});
+
+    // Not placed yet: each source once, in the order the tabs are read.
+    let got = form_data_ok(&e, &token, id).await;
+    let items = form_items(&got, "1");
+    assert_eq!(items.len(), 2, "{got}");
+    assert_eq!(items.iter().filter(|i| **i == a1).count(), 1, "{got}");
+    assert_eq!(items.iter().filter(|i| **i == gone).count(), 1, "{got}");
+    let names: Vec<Value> = items.iter().map(|i| i["name"].clone()).collect();
+    assert_eq!(names, names_of(&get_tabs(&e, &token, id, "1").await));
+    assert_eq!(form_items(&got, "2"), Vec::<Value>::new());
+
+    // Placed: one item per match, none for the dropped anchor.
+    all_ok(&e.run_jobs().await);
+    let got = form_data_ok(&e, &token, id).await;
+    assert_eq!(form_items(&got, "1"), vec![a1.clone(), a1], "{got}");
+
+    // Both placed tabs deleted (their source `deleted`): no item.
+    let read = get_tabs(&e, &token, id, "1").await;
+    let placed = read["textTabs"].as_array().unwrap();
+    assert_eq!(placed.len(), 2, "{read}");
+    let body = json!({"textTabs": [
+        by_id(placed[0]["tabId"].as_str().unwrap(), json!({})),
+        by_id(placed[1]["tabId"].as_str().unwrap(), json!({})),
+    ]});
+    let (status, deleted) = remove_tabs(&e, &token, id, "1", &body).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(codes(&deleted, "textTabs"), vec!["", ""]);
+    let got = form_data_ok(&e, &token, id).await;
+    assert_eq!(form_items(&got, "1"), Vec::<Value>::new(), "{got}");
+}
+
+#[tokio::test]
+async fn form_data_sent_envelope() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let tabs = json!({
+        "textTabs": [fixed_with("140", json!({"tabLabel": "company_name", "value": "Acme"}))],
+    });
+    let id = e
+        .create_envelope(
+            &token,
+            &definition("sent", vec![inline_doc(1, &letter_hello())], tabs),
+        )
+        .await;
+
+    let got = form_data_ok(&e, &token, id).await;
+    let envelope = get_envelope(&e, &token, id, "").await;
+    assert_eq!(got["status"], "sent");
+    assert!(got["sentDateTime"].is_string(), "{got}");
+    assert_eq!(got["sentDateTime"], envelope["sentDateTime"]);
+    assert!(got.get("prefillFormData").is_none(), "{got}");
+
+    let listed = listed_recipients(&e, &token, id).await;
+    let one = form_recipient(&got, "1");
+    assert!(one["SentTime"].is_string(), "{got}");
+    assert_eq!(
+        one["SentTime"],
+        signer(&listed["signers"], "1")["sentDateTime"]
+    );
+    for key in ["DeliveredTime", "SignedTime", "DeclinedTime"] {
+        assert!(one.get(key).is_none(), "{key}: {got}");
+    }
+    assert_eq!(
+        one["formData"],
+        json!([{"name": "company_name", "value": "Acme", "originalValue": "Acme"}])
+    );
+}
+
+#[tokio::test]
+async fn form_data_unknown_envelope() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let unknown = EnvelopeId::new();
+    let got = form_data(&e, &token, unknown).await;
+    assert_code(&got, "ENVELOPE_DOES_NOT_EXIST");
+    let op = ("Envelopes_GetEnvelope", Method::GET);
+    assert_eq!(got, e.on_envelope(op, unknown, "", &token, None).await);
+
+    // An ID that is no GUID is answered as `GET /envelopes/{id}` answers it.
+    let call = |op: &'static str, rest: &'static str| {
+        let e = &e;
+        let token = token.clone();
+        async move {
+            let path = account_path(e.a.id, &format!("/envelopes/not-a-guid{rest}"));
+            let (status, _, body) = e.call(op, Method::GET, &path, Some(&token), None).await;
+            (status, body)
+        }
+    };
+    let by_form = call("FormData_GetFormData", "/form_data").await;
+    assert_code(&by_form, "ENVELOPE_DOES_NOT_EXIST");
+    assert_eq!(by_form, call("Envelopes_GetEnvelope", "").await);
 }

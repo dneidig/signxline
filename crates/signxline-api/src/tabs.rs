@@ -61,6 +61,11 @@
 //! moves a tab onto a document without stored pages opens it first: both
 //! write at the version of their first read.
 //!
+//! **Form data** (Task 11a, spec §5.8). `GET …/envelopes/{envelopeId}/form_data`
+//! answers one item per tab of each recipient ([`form_data_items`]), read
+//! from that recipient's tabs as `GET …/recipients/{recipientId}/tabs`
+//! answers them, in one read transaction that writes nothing.
+//!
 //! Nothing here names a value: errors carry item paths (`textTabs[2]`,
 //! `radioGroupTabs[0].value`) and IDs only, and every type that holds request
 //! text has a hand-written `Debug` of lengths and IDs.
@@ -101,7 +106,7 @@ use crate::envelopes::{
 use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
 use crate::json::parse_json;
-use crate::model::{bool_text, shown_id};
+use crate::model::{bool_text, opt_date_time, shown_id};
 use crate::prepare::{
     AnchorSourceWork, DocumentWork, FixedTabWork, PrepareMode, PrepareWork, PreparedInput,
     check_complete, invalid_on,
@@ -2175,6 +2180,213 @@ pub async fn get_document_tabs(
     let guids = guids_of(&fresh.recipients);
     let object = tabs_object(scope, &tabs, &sources, &guids)?;
     Ok(Json(Value::Object(object)))
+}
+
+// ------------------------------------------------------------ form data
+
+/// One item of a `formData` list (Task 11a, spec §5.8): a tab's name and
+/// its value as stored. It holds a label and a value, so `Debug` shows
+/// their lengths only.
+pub(crate) struct FormDataItem {
+    /// The `tabLabel` as stored; a radio group's `groupName`.
+    name: String,
+    /// The value as stored, `""` when there is none.
+    value: String,
+    /// On a `list` only: the `value` of its selected item.
+    list_selected_value: Option<String>,
+    /// On a `numerical` tab only: its amount as `stored_text`.
+    numerical_value: Option<String>,
+}
+
+impl fmt::Debug for FormDataItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FormDataItem")
+            .field("name_len", &self.name.len())
+            .field("value_len", &self.value.len())
+            .field(
+                "list_selected_value_len",
+                &self.list_selected_value.as_ref().map(String::len),
+            )
+            .field(
+                "numerical_value_len",
+                &self.numerical_value.as_ref().map(String::len),
+            )
+            .finish()
+    }
+}
+
+impl FormDataItem {
+    /// The contract's `formDataItem`: `originalValue` the same as `value`,
+    /// and `originalNumericalValue` as `numericalValue` (spec §5.8: until
+    /// 1.5 keeps what a signer enters, the stored value is both). No
+    /// `errorDetails`: no item has an error of its own.
+    fn json(&self) -> Value {
+        let mut m = Map::new();
+        set(&mut m, "name", self.name.as_str());
+        set(&mut m, "value", self.value.as_str());
+        set(&mut m, "originalValue", self.value.as_str());
+        if let Some(selected) = &self.list_selected_value {
+            set(&mut m, "listSelectedValue", selected.as_str());
+        }
+        if let Some(amount) = &self.numerical_value {
+            set(&mut m, "numericalValue", amount.as_str());
+            set(&mut m, "originalNumericalValue", amount.as_str());
+        }
+        Value::Object(m)
+    }
+}
+
+/// The string `key` of a tab as an answer shows it, `""` when it has none.
+fn text_of<'a>(tab: &'a Map<String, Value>, key: &str) -> &'a str {
+    tab.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The `value` of the first entry of `entries` (a group's `radios`, a
+/// list's `listItems`) whose `selected` is `"true"`; `""` when none is.
+fn selected_value(entries: Option<&Value>) -> String {
+    entries
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .find(|entry| text_of(entry, "selected") == "true")
+        .map(|entry| text_of(entry, "value").to_owned())
+        .unwrap_or_default()
+}
+
+/// The item of one tab of type `t` (a radio group with its radios), as an
+/// answer shows it.
+// READING: a `numerical` tab with no amount stored answers
+// `numericalValue` and `originalNumericalValue` as `""`, as nothing is
+// stored (spec §5.8), rather than leaving them out.
+fn form_data_item(t: TabType, tab: &Map<String, Value>) -> FormDataItem {
+    let name = if t == TabType::RadioGroup {
+        text_of(tab, "groupName")
+    } else {
+        text_of(tab, "tabLabel")
+    };
+    let value = match t {
+        TabType::Checkbox => bool_text(text_of(tab, "selected") == "true"),
+        TabType::RadioGroup => selected_value(tab.get("radios")),
+        TabType::List => selected_value(tab.get("listItems")),
+        // The text-like types, and `numerical` (its display, spec §5.5).
+        _ if t.value_settable() => text_of(tab, "value").to_owned(),
+        // The nine types the signer or completion fills (spec §5.3).
+        _ => String::new(),
+    };
+    FormDataItem {
+        name: name.to_owned(),
+        list_selected_value: (t == TabType::List).then(|| value.clone()),
+        numerical_value: (t == TabType::Numerical)
+            .then(|| text_of(tab, "numericalValue").to_owned()),
+        value,
+    }
+}
+
+/// The `formData` items of one recipient (spec §5.8): `tabs` are that
+/// recipient's tabs as [`tabs_object`] builds them for `GET
+/// …/recipients/{recipientId}/tabs`, read in the same transaction. One item
+/// per tab, unplaced anchor source and radio group, in that answer's order
+/// (spec §5.6, "Order"): the lists in the order of [`TabType::ALL`], each
+/// list as answered. The one place items are built (1.5 changes it).
+// READING: the items are read from the built answer rather than from the
+// rows, so that the two cannot differ in order or in which tabs they hold
+// (an unplaced source once, each placed match once, a `deleted` source or
+// a dropped anchor not at all).
+fn form_data_items(tabs: &Map<String, Value>) -> Vec<FormDataItem> {
+    let mut items = Vec::new();
+    for t in TabType::ALL {
+        let Some(list) = tabs.get(t.list_name()).and_then(Value::as_array) else {
+            continue;
+        };
+        for tab in list.iter().filter_map(Value::as_object) {
+            items.push(form_data_item(t, tab));
+        }
+    }
+    items
+}
+
+/// `FormData_GetFormData`: the envelope's form data (spec §5.8), read in one
+/// transaction that is rolled back: it writes nothing and starts no worker
+/// request. An envelope that does not exist, is purged or is not visible to
+/// the caller is `ENVELOPE_DOES_NOT_EXIST`, through the lookup of the other
+/// envelope reads (D-0130). `emailSubject`, `status` and `sentDateTime` are
+/// answered as `GET /envelopes/{envelopeId}` answers them; the recipients
+/// in the order of `GET …/recipients`, with that answer's `name`, `email`
+/// and times; the envelope's `formData` holds every recipient's items in
+/// turn. No `prefillFormData`.
+// READING: the recipients' order is that of `GET …/recipients`: its signers,
+// then its carbon copies, then its certified deliveries, each list in the
+// store's order (routing order, then recipient ID).
+pub async fn get_form_data(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Result<Json<Value>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let target = Target::new(&state, &caller, envelope_id, None);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, &target).await?;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    tx.rollback().await.map_err(store_error)?;
+
+    let envelope = &fresh.envelope;
+    let guids = guids_of(&fresh.recipients);
+    let listed = crate::recipients::response(&fresh.recipients, envelope.current_routing_order)?;
+    let mut all = Vec::new();
+    let mut recipients = Vec::new();
+    let in_order = listed
+        .signers
+        .iter()
+        .chain(&listed.carbon_copies)
+        .chain(&listed.certified_deliveries);
+    for r in in_order {
+        let id = r
+            .recipient_id
+            .parse::<u32>()
+            .map_err(|e| ApiError::internal("form data", &e))?;
+        let scope = Scope {
+            recipient: Some(id),
+            document: None,
+            pages: None,
+        };
+        let held = tabs_object(scope, &tabs, &sources, &guids)?;
+        let items: Vec<Value> = form_data_items(&held)
+            .iter()
+            .map(FormDataItem::json)
+            .collect();
+        let mut m = Map::new();
+        set(&mut m, "recipientId", r.recipient_id.as_str());
+        set(&mut m, "name", r.name.as_str());
+        set(&mut m, "email", r.email.as_str());
+        // The times of the recipient row (`sent_at`, `delivered_at`,
+        // `completed_at`, `declined_at`), as `GET …/recipients` answers
+        // them; each left out when the recipient has none.
+        for (key, time) in [
+            ("SentTime", &r.sent_date_time),
+            ("DeliveredTime", &r.delivered_date_time),
+            ("SignedTime", &r.signed_date_time),
+            ("DeclinedTime", &r.declined_date_time),
+        ] {
+            if let Some(time) = time {
+                set(&mut m, key, time.as_str());
+            }
+        }
+        all.extend(items.iter().cloned());
+        m.insert("formData".to_owned(), Value::Array(items));
+        recipients.push(Value::Object(m));
+    }
+
+    let mut out = Map::new();
+    set(&mut out, "envelopeId", envelope.id.to_string());
+    set(&mut out, "emailSubject", envelope.email_subject.as_str());
+    set(&mut out, "status", envelope.status.as_str());
+    if let Some(sent) = opt_date_time(envelope.sent_at)? {
+        set(&mut out, "sentDateTime", sent);
+    }
+    out.insert("recipientFormData".to_owned(), Value::Array(recipients));
+    out.insert("formData".to_owned(), Value::Array(all));
+    Ok(Json(Value::Object(out)))
 }
 
 // --------------------------------------------------------------- writes
@@ -4552,5 +4764,75 @@ mod tests {
         assert!(!shown.contains("MARKER"), "{shown}");
         assert!(!shown.contains("PDF"), "{shown}");
         assert!(shown.contains("bytes_len: Some(20)"), "{shown}");
+    }
+
+    #[test]
+    fn form_data_item_debug_hides_values() {
+        let item = FormDataItem {
+            name: "MARKER-11".to_owned(),
+            value: "MARKER-11".to_owned(),
+            list_selected_value: Some("MARKER-11".to_owned()),
+            numerical_value: Some("MARKER-11".to_owned()),
+        };
+        let shown = format!("{item:?}");
+        assert!(!shown.contains("MARKER-11"), "{shown}");
+        assert!(shown.contains("name_len: 9"), "{shown}");
+        assert!(shown.contains("value_len: 9"), "{shown}");
+        // The answer itself does carry them.
+        let json = item.json();
+        assert_eq!(json["name"], "MARKER-11");
+        assert_eq!(json["originalValue"], "MARKER-11");
+        assert_eq!(json["listSelectedValue"], "MARKER-11");
+        assert_eq!(json["originalNumericalValue"], "MARKER-11");
+        assert!(json.get("errorDetails").is_none(), "{json}");
+    }
+
+    #[test]
+    fn form_data_items_follow_the_answer() {
+        let tabs = json!({
+            "signHereTabs": [{"tabLabel": "signHere", "value": "ignored"}],
+            "companyTabs": [{"tabLabel": "co", "value": "ignored"}],
+            "textTabs": [{"tabLabel": "t", "value": "v"}],
+            "numericalTabs": [
+                {"tabLabel": "n", "value": "($1.00)", "numericalValue": "-1.00"},
+                {"tabLabel": "none", "value": ""},
+            ],
+            "checkboxTabs": [{"tabLabel": "c", "selected": "true"}],
+            "radioGroupTabs": [
+                {"groupName": "g", "radios": [
+                    {"value": "a", "selected": "false"},
+                    {"value": "b", "selected": "true"},
+                ]},
+                {"groupName": "h", "radios": [{"value": "a", "selected": "false"}]},
+            ],
+            "listTabs": [{"tabLabel": "l", "listItems": [
+                {"value": "r", "selected": "false"},
+                {"value": "g", "selected": "true"},
+            ]}],
+        });
+        let Value::Object(tabs) = tabs else {
+            panic!("an object");
+        };
+        let got: Vec<Value> = form_data_items(&tabs)
+            .iter()
+            .map(FormDataItem::json)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                json!({"name": "signHere", "value": "", "originalValue": ""}),
+                json!({"name": "co", "value": "", "originalValue": ""}),
+                json!({"name": "t", "value": "v", "originalValue": "v"}),
+                json!({"name": "n", "value": "($1.00)", "originalValue": "($1.00)",
+                       "numericalValue": "-1.00", "originalNumericalValue": "-1.00"}),
+                json!({"name": "none", "value": "", "originalValue": "",
+                       "numericalValue": "", "originalNumericalValue": ""}),
+                json!({"name": "c", "value": "true", "originalValue": "true"}),
+                json!({"name": "g", "value": "b", "originalValue": "b"}),
+                json!({"name": "h", "value": "", "originalValue": ""}),
+                json!({"name": "l", "value": "g", "originalValue": "g",
+                       "listSelectedValue": "g"}),
+            ]
+        );
     }
 }

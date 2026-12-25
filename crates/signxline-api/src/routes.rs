@@ -91,6 +91,7 @@ pub enum Operation {
     TabsGetDocumentTabs,
     PagesGetPageImages,
     PagesGetPageImage,
+    FormDataGetFormData,
     ConnectGetConnectConfigs,
     ConnectPostConnectConfiguration,
     ConnectPutConnectConfiguration,
@@ -151,6 +152,7 @@ impl Operation {
             Operation::TabsGetDocumentTabs => "Tabs_GetDocumentTabs",
             Operation::PagesGetPageImages => "Pages_GetPageImages",
             Operation::PagesGetPageImage => "Pages_GetPageImage",
+            Operation::FormDataGetFormData => "FormData_GetFormData",
             Operation::ConnectGetConnectConfigs => "Connect_GetConnectConfigs",
             Operation::ConnectPostConnectConfiguration => "Connect_PostConnectConfiguration",
             Operation::ConnectPutConnectConfiguration => "Connect_PutConnectConfiguration",
@@ -335,6 +337,11 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/envelopes/{envelopeId}/documents/{documentId}/pages/{pageNumber}/page_image",
         Operation::PagesGetPageImage,
     ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/form_data",
+        Operation::FormDataGetFormData,
+    ),
     (Method::GET, "/connect", Operation::ConnectGetConnectConfigs),
     (
         Method::POST,
@@ -479,6 +486,7 @@ fn handler_for(
             delete(tabs::delete_recipient_tabs).layer(tab_rows)
         }
         Operation::TabsGetDocumentTabs => get(tabs::get_document_tabs),
+        Operation::FormDataGetFormData => get(tabs::get_form_data),
         // Served from Task 12 of Plan 1.4b; until then `500`.
         Operation::PagesGetPageImages => get(not_served_yet),
         Operation::PagesGetPageImage => get(not_served_yet),
