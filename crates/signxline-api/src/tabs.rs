@@ -1591,13 +1591,23 @@ pub(crate) async fn read_all(
     caller: &Caller,
     envelope_id: EnvelopeId,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
-    let account = caller.account.id;
+    read_all_as(tx, caller.account.id, &caller.viewer, envelope_id).await
+}
+
+/// [`read_all`] as `viewer` of `account`, for a write without a caller (a
+/// Connect message of the system's job, Task 13a).
+pub(crate) async fn read_all_as(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    viewer: &Viewer,
+    envelope_id: EnvelopeId,
+) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
     let tabs = tx
-        .tabs(account, &caller.viewer, envelope_id, &TabFilter::default())
+        .tabs(account, viewer, envelope_id, &TabFilter::default())
         .await
         .map_err(store_error)?;
     let sources = tx
-        .anchor_sources(account, &caller.viewer, envelope_id)
+        .anchor_sources(account, viewer, envelope_id)
         .await
         .map_err(store_error)?;
     Ok((tabs, sources))
