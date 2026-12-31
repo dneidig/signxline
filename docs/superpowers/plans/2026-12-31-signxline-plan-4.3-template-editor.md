@@ -1,0 +1,603 @@
+# Plan 4.3 — Template Editor Implementation Plan
+
+> **For whoever implements this:** work task by task, in order. Each task is one commit. Steps use
+> checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** someone writes a contract in the desktop app as in a word processor, puts in blanks and
+signing spots, watches the finished pages beside it, and saves a `.sxl.json` file that
+`signxline_templates::parse` accepts (spec §1).
+
+**Architecture:** the page holds the editor (ProseMirror, with a schema written from the format).
+The app (Rust) holds the newest content, the path and what is saved. Every parse and every page is
+made in a fresh worker process, as for a PDF. The app never parses a template itself (spec §5).
+
+**Tech stack:** as Plan 4.2, plus the crate `signxline-templates` by path and the npm packages of
+spec §2.1 at the versions named there.
+
+**Spec:** `docs/superpowers/specs/2026-12-31-signxline-plan-4.3-template-editor-design.md`. "§n"
+below refers to it. It wins where this plan and it differ, except for the corrections below, which
+this plan's commit makes in the spec too.
+
+## Before starting
+
+- **Open questions.** §9 has four. Work goes on with the assumed answers. The pull request lists
+  those that are still open.
+- **Corrections to the spec, made with this plan:**
+  1. The protocol's version stays 1 (§5.2). The two requests only add to it. A worker of an older
+     build ends without an answer to a request that it doesn't know, which is `crashed`, just as
+     with another version. And after an update in place, a newer worker can still serve the older
+     app.
+  2. The start test gets a third run in a file of its own, `release/template-test.mjs` (§7). So
+     nothing in `open-test.mjs` has to expect more starts than before.
+  3. Number fields of the panel are text fields (`inputmode="numeric"`) (§4.7). In a field of the
+     type `number`, the web view hides a text that is no number: the page would read an empty one
+     and could neither keep nor show what was typed.
+- **Existing tests that change.** Each needs the Director's yes before its task is committed. Every
+  assertion named here stays an exact comparison:
+
+  | Test | Change | Task |
+  |---|---|---|
+  | `release/notices.test.mjs`, `real_engine_texts_are_named` | The list gains `signxline-templates` | 1 |
+  | `release/notices.test.mjs`, the test of the introduction | The line with the crates gains `signxline-templates`, and a line break, since `introduce` now wraps the names: `long_lists_of_names_are_wrapped` allows 70 characters | 1 |
+  | `src/App.test.ts`, `has no switch in a build that doesn't update itself` | The list of buttons gains "New template…" and "Open template…" after "Open PDF…" | 10 |
+  | `src/App.test.ts`, the helper `commands()` | It leaves out the call `template`, which the page makes at every start, as it does `document` and `seal_key` | 10 |
+
+  `src/App.test.ts` also gets answers for the new calls in its mocked app, and
+  `src-tauri/tests/security.rs` gets the arguments of the new commands and the new methods of
+  `TestDialogs` (`pick_template` answers none there, so that the PDF stays open for the commands
+  that need it). Neither changes an assertion. Where anything else would have to change, the work
+  stops and the Director is asked.
+- **On Linux:** as Plan 4.2. What only CI can show is the same too: the builds and the worker's
+  limits on macOS and Windows.
+
+## Global constraints
+
+- `CLEAN_ROOM.md` applies. The npm packages are the 14 of §2.1 and no other. The only new crate by
+  name is `signxline-templates`. The plan's first task records what it brings into the lock file.
+- Outside `apps/desktop`, only these change: `.github/workflows/desktop.yml` (Task 1: three paths
+  under `push`), the root `Makefile` (Task 13: one line in `desktop-start-test`), `README.md` and
+  `docs/`. No change in `crates/`, `templates/`, `scripts/`, any `deny.toml` or
+  `rust-toolchain.toml`.
+- `#![forbid(unsafe_code)]`, the flat `src-tauri/src` and the content policy stay as they are.
+- No test or assertion is removed or relaxed. The table above is all that changes in existing ones.
+- The page gets a file's name without its folder, and never a path.
+- No log line or error report holds anything of a template, a value or a path. `Debug` of every type
+  that holds one shows sizes only. The errors of the commands are `NameOnly`.
+- All text for users is in `src/strings.ts`. A message of the crate (`Problem.text`) is shown as
+  text, never as HTML.
+- What has an ID as its key is a `Map` in TypeScript (§6), never a plain object.
+- The folders of the editor (`src/template/`, `clipboard/`, `panel/`, `preview/`, `problems/`)
+  import nothing of Tauri; only `api.ts` does. No `<style scoped>`: a rule begins with the class of
+  its component (`page_packages_are_listed` goes red otherwise).
+- Clippy refuses what nobody calls yet. If a task names something whose first caller comes later, it
+  and its tests move to the task of that caller.
+- Files of the page are at most one folder below `src`: the `Makefile` looks for changes there only
+  (`DESKTOP_PAGE_SOURCES`). Only `src/template/samples/`, which the tests use, is deeper.
+- No test measures time. Tests that wait use generous limits, and Vitest's fake timers for the
+  pauses of the page.
+- Every commit is signed off. Before each, `make lint`, `make deny`, `make test`, `make
+  desktop-lint`, `make desktop-test` and `make desktop-deny` pass.
+- Tasks 1 to 5 touch `Cargo.toml`, the worker or the commands: the staged diff gets a risk review.
+
+## Review focus
+
+1. **Lost work that nobody hears of:** the change numbers, the open fields, a page loaded again
+   (Tasks 3, 4, 10, 11).
+2. **Text lost by a paste or by reading** (Tasks 6, 9).
+3. **A file written over** that the person didn't mean, or one that the format refuses (Task 4).
+4. **A stranger's template in the app's own process** (Tasks 2 to 5).
+5. **Undo that brings back a blank without its definition** (Task 7).
+
+---
+
+### Task 1: The crate and its licences
+
+§6. Safety-critical: `Cargo.toml`, `Cargo.lock`, `.github/`, `notices.mjs`.
+
+**Files:** modify `apps/desktop/src-tauri/Cargo.toml` and `Cargo.lock`, `release/notices.mjs`,
+`release/notices.test.mjs`, `.github/workflows/desktop.yml`.
+
+- `signxline-templates = { path = "../../../crates/signxline-templates" }`, with the four others.
+- `OWN_ENGINE` gets the fifth name. `isEngine` doesn't change. `introduce` wraps the line with the
+  names at 70 characters.
+- Under `on.push.paths`: `crates/signxline-templates/**`, `templates/**`, `docs/template-format/**`.
+  A pull request starts the file's checks as before.
+
+**Steps**
+
+- [ ] Add the dependency. Compare the lock file with the one before: list each crate that is new to
+      it with its version and licence, for the commit message. Each must be in the root's
+      `Cargo.lock` at the same version (`cargo update -p <crate> --precise` where it isn't).
+- [ ] `make desktop-deny` and `make desktop-notices` pass with both `deny.toml` unchanged. If one
+      doesn't, stop.
+- [ ] Change the two assertions of the table above. All other tests of `notices.test.mjs` stay.
+- [ ] Commit: `build(desktop): the template crate in the app`.
+
+### Task 2: The worker's two requests
+
+§5.2, §5.3. Safety-critical: the worker.
+
+**Files:** create `src-tauri/src/template_requests.rs`, `template_problems.rs`; modify
+`worker_protocol.rs`, `worker.rs`, `workers.rs`, `lib.rs`.
+
+**Protocol**
+
+- `Request::TemplateCheck`: one frame, the template's bytes.
+- `Request::TemplatePreview { seconds: i64 }`: two frames, the template's bytes, then the values as
+  a JSON object of strings. The values are a frame so that no `Debug` of a request can show one.
+  `is_valid` asks that the time has a year from 1 to 9999, as for `Build`.
+- `Reply::Template { title }`: one frame, the template as `to_json` writes it. The title is for the
+  name that "Save as" proposes, so that the app doesn't have to parse the file.
+- `Reply::Draft { pages: Vec<PageSize>, values: ProblemList }`: one frame, the PDF.
+- `Reply::Problems(ProblemList)` and `Reply::Undrawable(Undrawable)`: no frame.
+- `ProblemList { first: Vec<PlacedProblem>, more: usize }`, `PlacedProblem { place: Place, code:
+  String, text: String }`, `Place`: `Pointer(String)`, `Variable(String)`, `None`.
+- `Undrawable`: `Spot(String)`, `Character(char)`, `NoRoom`, `Pages`, `Writer`. The text of
+  `RenderError::Pdf` is dropped. The sentences for these are the page's own.
+- `answers`: `Template` answers a check, `Draft` and `Undrawable` a preview, `Problems` both.
+- `is_sound`, since a template may have taken its worker over: at most 100 problems, and at least
+  one in `Reply::Problems`; a place of at most 1,000 characters, a code of at most 50, a text of at
+  most 1,000, none with a control character; a problem in `Draft.values` has the place `Variable`;
+  one in `Reply::Problems` may have it if the request was a preview, and not if it was a check;
+  `Draft` has 1 to 500 pages with finite sizes above 0, and a frame that begins like a PDF; the
+  frame of `Template` is UTF-8 of at most 2 MiB, and its title has at most 200 characters and no
+  control character; `Undrawable::Spot` is an ID.
+- `Deadline::Template` with 60 s, in `Deadlines`, `APP`, `all` and `of`.
+
+**The worker**
+
+- Check: `parse`, then `to_json`. If that is longer than the format's 2 MiB, though what was read
+  wasn't, the answer is a problem without a place: such a file couldn't be opened again.
+- Preview: `parse`; then up to six times `preview(&values)`. Each time, the values whose IDs are
+  named are taken out and their problems kept, the first 100 in the list and the others counted. A
+  problem with the code `limit`, whatever it names (`charge` names the blank at which the total was
+  passed), one that names no given value, or a sixth try that fails, ends the request with
+  `Problems`. Then `render_draft` with the bundled fonts, and the page sizes by `signxline-pdf`.
+- `to_place`: a string that begins with `/` is a pointer; in a value's problem the place is a
+  variable's ID; an empty one is none. A pointer can hold a key of the file, which may be very long
+  or have control characters. It is cut to its last parent that `is_sound` accepts, so that the
+  person sees the problem and not `crashed`.
+
+**Tests** (`template_requests.rs` and `worker_protocol.rs`; as processes, like those of 4.2)
+
+- `each_starter_agreement_is_checked_and_drawn`, `the_empty_template_is_drawn`: each file of
+  `templates/`, and the empty template of §3.
+- `a_check_gives_the_file_back`: with `null` attributes and optional settings left out.
+- `problems_have_their_places`: an unknown attribute, an undeclared variable, a duplicate key, an
+  unknown key of a million characters, one with a control character.
+- `a_result_over_the_limit_is_a_problem`: with a stand-in limit as a parameter of the function.
+- `bad_values_are_left_out`: one bad date among good values draws the pages and is named; 150 bad
+  values are all left out, with 100 listed and 50 counted; an undeclared ID is named.
+- `a_bad_value_shows_the_default`: the draft's text has the default, read back with `lopdf`.
+- `limits_passed_by_defaults_alone_are_problems`, `a_limit_passed_by_a_value_ends_the_preview` (also
+  with a bad date beside it, which is listed too).
+- `what_cannot_be_drawn_is_said`: a spot wider than its cell, a character that no font has, a
+  template of more than 500 pages.
+- `hostile_files_end_the_worker_only`: nesting of 100,000 arrays, 2 MiB of digits, bytes that aren't
+  UTF-8. Each answers with problems or `Crashed`, and the next call works.
+- `replies_that_lie_are_refused`: each rule of `is_sound` broken once. `debug_shows_sizes_only`.
+- A test in `tests/worker.rs` sends `template_check` to the real binary.
+
+- [ ] Commit: `feat(desktop): the worker checks and draws templates`.
+
+### Task 3: The open template, and its commands
+
+§5.1, §5.4 (opening), §5.5, §5.6. Safety-critical: `commands.rs`.
+
+**Files:** create `template.rs` (state), `template_commands.rs`, `starters.rs`; modify
+`document.rs`, `dialogs.rs`, `commands.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`,
+`tests/security.rs`, `src/api.ts`.
+
+**State.** `document.rs` keeps the one lock. Its `State` gets `template: Option<OpenTemplate>`
+beside `open`. One function, `State::put(Thing)`, is the only place that sets either, and it clears
+the other. `is_unsaved`, `may_close`, `hold`, `close` and `ask_to_close` ask both.
+
+`OpenTemplate` (in `template.rs`, without any I/O, so that its tests need none):
+
+| Field | Meaning |
+|---|---|
+| `id: u32` | From a counter that `template()` and each opening raise, never reused. It is a counter of its own, not `opened` |
+| `path: Option<PathBuf>`, `name: String` | The real path (links followed); the name for the page |
+| `digest: Option<[u8; 32]>` | SHA-256 of the file as last read or written (Task 4) |
+| `content: Arc<Vec<u8>>`, `content_change: u64`, `is_complete: bool` | The newest content |
+| `highest: u64`, `saved: u64` | §5.1 |
+| `lost_at: Option<u32>` | Set once `template()` has found changes missing: the number that it gave last |
+
+- `is_unsaved()`: `highest > saved`. `is_missing()`: `highest > content_change || !is_complete`.
+- `renew()` (for `template()`): takes a new `id`; if `is_missing()` or `lost_at` is set, sets
+  `lost_at` to it, so that only a save which began after the last loading clears it; answers whether
+  `lost_at` is set as "changes are missing".
+- `changed(id, n)`: refused if `id` isn't the current one. `highest = max(highest, n)`. Like
+  `set_values`, an accepted one clears `close_asked`, also with a number that was known: the person
+  went on working.
+- `keep(id, n, is_complete, content)` (Task 4): as `changed`, and takes the content if `n >=
+  content_change`.
+- `saved(id, n, path, name, digest)` (Task 4): called with the ID that the save began with, which
+  may be an older one of the same template. `saved = max(saved, n)`. It clears `lost_at` if `id >=
+  lost_at`. That a save ends for the template that it began with is sure, because nothing can be
+  opened or closed while `saving` is set.
+
+No file handle is kept, unlike for a PDF: on Windows the file couldn't be replaced while one is
+open. So `Documents::is_open_file` compares with a handle that it opens from the path, outside the
+lock. It guards the export of the seal key against writing over the open template.
+
+**Opening** (`open_template_file(path)`): `open_regular`, then at most 2 MiB + 1 byte is read; a
+longer file is `TooLarge`. The digest (Task 4) is of the bytes read, the content is what
+`template_check` answered. Like a PDF, it is put in only if nothing is held or unsaved by then.
+`highest`, `saved` and `content_change` begin at 0.
+
+**Answers and errors.** `OpenOutcome` gets `Problems { first, more }` (it is no longer `Copy`, and
+`Debug` shows how many there are), so `open_dropped` keeps its types, and the tests of `arrivals.rs`
+stay. The errors of opening are those of `DocumentError`. The commands that take a template's number
+answer `{ kind: "noTemplate" }` as an outcome and not as an error: `assert_allowed` in `security.rs`
+calls every command and expects an answer. `TemplateError`, tagged by `kind`, has `updating`,
+`tooLarge`, `crashed`, `refused`.
+
+The commands are registered as `commands::…`, which `capability_is_exactly_the_commands` asks for,
+by `pub(crate) use crate::template_commands::*;` in `commands.rs`. Should Tauri's macro not find
+them that way, they stand in `commands.rs` itself.
+
+**Commands**
+
+- `new_template(starter: Option<String>)`: a name of `STARTERS`, else `refused`. Without one, the
+  empty template of §3. Neither goes through a worker, because both are our own. Neither has a path.
+- `starters()`: for each its name, title and notice. They are read from the files with `serde_json`
+  once. `include_str!` in `starters.rs` names the eight files.
+- `open_template()`: `Dialogs::pick_template`, a file dialog for `json` and all files.
+- `open_dropped(token)`: a name that ends in `.json`, in any case, is opened as a template.
+- `template()`: `{ id, name, content, change, unsaved, missing }` or none.
+- `template_changed(template, change)`: whether it is unsaved. While an update is installed: raises
+  `highest` and answers `updating`.
+- `close_template(force)`: `Documents::close`, which serves both. `close_document` calls the same.
+
+**Tests**
+
+- On `OpenTemplate` alone: `a_change_makes_it_unsaved`, `a_change_drops_the_wish_to_end`,
+  `an_old_id_is_refused`, `loaded_again_goes_on_from_the_highest`,
+  `loaded_again_with_changes_missing` (also after a second loading). With `keep` and `saved`, in
+  Task 4: the same after a preview, and with a save that began before the first loading or between
+  the two; `late_content_is_not_kept`, `a_save_clears_only_its_own_number`,
+  `an_older_save_does_not_lower_the_number`.
+- `one_thing_is_open`: a PDF over a template and the other way round, each unsaved and saved.
+- `an_update_waits_for_a_template`, `a_change_during_an_update_counts`.
+- `closing_the_window_asks_for_a_template`: with a change reported and no content sent.
+- `files_are_opened_by_their_names`: `.JSON`, `.sxl.json`, a PDF called `x.json` (problems), a
+  template called `x.txt` (as a PDF, damaged).
+- `a_link_opens_its_file`, `a_pipe_is_not_opened`, `a_long_file_is_not_read_whole`.
+- `starters_are_the_library`: the eight names are those of `templates/`, and each is accepted by
+  `template_check`.
+- `the_seal_key_is_not_written_over_a_template`.
+- `security.rs`: the three lists agree, and every new command is called there.
+
+- [ ] Commit: `feat(desktop): templates can be opened, made and closed`.
+
+### Task 4: Saving a template
+
+§5.4, §5.5. Safety-critical: `save.rs`, `commands.rs`.
+
+**Files:** create `template_save.rs`; modify `Cargo.toml` (`sha2` moves from the tests' dependencies
+to the app's), `template.rs`, `template_commands.rs`, `save.rs` (`look_at`, `write_atomically` and
+`Mode` are used from outside), `settings.rs` and `log.rs` (each tells the places of its files),
+`dialogs.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`, `tests/security.rs`, `src/api.ts`.
+
+`save_template(template, change, content, elsewhere, replace)`, in this order. A content over 16 MiB
+is refused as `tooLarge` before it is kept; `highest` is raised all the same.
+
+1. `keep(…, is_complete: true, …)`. Then: held → `updating`; another save → `saving`; else a guard
+   sets `saving` until it is dropped.
+2. A running preview is ended (Task 5; until then nothing).
+3. `template_check`. With problems nothing is written and no dialog is shown.
+4. **The target.** With a path and without `elsewhere`, the path. Else
+   `Dialogs::template_target(proposed)`; none is `cancelled`. The proposal is the title that the
+   worker answered, without control characters and `<>:"/\|?*`, without spaces and dots at both
+   ends, at most 100 characters, "template" if nothing is left, "_" in front of a name that Windows
+   keeps (`CON`, `NUL`, `COM1` …), and `.sxl.json`. The answer's name is taken as it is.
+5. **Checks of the target,** by `look_at`, which follows links: the app's own files → `ownFile`.
+   These are the seal key's two, `settings.json`, `settings.json.bad`, `signxline.log` and
+   `signxline.log.1`, compared by file and, for those that don't exist, by place (`is_own_place`).
+   Marked read-only → `readOnly`. Without `elsewhere` and without `replace`: gone → `gone`; its
+   digest isn't ours → `changed`. The digest is read here, right before writing.
+6. `write_atomically(target, bytes, Mode::Normal)`, then `saved(…)` with the real path, its name and
+   the digest of what was written. An error is `cantWrite`, and nothing of the state changes.
+
+The answer is `{ kind: "saved", name, unsaved, isJson }`, `cancelled`, `changed`, `gone`,
+`readOnly`, or an error. `isJson` says whether the name ends in `.json` (§5.4).
+
+**Tests:** `saved_bytes_are_the_workers`; `problems_write_nothing`; `a_failed_write_keeps_the_file`
+(a folder without write permission); `a_changed_file_is_asked_about`,
+`a_missing_file_is_asked_about`, and with `replace` both are written; `a_read_only_file_is_kept`;
+`a_link_stays_a_link`; `rights_are_kept` (Unix); `own_files_are_never_written` (each of the six,
+there and not there, by a link, by another spelling of the folder);
+`changes_during_a_save_stay_unsaved`; `closing_waits_for_a_save`; `loaded_again_during_a_save` (it
+counts, with an ID from before); `names_are_cleaned` (a table); `a_name_without_json_is_kept`.
+
+- [ ] Commit: `feat(desktop): templates can be saved`.
+
+### Task 5: The preview's commands
+
+§5.2. Safety-critical: `workers.rs`, `commands.rs`.
+
+**Files:** create `template_preview.rs`; modify `template_commands.rs`, `commands.rs`, `Cargo.toml`
+(tokio's feature `macros`, for `select!`), `lib.rs`, `build.rs`, `capabilities/main.json`,
+`tests/security.rs`, `src/api.ts`.
+
+- `Previews` is a part of `Documents`, since opening and closing drop the draft. It holds a
+  `tokio::sync::watch::Sender<u64>` with the number of the newest one, and the last draft: its
+  number, the template's ID, its PDF, its page sizes.
+- `preview_template(template, change, complete, content, values)`: `keep`, then a number from
+  `Previews::begin`, which ends each earlier one. The worker's call runs in `select!` against "a
+  newer number". If that comes first, the call is dropped, which kills the worker, and the answer is
+  `superseded`. While a save runs, it answers `superseded` at once.
+- `values` comes as `serde_json::Value` and is read by hand, since Tauri's own error would quote it.
+  Not an object of strings, a value over 10,000 characters or more than 1 MiB together: `refused`.
+- The answer: `{ kind: "drawn", preview, pages, values: { first, more } }`, `{ kind: "problems",
+  first, more }`, `{ kind: "undrawable", … }` `{ kind: "superseded" }` or `{ kind: "noTemplate" }`.
+  The first `drawn` logs `template ready`, once per start: at the size in which the window begins,
+  the preview isn't shown, so no page image is asked for.
+- `preview_page(preview, page, width)`: as `page_image`, from the last draft, and in the same queue
+  (`drawing`). For another number than the last one's, the answer is empty, which the page ignores.
+- Opening, closing and `template()` drop the draft.
+
+**Tests:** `a_newer_preview_ends_the_running_one` (the worker's process is gone, the next one
+answers); `a_waiting_preview_is_dropped`; `a_save_ends_a_preview`;
+`the_content_is_kept_when_superseded`, `the_content_is_kept_when_the_worker_crashes`;
+`incomplete_content_is_marked`; `values_are_never_quoted` (each refusal's text);
+`a_page_of_an_older_preview`; `template_ready_is_logged_once`; `loading_again_drops_the_draft`.
+
+- [ ] Commit: `feat(desktop): the preview of a template`.
+
+### Task 6: The schema, reading and writing
+
+§4.1, §6, §7 (Schema, Both sides).
+
+**Files:** `package.json` and `package-lock.json` (the eleven packages at the versions of §2.1);
+create `src/template/schema.ts`, `format.ts` (types of the file), `read.ts`, `write.ts`, `same.ts`,
+their tests, and `src/template/samples/*.json`; create `src-tauri/tests/template_samples.rs`.
+
+- `schema.ts`: a node or mark for each row of the format's §3.1. Default `null` ("none") as §4.1
+  lists. The root `doc` has the attributes `title`, `language`, `page`, `roles`, `variables`,
+  `notice`, `sources`, `footer`. `toDOM` uses classes and `data-` attributes, never `style`. A cell
+  is `isolating`, a list item `defining`. Table roles as `prosemirror-tables` asks for them.
+  `hardBreak` is the `linebreakReplacement`.
+- `read.ts`, `readTemplate(text): Node`: takes out `null`, `colspan` and `rowspan`, makes the root,
+  runs `check()`, writes it back and compares by `same.ts`. Any difference throws `CannotRead`.
+- `write.ts`, `writeTemplate(doc): string`: §4.1 and §4.5. Keys in the order of the format's
+  example. What isn't set isn't written.
+- `same.ts`, `isSame(a, b, options)`: §4.1's list. `options.columnWidths` counts a width in one cell
+  of a column as one in all, for the random tests only.
+- The samples: `every-node.json` (each node, mark and attribute), `empties.json`, `nulls.json`,
+  `constructor.json`, and `written/*.json`: what the editor writes for each of them and for the
+  empty template. The Vitest test compares its result with `written/`, the Rust test gives each file
+  there to `parse`. The Vitest test never writes them; `UPDATE_SAMPLES=1` does.
+
+**Steps**
+
+- [ ] Install with `npm install --ignore-scripts --save-exact` outside the sandbox. The lock file
+      gains the 14 packages of §2.1 and nothing else, each from registry.npmjs.org with its
+      integrity hash. `make desktop-deny` passes with `npm-licences.mjs` unchanged.
+- [ ] **Tests:** each case of the row "Schema" in §7, by its name. `same.test.ts` has a table of
+      pairs that must differ and one of pairs that must not. One test freezes `Object.prototype`,
+      then loads the schema, reads `every-node.json`, runs a transaction and undoes it. It runs in a
+      process of its own (a file of its own does that in Vitest).
+- [ ] Commit: `feat(desktop): the editor's schema for templates`.
+
+### Task 7: Blanks, spots, settings and undo
+
+§2.3, §4.2, §4.3, §4.5, §4.7 (History).
+
+**Files:** create `src/template/ids.ts`, `settings.ts`, `blanks.ts`, `spots.ts`, `typing.ts`,
+`repair.ts`, `state.ts` and tests.
+
+- `ids.ts`: `isId`, `idFrom(label)` (small letters without accents, `_` between words, a letter in
+  front if needed, at most 64), `freeId(base, used)`, `labelFrom(id)`.
+- `settings.ts`: one command for each root setting, by `setDocAttribute`. Commands on roles and
+  variables: add, change, move, delete. Changing an ID changes its nodes in the same transaction;
+  deleting one deletes its nodes in the same. `uses(doc, id)` counts for the question. A paragraph
+  that is left empty stays.
+- `typing.ts`: input rules for `{{id}}` and `{{kind: role}}`. The rule for a kind that needs a label
+  dispatches nothing and calls `onNeedsLabel`.
+- `spots.ts`: `insertSpot`, `signatureBlock(role)`.
+- `repair.ts`: a plugin with `appendTransaction`: spots with a repeated ID get a new one, where the
+  one that was there before keeps it (positions are mapped through the transactions). A pasted or
+  repeated one is later in the document or not: both are tested.
+- `state.ts`: `createState(doc)` with all plugins and `history({ depth: 500 })`; `oneStep(tr)`
+  closes the history before and after (§4.6).
+
+**Tests:** each point of §4.2 and §4.3 by name; undo of a deleted blank brings back its places and
+its definition together, at the same place in the list; a renamed ID is one step; `constructor` as
+the ID of a blank, a role and a spot; a spot copied before and behind its original; cut and paste
+keeps the ID; the 500th step.
+
+- [ ] Commit: `feat(desktop): blanks and signing spots in the editor`.
+
+### Task 8: Text, lists and tables
+
+§3 (toolbar), §4.1, §4.4, §4.5.
+
+**Files:** create `src/template/commands.ts`, `lists.ts`, `tables.ts`, `keys.ts`, `random.test.ts`
+and tests.
+
+- `commands.ts`: headings 1 to 3, paragraph, the marks, alignment, rule, page break, `keepTogether`
+  on and off, each with `isActive` and `canRun` for the toolbar. A command that the place forbids
+  can't run, and never leaves something out.
+- `lists.ts`: make, take away, indent, outdent (at most 6 deep), kind and start.
+- `tables.ts`: insert, add and delete rows and columns (1 to 12), header cells, `setShares`,
+  `clearShares`. A new column gets the rounded average of the others if they have shares.
+- `keys.ts`: the usual keys, with Cmd on macOS. Tab moves between cells and indents in a list, and
+  elsewhere leaves the editor.
+- `random.test.ts`: 200 seeded runs of 60 commands, over the commands of Tasks 7 and 8. After each,
+  the rules of §4.5 hold, and `write` and `read` agree. At the end, undoing everything gives the
+  first document. The seed is in the message of a failure.
+
+- [ ] Commit: `feat(desktop): lists and tables in the editor`.
+
+### Task 9: Copying and pasting
+
+§4.6, §1.2 (dropping).
+
+**Files:** create in `src/clipboard/` `html.ts` (HTML → slice), `text.ts` (copy and paste as
+plain text), `cells.ts` (the table of §4.6), `net.ts` (the two comparisons), `paste.ts` (the
+plugin), and tests.
+
+- `paste.ts` is before `tableEditing` in the list of plugins and handles every paste itself:
+  `handlePaste` always returns `true`. While composing, ProseMirror returns before it calls that, so
+  such a paste is prevented in `handleDOMEvents.paste`. It prevents `dragstart` and `drop`.
+- The order: read the HTML, or the text if there is none or if it is pasted as plain text; count the
+  cells before any is made; check the limits and the selection; make the slice; put it in as one
+  step; compare; report.
+- `PasteReport { refused?: Reason, lost: Map<Kind, number>, missingCharacters: number }`. The page
+  makes the message. A refused paste dispatches nothing.
+- The first comparison counts the characters of the parsed HTML less what §4.6 leaves out, the
+  second the document before and after.
+- What the editor copied itself is known by an attribute that `clipboardSerializer` writes, with the
+  schema's own names. HTML from elsewhere that has this attribute goes through the same checks, so
+  it can't bring in more than a paste from the editor.
+
+**Tests:** each case of §4.6's table × with and without shares × at 12 columns; each case that the
+row "Editing" in §7 names for pasting and copying, the selections that are refused among them (one
+ends inside the second cell's text); and `net.test.ts`: a parser that drops a word, a rule or a
+blank on purpose is caught.
+
+- [ ] Commit: `feat(desktop): pasting into a template, with what it loses`.
+
+### Task 10: The page: start, editor, saving
+
+§3, §4.7, §5.1.
+
+**Files:** create `src/template/session.ts`, `TemplateView.vue`, `EditorView.vue`,
+`EditorToolbar.vue`, `nodeViews.ts` (blank, spot, page break, frame), `StarterDialog.vue`,
+`LabelDialog.vue` and tests; modify `App.vue`, `strings.ts`, `api.ts`, `App.test.ts`.
+
+**`session.ts`** knows the change numbers and nothing of Vue or ProseMirror:
+
+- `new Session(api, { id, change })`. `change()` raises the number. It calls `template_changed` at
+  once if it is the first since `template()` answered or since content was sent. `sent()` gives the
+  number for a preview or a save and makes the next change a first one.
+- `settled()`: every report has been answered. `isUnheard`: one failed. The next change after that
+  is reported again, and a report or a save that is accepted with that number or a higher one ends
+  it.
+- `open(field)`, `close(field)`: count the open fields; each first input and each closing is a
+  `change()`. `isComplete`: none is open.
+
+**`App.vue`**
+
+- `show()` asks for the document, then for the template. At the start it asks for both. If there is
+  a template at the start, the page was loaded again: it says so, that values of the form aren't
+  kept, and whether changes are missing.
+- A wish to end the app that is given up (`dropWish`, `goOn`) is dropped by `template_changed` with
+  the last number, as by `set_values` for a PDF.
+- Opening, closing, the notices and `beforeInstall` go through the same functions for both kinds:
+  `hasWork`, `settled`, `closeNow`. Before each, the open fields are taken over (`takeOver()`), and
+  one that isn't allowed counts as unsaved work.
+- **Save** and "Save as…" (Ctrl+S, Ctrl+Shift+S): take the fields over; stop at one that isn't
+  allowed; ask once if text looks like `{{…}}`; wait for the reports; `save_template`; then by its
+  answer: a question for `changed` and `gone`, "Save as…" for `readOnly`, the problems. Every answer
+  is shown, also when the text has changed meanwhile, or nobody would hear that nothing was written.
+  Its number only decides what counts as saved.
+- **The lock:** while something is opened, closed or installed, the editor isn't editable, and panel
+  and dialogs are `inert`.
+
+**The editor:** `EditorView.vue` owns the ProseMirror view. Node views are plain DOM without
+`style`. Blank and spot are `role="img"` with the names of §3. The toolbar is one tab stop
+(`role="toolbar"`, arrow keys, Home, End).
+
+**Tests:** `session.test.ts` has the cases of the row "Panel and views" in §7 that are about
+numbers, and answers in another order than asked, a report that fails and the change after it;
+`TemplateView.test.ts` the lock, each answer of a save, a save that fails while someone goes on
+typing, the keys; `App.test.ts` a template over a PDF and the other way round, closing the window
+with a change that is still being reported, a page loaded again, `beforeInstall`. The list of
+buttons changes as the table above says.
+
+- [ ] Commit: `feat(desktop): the template editor's page`.
+
+### Task 11: The side panel
+
+§3, §4.2 to §4.4, §4.7 (open fields).
+
+**Files:** create in `src/panel/` `SidePanel.vue`, `useOpenFields.ts`, `PanelField.vue`,
+`Blanks.vue`, `Signers.vue`, `DocumentSettings.vue`, `Selected.vue` (blank, spot, list, table),
+`rules.ts` and tests; modify `TemplateView.vue`, `strings.ts`.
+
+- `PanelField.vue` is the only text field of the panel. It listens to `input`, never to keys. At the
+  first input it opens in `useOpenFields`. Enter (but not while composing) and `blur` take it over.
+  The default of a `multiline` blank is a `<textarea>`, where Enter begins a new line; Escape gives
+  the old value back.
+- `useOpenFields.ts`: a `Map` from the field's place (kind, ID, setting) to its text and its
+  problem. It belongs to `TemplateView`, so a field that isn't shown keeps its text. When a blank's
+  ID changes, its fields move along. After each transaction, fields whose owner is gone close, and
+  the page says so. `takeOver()` tries all, in the order in which they were opened, and answers
+  those that aren't allowed.
+- `rules.ts`: the rules of the format for each setting. A test gives good and bad values of each to
+  the page's rule, and the same ones are in a sample file for the Rust test of Task 6, so that both
+  sides agree.
+- Tabs as `role="tablist"`; from 1100 px on beside the text, below that over it, closed by Escape
+  and by its button, with the focus going back to where it was.
+
+**Tests:** the row "Panel and views" in §7: input without a key (`input` events alone), several open
+fields, one that isn't shown, one whose owner is deleted and undone, Escape, the same value, Enter,
+leaving the field, a default of several lines, composing; a deletion that asks; shares; the four
+tabs by keyboard.
+
+- [ ] Commit: `feat(desktop): blanks, signers and settings beside the text`.
+
+### Task 12: Preview, form, problems and hints
+
+§3, §4.7 (values), §5.2, §5.3.
+
+**Files:** create in `src/preview/` `usePreview.ts`, `Preview.vue`, `FillIn.vue`, in `src/problems/`
+`places.ts`, `useProblems.ts`, `Problems.vue`, `hints.ts`, and tests; modify
+`document/PageCanvas.vue` (the call for the image becomes a prop, with `pageImage` as its default;
+an empty image is ignored; another draft is drawn in place of the old one, which stays until then),
+`TemplateView.vue`, `strings.ts`.
+
+- `usePreview.ts`: half a second after the last change of the text, a setting or a value, and also
+  after a first input in an open field, whose content is then incomplete. It also asks once when a
+  template is shown, without any change: after an opening, and after the page was loaded again. It
+  sends only values of declared blanks. It ignores `superseded` and answers that aren't the newest.
+  After a save it asks again. `crashed` says so and offers to try again; it doesn't try by itself.
+- `FillIn.vue` says that its values are for the preview only and aren't saved. By type, `choice` as
+  a list with an empty entry; the values in a `Map` that outlives a deleted blank; renaming copies.
+  Its inputs are never open fields and call no `change()`. At most 10,000 characters each and 1 MiB
+  together.
+- `places.ts`: pointer → position by child numbers, or → a panel's field; a spot's ID → its node; a
+  character → its first place in the text, the settings, the values. The document that was sent is
+  kept with the steps since, so positions are mapped.
+- `hints.ts`: text like `{{…}}` with a button that makes it a blank or spot, an unused blank, a role
+  without a signature.
+
+**Tests:** a template that is only opened gets a preview, and so does one after the page was loaded
+again; each kind of place, also for a text that was changed or deleted since; a problem in an open
+field; `null` counts as nothing in a pointer's way (an empty paragraph that `write` made from a
+heading has the same number); each hint; the pause with fake timers; that the preview runs while it
+isn't shown; old pages stay greyed.
+
+- [ ] Commit: `feat(desktop): live preview, form and problems of a template`.
+
+### Task 13: The start test and the documents
+
+§7 (Built app, By hand), §8.
+
+**Files:** create `apps/desktop/release/template-test.mjs` and its test; modify `open-test.mjs`
+(what it waits for becomes a parameter of `openAtStart`, with today's as its default), the root
+`Makefile` (a third line in `desktop-start-test`), `apps/desktop/README.md`, `README.md`,
+`docs/compat/decisions.md` (D-0430 to D-0432), `docs/template-format/README.md` if it says that
+there is no editor, `CHANGELOG.md` if it lists the desktop app.
+
+- `template-test.mjs` starts the app once with a copy of `templates/mutual-nda.sxl.json` and waits
+  for `template ready`, on Linux, Windows and macOS as `openAtStart` does. Its test has a stand-in
+  app that logs the line, one that doesn't, and one that logs `document ready` instead.
+- [ ] Build the package, run the three start tests, and try the app by hand as §7 says: typing, an
+  input method, pasting from LibreOffice, Orca. Note what was tried and what wasn't, for the pull
+  request.
+- [ ] Go through "Done when" below and note for each point how it was shown.
+- [ ] Commit: `docs(desktop): the template editor`.
+
+## Done when
+
+1. Each point of §1.1 is shown: 1 by hand in the built app without a network; 2 by Tasks 4 and 6; 3
+   by Tasks 2 and 6, for every file; 4 by Tasks 2, 3 and 5.
+2. Each failure of §1.3 has a test that names it: Tasks 6 and 9; Tasks 10 and 12; Task 12; Task 7.
+3. All checks pass, and CI has run on the three systems. If it ran first in the pull request, that
+   says so.
+4. The pull request names the packages and crates with licence and reason, the changed tests, the
+   open questions of §9, and what was tried by hand.

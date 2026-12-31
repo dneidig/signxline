@@ -303,8 +303,9 @@ doesn't ask about them. The tab says that its values are for the preview only an
 
 - The first input in it is a change (§5.1). So the app knows of unsaved work before the field is
   left. Input is whatever changes the field's text, which is what its `input` event tells: a key,
-  but also pasting by the menu or the middle button, dropped text, dictation, a picker for emoji, or
-  the little arrows of a number field.
+  but also pasting by the menu or the middle button, dropped text, dictation or a picker for emoji.
+  Numbers are typed into text fields too: in a field of the type `number`, the web view hides a text
+  that is no number, and the page could neither keep nor show it.
 - It is taken over by Enter, when it is left, and before saving, closing, opening something else and
   installing an update. The default of a `multiline` blank is the exception, as the one setting that
   can hold line breaks: it has a field of several lines, where Enter begins a new line, and it is
@@ -414,7 +415,8 @@ and a limit that is still passed, as by the defaults or by one value used very o
 request with that problem.
 
 The pages are then drawn by the existing `render` request, from the draft's PDF. The protocol's
-version goes up by one. As for PDFs, there is one worker at a time.
+version stays, since the two requests only add to it: a worker that doesn't know them ends without
+an answer, as with another version. As for PDFs, there is one worker at a time.
 
 - **Always:** the preview also runs while it isn't shown, as in a narrow window. It finds the
   problems (§5.3), and its content is what a page that is loaded again gets back.
@@ -491,7 +493,7 @@ that uses a worker (`open_template`, `open_dropped`, `preview_template`, `previe
 | `template()` | Gives the open template to the page, under a new number (§5.1) | number, name, content, the highest change number, unsaved or not, whether changes are missing; none, if none is open |
 | `template_changed(template, change)` | Tells the number of the page's last change (§5.1) | unsaved or not |
 | `preview_template(template, change, complete, content, values)` | §5.2 | the preview's number and its pages, with the problems of single values; or the template's problems; or why it can't be drawn; or `superseded` |
-| `preview_page(preview, page, width)` | Draws a page, as `page_image` does | a PNG |
+| `preview_page(preview, page, width)` | Draws a page, as `page_image` does | a PNG; nothing, for an older draft |
 | `save_template(template, change, content, elsewhere, replace)` | §5.4 | saved, with the name; cancelled; problems; the file has changed, or is gone; it is read-only; it is one of the app's own; a save is running; it can't be written |
 | `close_template(force)` | Closes, as `close_document` does: it ends the app if the person wanted that, and otherwise forgets that wish | closed; unsaved, without `force`; saving, also with it |
 
@@ -539,7 +541,7 @@ object it would find a function, or fail to be set.
 | Worker (Rust) | Both requests as processes, on good, refused and hostile files; values that break their rules, more than 100 of them, and with a default; limits passed by defaults alone; the empty template and each starter agreement; a preview that is ended for a newer one, followed by one that works |
 | App (Rust) | Opening either kind over the other, saving over a changed file, a failed save that leaves the old file, a change before, during and after a save, and closing at each of these moments; a page that is loaded again after a save, changes something and closes, which must ask; one that is loaded again while changes are missing, says so, and is saved after a save; one that is loaded again with changes missing, sends a preview and is loaded once more, which still says so, also if a save that began before the loading, or between two loadings that each lost something, has ended meanwhile; the same with a field that was open and refused while the text went on; Escape and a save, after which nothing is unsaved; content that arrives late, calls of the page before, and calls for the template before after another was opened; a save that ends after the page was loaded again; an update; links, read-only files and the app's own files; the commands' three lists |
 | Panel and views (Vitest) | An open field: its first input is reported, also when no key was pressed (text pasted by the menu, dropped text), and saving, closing, opening and an update take it over or, if it isn't allowed, stop or ask; a preview leaves it open and sends its content as incomplete. Enter and leaving the field each take it over in one step; in the default of a `multiline` blank Enter makes a new line, and a default with line breaks comes back unchanged. One that isn't allowed stays open while the text is changed; with another thing selected, a save is refused and leads back to it with its text. Text typed and deleted again in a field still counts as incomplete. A page that is loaded again reports its first change at once, with the number above the highest one, before it has sent any content, and says that values of the form aren't kept. Typing in the form reports no change. Escape, the same value and a deleted blank each close it as a change. The first change after each content is reported. The lock while something is opened, closed or installed; answers that come in another order than asked; each input kind, problems that lead to their place, keyboard use of the toolbar |
-| Built app | The start test opens a starter agreement given as a path and waits for its first preview page, on the systems where it does so for a PDF |
+| Built app | A start test of its own, beside the one for a PDF, opens a starter agreement given as a path and waits until its first preview is drawn, on the systems where that one opens a PDF at the start |
 | By hand | Typing, input methods, pasting from a real word processor, and a screen reader, on Linux; the pull request says what was and wasn't tried |
 
 `happy-dom` can't show how a web view edits text, so typing is tested by hand only. Whether
