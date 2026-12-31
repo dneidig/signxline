@@ -40,7 +40,9 @@ network.
 - Two files open at once, comments, tracked changes, working together on one file.
 - Drag and drop inside the editor. Moving is cut and paste. On Windows the app's handler for dropped
   files (4.2 §7.3) turns it off in the page anyway. On Linux and macOS it would still work, and go
-  past the rules for pasting (§4.6). So the editor prevents `dragstart` and `drop` everywhere.
+  past the rules for pasting (§4.6). So the editor prevents `dragstart` and `drop` on every system.
+  Where the system allows it, so not on Windows, the panel's fields take dropped text as usual, and
+  it counts as input (§4.7).
 - Spelling checks. Whether each system's checker works without a network isn't known.
 - The console. The editor's code imports nothing of Tauri outside `api.ts`, so that a later plan
   could move it.
@@ -87,9 +89,10 @@ Versions looked at for this spec: `prosemirror-model` 1.26.0, `-state` 1.4.4, `-
 | B. A store beside the editor | Two histories that can disagree: exactly the failure of §1.3. |
 
 ProseMirror has such steps (`setDocAttribute`), and its history undoes them. It never joins two of
-them into one, though. So a field of the panel changes the document when it is left or Enter is
-pressed, not with each key. Until then, what is typed there counts as an unsaved change all the same
-(§4.7).
+them into one, though. So a text field of the panel changes the document when it is left or Enter is
+pressed (with one exception, §4.7), not with each input. Until then, what was put in there counts as
+an unsaved change all the same (§4.7). A choice, such as a checkbox or a list to pick from, changes
+the document at once.
 
 ## 3. What the person sees
 
@@ -152,8 +155,8 @@ rules. In addition:
   heading.
 - **Opening is checked.** ProseMirror's `Node.fromJSON` drops an attribute that the schema doesn't
   have, and doesn't look at the content rules, both without a word. So after reading, the page calls
-  `check()`, writes the document back and compares the result with what the worker answered. They
-  must mean the same. For that, these count as one:
+  `check()`, writes the document back and compares the result with what the app gave it. They must
+  mean the same. For that, these count as one:
   - `null` and left out, and `colspan` and `rowspan` of 1 and none;
   - empty `marks`, empty `attrs` (also once the values above are taken out) and an empty `content`
     of a paragraph, and none;
@@ -234,17 +237,26 @@ repair. Only a tab in pasted text becomes a space (§4.6).
   | One cell, or anything without cells | Replaces the content of one selected cell. With several, it is refused | Goes in at the cursor |
   | Several cells | Replace the selected ones if both have the same shape, else refused | Are laid from this cell on to the right and down, if every cell that they meet is empty, else refused |
 
+  A cell is empty if it holds one empty paragraph and nothing else.
+
   In the last case the table gets the rows and columns that are missing, added as the toolbar adds
   them (§4.4), so a new column gets a width if the others have one. If it would get more than 12
   columns, the paste is refused. Each refusal says why and what to do, such as "select the cells
   that should be replaced", and changes nothing.
 
   Cells together with other blocks, as from a web page, count as "without cells": in a cell, their
-  text goes in as paragraphs, and that is named. If the selection is partly in a table and partly
-  outside, a paste is refused.
-- **Too large:** pasted cells with more than 12 columns, or more than 20,000 cells (the format's
-  limit for nodes) once merged ones are filled up, are refused. That is counted before anything is
-  filled up, since a page can ask for a merged cell of any size.
+  text goes in as paragraphs, one for each paragraph that they hold, and that is named.
+
+  A paste is refused if one end of the selection is in a cell and the other isn't in the same cell,
+  unless whole cells are selected. A selection of text or blocks that reaches over whole tables, as
+  after "select all", is replaced like any other. Selected cells stay selected cells, also if they
+  are all the cells of a table: the table above holds for them.
+- **Too large:** if pasted cells would stay cells, they are refused with more than 12 columns, or
+  with more than 20,000 cells (the format's limit for nodes) once merged ones are filled up. That is
+  counted before anything is filled up, since a page can ask for a merged cell of any size. A paste
+  that is refused for its cells is refused as a whole, with the blocks beside them. Where cells
+  become paragraphs, as beside other blocks in a cell, or in a list item outside a table, neither
+  limit is asked and no merged cell is filled up.
 - **One step:** a paste is one step to undo. The history joins changes that follow each other within
   half a second, so it is closed before and after a paste (`closeHistory`). The same goes for
   changing an ID and for deleting something that is used.
@@ -267,8 +279,11 @@ repair. Only a tab in pasted text becomes a space (§4.6).
      characters, blanks, spots, page breaks and rules.
 
   A difference is named, with what is missing and how much.
-- A tab in pasted text becomes a space, since the format allows none. Other control characters, and
-  those that change the direction of text, stay and are shown as problems.
+- A tab in pasted text becomes a space, since the format allows none. That goes for HTML too, where
+  a tab survives in `<pre>`, under `white-space: pre` and in what the editor itself copied. A line
+  break in such an element becomes a line break of the format (`hardBreak`, the schema's
+  `linebreakReplacement`), not a space. Other control characters, and those that change the
+  direction of text, stay and are shown as problems.
 - Pasted `{{…}}` text isn't turned into nodes. It becomes a hint (§5.3) with a button that does it.
 - Nothing is fetched. ProseMirror reads the clipboard in a document that is never shown, and the
   content policy allows no source but the app.
@@ -280,13 +295,20 @@ of the panel has the focus, the keys undo inside that field, as everywhere in th
 
 The values of the "Fill in" tab aren't part of it: they are not in the file. They are kept for each
 ID, also while no blank has it, so that undoing a deletion finds its value again. Changing a blank's
-ID copies the value to the new one. Only values of declared blanks are sent to the preview.
+ID copies the value to the new one. Only values of declared blanks are sent to the preview. The
+inputs of this tab are never open fields, and typing there is no change of the template. So closing
+doesn't ask about them. The tab says that its values are for the preview only and aren't saved.
 
 **An open field** is one whose text isn't in the document yet (§2.3).
 
-- The first key in it is a change (§5.1). So the app knows of unsaved work before the field is left.
-- It is taken over when it is left, and before saving, closing, opening something else and
-  installing an update.
+- The first input in it is a change (§5.1). So the app knows of unsaved work before the field is
+  left. Input is whatever changes the field's text, which is what its `input` event tells: a key,
+  but also pasting by the menu or the middle button, dropped text, dictation, a picker for emoji, or
+  the little arrows of a number field.
+- It is taken over by Enter, when it is left, and before saving, closing, opening something else and
+  installing an update. The default of a `multiline` blank is the exception, as the one setting that
+  can hold line breaks: it has a field of several lines, where Enter begins a new line, and it is
+  taken over in the other ways.
 - If its text isn't allowed, it stays open with its message, and other changes go on. Then nothing
   is saved, and the message leads to the field. Closing and opening ask, as for any unsaved work.
 - Several fields can be open. One keeps its text also while its settings or its tab aren't shown, as
@@ -311,11 +333,12 @@ question if that is unsaved. A template's state is:
 - a digest of the file as last read or written;
 - the newest content that the page sent, with the number of its last change and whether it is
   complete;
-- the highest number that the app was told, and the one last saved.
+- the highest number that the app was told, and the one last saved;
+- whether changes were lost when the page was loaded again.
 
 The page gets the file's name without its folder and never the path.
 
-**Changes** are numbered by the page: each change of the document, the first key in an open field,
+**Changes** are numbered by the page: each change of the document, the first input in an open field,
 and the closing of that field (§4.7). It tells the app at once of
 
 - the first change after each answer of `template()`, so after an opening and also after the page
@@ -325,13 +348,13 @@ and the closing of that field (§4.7). It tells the app at once of
 It doesn't wait for the answer to that preview or save. So a change made while a save runs is known
 before the save ends, and closing the window can't slip in between.
 
-**Content** is sent with the number of the page's last change. It is incomplete from the first key
+**Content** is sent with the number of the page's last change. It is incomplete from the first input
 in a field until that field is closed, whatever its text is meanwhile. A save always has a complete
 one. `preview_template` and `save_template` keep the content and its number first, before anything
 can be dropped or fail. Content with a lower number than the one that is there is not kept, since
 calls can overtake each other. After an opening, the content is what was opened, with number 0.
 
-From this the app knows two things at every moment:
+From this and from what it was told, the app knows two things:
 
 - **Unsaved:** the highest number is higher than the saved one. That one is the number of the save,
   and never goes down.
@@ -342,18 +365,25 @@ Before saving, closing, opening something else and installing an update, the pag
 answers to its reports. If one failed, the work counts as unsaved, as in 4.2 (`isUnheard`).
 
 **A page that is loaded again**, which 4.2 provides for, gets the newest content from `template()`,
-and says so if changes are missing. It goes on from the *highest number* that the app knows: its
-next change gets the one above. If it began at 1 again, its new changes would be lower than the
-saved number and count as saved. And if it went on from the content's number, a save could never
-reach the highest one, and the template would stay unsaved. At most the changes since the last pause
-in typing are gone, and what was in an open field.
+and says so if changes are missing. That stays with the template: the next content that the page
+sends doesn't bring the lost changes back, so every later answer of `template()` says it too, until
+a save that began after the last loading has succeeded or the template is closed. A report that was
+still on its way when the page was loaded again is refused (below). The app doesn't know of that one
+change, and so can't name it.
+
+The page goes on from the *highest number* that the app knows: its next change gets the one above.
+If it began at 1 again, its new changes would be lower than the saved number and count as saved. And
+if it went on from the content's number, a save could never reach the highest one, and the template
+would stay unsaved. At most the changes since the last pause in typing are gone, what was in an open
+field, and the values of the "Fill in" tab, which aren't part of the template. The page says that
+values typed into "Fill in" aren't kept.
 
 Each opening and each answer of `template()` gives the template a new number (its ID for the
 commands), never one that was used before. A call with an older one is refused. So nothing that was
 sent for the template before, or by the page before, and that arrives late, can count for this one.
-A save that has begun still counts when it ends: its change number, path and digest are kept. The page
-asks for `template()` only when it is loaded and after an opening. Whether the template is unsaved,
-as before an update, it learns from `template_changed` with its last number.
+A save that has begun still counts when it ends: its change number, path and digest are kept. The
+page asks for `template()` only when it is loaded and after an opening. Whether the template is
+unsaved, as before an update, it learns from `template_changed` with its last number.
 
 `may_close()` is `false` while a template is unsaved or being saved, and an update waits then, as in
 4.2 §8. As for documents, the app can't protect what is typed once an update is being installed,
@@ -448,17 +478,19 @@ in `api.ts`.
 
 `template` is the number that `template()` gave last. Commands that take it can also answer
 `noTemplate`. While an update is being installed, every command that opens, changes, draws or saves
-answers `updating`; `template()`, `starters()` and `close_template` work as always.
+answers `updating`; `template()`, `starters()` and `close_template` work as always. Every command
+that uses a worker (`open_template`, `open_dropped`, `preview_template`, `preview_page`,
+`save_template`) can also answer `crashed`, which includes a worker that was ended at its deadline.
 
 | Command | Does | Answers |
 |---|---|---|
 | `new_template(starter?)` | Opens an empty template or a starter agreement, without a path. It counts as unsaved from the first change on | opened; unsaved, if the open thing is |
 | `starters()` | Lists the starter agreements | name, title and notice of each |
-| `open_template()` | Shows the open dialog and opens the file chosen | opened, cancelled, unsaved; problems; unreadable, too large, crashed |
+| `open_template()` | Shows the open dialog and opens the file chosen | opened, cancelled, unsaved; problems; unreadable, too large |
 | `open_dropped(token)` | As today, and now also for templates | as today, and problems |
 | `template()` | Gives the open template to the page, under a new number (§5.1) | number, name, content, the highest change number, unsaved or not, whether changes are missing; none, if none is open |
 | `template_changed(template, change)` | Tells the number of the page's last change (§5.1) | unsaved or not |
-| `preview_template(template, change, complete, content, values)` | §5.2 | the preview's number and its pages, with the problems of single values; or problems; or `superseded` |
+| `preview_template(template, change, complete, content, values)` | §5.2 | the preview's number and its pages, with the problems of single values; or the template's problems; or why it can't be drawn; or `superseded` |
 | `preview_page(preview, page, width)` | Draws a page, as `page_image` does | a PNG |
 | `save_template(template, change, content, elsewhere, replace)` | §5.4 | saved, with the name; cancelled; problems; the file has changed, or is gone; it is read-only; it is one of the app's own; a save is running; it can't be written |
 | `close_template(force)` | Closes, as `close_document` does: it ends the app if the person wanted that, and otherwise forgets that wish | closed; unsaved, without `force`; saving, also with it |
@@ -501,12 +533,12 @@ object it would find a function, or fail to be set.
 | Kind | What |
 |---|---|
 | Schema (Vitest) | Every file of `templates/`, the example, and a file with every node, mark and attribute goes through the editor and comes back with the same meaning, by the comparison of §4.1. That one is tested too: it finds each kind of difference, such as an attribute, a node, a mark or a setting that is missing or changed. A document with an attribute or a node that the schema doesn't know isn't opened. One file has empty `marks`, `attrs`, `content` and `footer` wherever the format allows them, and opens. One file has `null` in every optional attribute, and is edited inside its table: what isn't set isn't written, for `required` with each kind of spot. Blanks, a role and a spot called `constructor`. Marks on spots and line breaks aren't written. |
-| Editing (Vitest) | On the editor's state, without a browser: each command, typed `{{…}}`, new IDs for copied spots, deleting a used blank or role and undoing it, table widths, pasted HTML from a word processor made for the test, and what each paste says is lost. Each case of the table in §4.6, with and without widths and at 12 columns; a refused paste changes nothing. Cells beside other blocks, a selection across the edge of a table, 13 columns outside a table, a merged cell of enormous size, a paste while composing, plain text with tabs. A page break and a rule pasted into a cell are named, and blanks copied inside the editor give no false message. Undoing a paste right after typing leaves the typing. `dragstart` and `drop` are prevented. |
+| Editing (Vitest) | On the editor's state, without a browser: each command, typed `{{…}}`, new IDs for copied spots, deleting a used blank or role and undoing it, table widths, pasted HTML from a word processor made for the test, and what each paste says is lost. Each case of the table in §4.6, with and without widths and at 12 columns; a refused paste changes nothing. Cells beside other blocks, a selection across the edge of a table, 13 columns outside a table, a merged cell of enormous size, a paste while composing. 13 columns beside other blocks: refused outside a cell, paragraphs in one. Everything selected, with a table in it, is replaced; a cell with an aligned empty paragraph is empty; one with two empty paragraphs, with a line break or with a list whose item is empty isn't. All cells of a table selected and a paragraph pasted, and a selection from one cell into the next, are refused. Line breaks in `<pre>` and under `pre-wrap` stay line breaks. Tabs in plain text, in `<pre>` and in the editor's own HTML. Copied as plain text, a blank, each kind of spot and a line break read as §4.6 says. A page break and a rule pasted into a cell are named, and blanks copied inside the editor give no false message. Undoing a paste right after typing leaves the typing. `dragstart` and `drop` are prevented. |
 | Random edits (Vitest) | Seeded random commands on random documents. After each, the content keeps the rules that §4.5 names. Undoing everything, within the history's depth, gives the first document, by the comparison of §4.1, in which here a width in one cell of a column and in all of them are one. |
 | Both sides | The page's tests compare what the editor writes with files in a shared folder. A Rust test gives the same files to `parse`. So neither side can drift alone. |
 | Worker (Rust) | Both requests as processes, on good, refused and hostile files; values that break their rules, more than 100 of them, and with a default; limits passed by defaults alone; the empty template and each starter agreement; a preview that is ended for a newer one, followed by one that works |
-| App (Rust) | Opening either kind over the other, saving over a changed file, a failed save that leaves the old file, a change before, during and after a save, and closing at each of these moments; a page that is loaded again after a save, changes something and closes, which must ask; one that is loaded again while changes are missing, says so, and is saved after a save; the same with a field that was open and refused while the text went on; Escape and a save, after which nothing is unsaved; content that arrives late, calls of the page before, and calls for the template before after another was opened; a save that ends after the page was loaded again; an update; links, read-only files and the app's own files; the commands' three lists |
-| Panel and views (Vitest) | An open field: its first key is reported, and saving, closing, opening and an update take it over or, if it isn't allowed, stop or ask; a preview leaves it open and sends its content as incomplete. One that isn't allowed stays open while the text is changed; with another thing selected, a save is refused and leads back to it with its text. Text typed and deleted again in a field still counts as incomplete. A page that is loaded again reports its first change at once, with the number above the highest one, before it has sent any content. Escape, the same value and a deleted blank each close it as a change. The first change after each content is reported. The lock while something is opened, closed or installed; answers that come in another order than asked; each input kind, problems that lead to their place, keyboard use of the toolbar |
+| App (Rust) | Opening either kind over the other, saving over a changed file, a failed save that leaves the old file, a change before, during and after a save, and closing at each of these moments; a page that is loaded again after a save, changes something and closes, which must ask; one that is loaded again while changes are missing, says so, and is saved after a save; one that is loaded again with changes missing, sends a preview and is loaded once more, which still says so, also if a save that began before the loading, or between two loadings that each lost something, has ended meanwhile; the same with a field that was open and refused while the text went on; Escape and a save, after which nothing is unsaved; content that arrives late, calls of the page before, and calls for the template before after another was opened; a save that ends after the page was loaded again; an update; links, read-only files and the app's own files; the commands' three lists |
+| Panel and views (Vitest) | An open field: its first input is reported, also when no key was pressed (text pasted by the menu, dropped text), and saving, closing, opening and an update take it over or, if it isn't allowed, stop or ask; a preview leaves it open and sends its content as incomplete. Enter and leaving the field each take it over in one step; in the default of a `multiline` blank Enter makes a new line, and a default with line breaks comes back unchanged. One that isn't allowed stays open while the text is changed; with another thing selected, a save is refused and leads back to it with its text. Text typed and deleted again in a field still counts as incomplete. A page that is loaded again reports its first change at once, with the number above the highest one, before it has sent any content, and says that values of the form aren't kept. Typing in the form reports no change. Escape, the same value and a deleted blank each close it as a change. The first change after each content is reported. The lock while something is opened, closed or installed; answers that come in another order than asked; each input kind, problems that lead to their place, keyboard use of the toolbar |
 | Built app | The start test opens a starter agreement given as a path and waits for its first preview page, on the systems where it does so for a PDF |
 | By hand | Typing, input methods, pasting from a real word processor, and a screen reader, on Linux; the pull request says what was and wasn't tried |
 
