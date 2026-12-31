@@ -26,6 +26,10 @@ on:
       - crates/signxline-fonts/**
       - crates/signxline-pdf/**
       - crates/signxline-seal/**
+      - crates/signxline-templates/**
+      # The starter agreements are built into the app, the schema into signxline-templates.
+      - templates/**
+      - docs/template-format/**
 
 permissions:
   contents: read

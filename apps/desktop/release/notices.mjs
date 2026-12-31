@@ -51,7 +51,13 @@ const CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index";
 // The crates of this repository that the app uses by path. They are signxline itself, so
 // their texts are the repository's LICENSE and NOTICE. No other crate may come from
 // anywhere but crates.io.
-export const OWN_ENGINE = ["signxline-core", "signxline-fonts", "signxline-pdf", "signxline-seal"];
+export const OWN_ENGINE = [
+  "signxline-core",
+  "signxline-fonts",
+  "signxline-pdf",
+  "signxline-seal",
+  "signxline-templates",
+];
 // The files in `engine-texts` that a crate of the engine needs beside those two. The
 // fonts of signxline-fonts are under the SIL Open Font License.
 export const ENGINE_ADDITIONS = new Map([["signxline-fonts", ["OFL-1.1.txt"]]]);
@@ -549,12 +555,26 @@ function wrap(items) {
   return lines.join("\n");
 }
 
+// Breaks an entry of a list between its words, and indents what follows.
+function fold(entry) {
+  return entry
+    .split(" ")
+    .reduce((lines, word) => {
+      const longer = `${lines.at(-1)} ${word}`;
+      return lines.length > 0 && longer.length <= WIDTH
+        ? [...lines.slice(0, -1), longer]
+        : [...lines, lines.length > 0 ? `  ${word}` : word];
+    }, [])
+    .join("\n");
+}
+
 // By the numbers of the characters, which is the same on every computer.
 function compare(a, b) {
   return Number(a > b) - Number(a < b);
 }
 
 function introduce(rustVersion) {
+  const engine = `- ${OWN_ENGINE.slice(0, -1).join(", ")} and ${OWN_ENGINE.at(-1)}:`;
   return `Licences of the signxline desktop app
 
 signxline is licensed under the Apache License, Version 2.0. That is
@@ -568,7 +588,7 @@ The source code of each package is public, at this address with the
 name and the version from below:
 - packages marked with npm:
   https://www.npmjs.com/package/<name>/v/<version>
-- ${OWN_ENGINE.slice(0, -1).join(", ")} and ${OWN_ENGINE.at(-1)}:
+${fold(engine)}
   part of signxline, https://github.com/occupysaas/signxline
 - all others: https://crates.io/crates/<name>/<version>
 

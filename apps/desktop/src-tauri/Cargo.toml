@@ -28,11 +28,13 @@ same-file = "1"
 serde = { version = "1", features = ["derive"] }
 semver = "1"
 serde_json = "1"
-# The PDF engine and the seal of this repository, by path; the seal without its server parts.
+# The PDF engine, the seal and the templates of this repository, by path; the seal without its
+# server parts.
 signxline-core = { path = "../../../crates/signxline-core" }
 signxline-fonts = { path = "../../../crates/signxline-fonts" }
 signxline-pdf = { path = "../../../crates/signxline-pdf" }
 signxline-seal = { path = "../../../crates/signxline-seal", default-features = false }
+signxline-templates = { path = "../../../crates/signxline-templates" }
 tauri = { version = "2.13", features = [] }
 # Called from Rust only: the page has none of its permissions.
 tauri-plugin-dialog = "2.9"

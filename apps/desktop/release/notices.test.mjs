@@ -583,6 +583,7 @@ test("real_engine_texts_are_named", () => {
     "signxline-fonts",
     "signxline-pdf",
     "signxline-seal",
+    "signxline-templates",
   ]);
   const texts = join(RELEASE, "engine-texts");
   const files = [...ENGINE_ADDITIONS.values()].flat();
@@ -1130,7 +1131,8 @@ test("source_of_each_package_can_be_found", () => {
   assert.match(introduction, /\bnpm:\s+https:\/\/www\.npmjs\.com\/package\/<name>\/v\/<version>\n/);
   assert.match(introduction, /\ball others:\s+https:\/\/crates\.io\/crates\/<name>\/<version>\n/);
   // The crates of the engine are in this repository.
-  const own = "signxline-core, signxline-fonts, signxline-pdf and signxline-seal:";
+  const own =
+    "signxline-core, signxline-fonts, signxline-pdf, signxline-seal and\n  signxline-templates:";
   assert.ok(introduction.includes(`\n- ${own}\n  part of signxline, https://github.com/occupysaas/signxline\n`));
 });
 
