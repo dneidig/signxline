@@ -59,10 +59,13 @@ this plan's commit makes in the spec too.
   | `update` | 10 to 13 | 14 to 16 | 19 to 23 |
 
   So `package` and `update` are over it before this plan. The plan adds tests to `checks` and `unit`,
-  the build of one more crate to all four, and one start of the app to `package`. A split is
-  a change in `.github/` that isn't part of this plan. Whether it comes first is asked before Task
-  13, and the pull request gives the times before and after. If `checks` or `unit` comes close to 15
-  minutes, the work stops and that is asked too.
+  the build of one more crate to all four (since Task 1), and one start of the app to `package`.
+  CONTRIBUTING also says to split such a job, or to find out what makes it slow, *before* one adds to
+  it. This plan does neither first, which departs from that rule: a split is a change in `.github/`
+  that isn't part of this plan. The Director was asked before Task 2 and decided (2026-12-31) that the
+  work goes on. The pull request says so in plain words, gives the times before and after, and offers
+  the split, which is the maintainer's to decide. If `checks` or `unit` comes close to 15 minutes, the
+  work stops and the Director is asked again.
 - **On Linux:** as Plan 4.2. What only CI can show is the same too: the builds and the worker's
   limits on macOS and Windows.
 
@@ -213,9 +216,11 @@ this plan's commit makes in the spec too.
 `tests/security.rs`, `src/api.ts`.
 
 **State.** `document.rs` keeps the one lock. Its `State` gets `template: Option<OpenTemplate>`
-beside `open`. One function, `State::put(Thing)`, is the only place that sets either, and it clears
+beside `open`. One function, `State::put(Thing)`, is the only place that opens either, and it clears
 the other. It also clears `close_asked`, as opening a PDF does today: the wish was about the thing
-before. `is_unsaved`, `may_close`, `hold`, `close` and `ask_to_close` ask both.
+before. `close` doesn't go through it: it empties both itself and answers the wish that it takes, as
+today, or the app would never end after a "yes". `is_unsaved`, `may_close`, `hold`, `close` and
+`ask_to_close` ask both.
 
 `OpenTemplate` (in `template.rs`, without any I/O, so that its tests need none):
 
@@ -277,13 +282,15 @@ them that way, they stand in `commands.rs` itself.
 
 **Tests**
 
-- On `OpenTemplate` alone: `a_change_makes_it_unsaved`, `only_going_on_drops_the_wish_to_end` (with a new
-  number and with a known one, and not by `keep`),
-  `an_old_id_is_refused`, `loaded_again_goes_on_from_the_highest`,
-  `loaded_again_with_changes_missing` (also after a second loading). With `keep` and `saved`, in
-  Task 4: the same after a preview, and with a save that began before the first loading or between
+- On `OpenTemplate` alone: `a_change_makes_it_unsaved`, `an_old_id_is_refused`,
+  `loaded_again_goes_on_from_the_highest`, `loaded_again_with_changes_missing` (also after a second loading). With `keep` and `saved`, in
+  Task 4: the same after `keep`, and with a save that began before the first loading or between
   the two; `late_content_is_not_kept`, `a_save_clears_only_its_own_number`,
   `an_older_save_does_not_lower_the_number`.
+- On `Documents`, which has the wish: `only_going_on_drops_the_wish_to_end`: with `goesOn: true`, for a
+  new number and for a known one, and for neither with `goesOn: false`. Task 4 adds to it that `keep`
+  doesn't drop it.
+- `closing_a_template_ends_the_app_that_was_asked_to_end`: `close` with `force` answers the wish, once.
 - `one_thing_is_open`: a PDF over a template and the other way round, each unsaved and saved.
 - `opening_drops_the_wish_to_end`: with `new_template`, a template file and a PDF; closing the new
   one then doesn't end the app.
@@ -337,9 +344,9 @@ The answer is `{ kind: "saved", name, unsaved, isJson }`, `cancelled`, `changed`
 `readOnly`, or an error. `isJson` says whether the name ends in `.json` (§5.4).
 
 **Tests:** `saved_bytes_are_the_workers`; `a_save_writes_its_own_content` (with a newer one kept);
-`a_first_save_asks_once` (the dialog, for a name that is free and for one that is taken);
-`problems_write_nothing`; `a_failed_write_keeps_the_file`
-(a folder without write permission); `a_changed_file_is_asked_about`,
+`a_first_save_asks_once` (the dialog's stand-in is called once, for a name that is free and for one that is
+taken, and the answer is `saved`; that the system's own dialog asks about a taken name is tried by
+hand in Task 13); `problems_write_nothing`; `a_failed_write_keeps_the_file` (a folder without write permission); `a_changed_file_is_asked_about`,
 `a_missing_file_is_asked_about`, and with `replace` both are written; `a_read_only_file_is_kept`;
 `a_link_stays_a_link`; `rights_are_kept` (Unix); `own_files_are_never_written` (each of the six,
 there and not there, by a link, by another spelling of the folder);
@@ -419,8 +426,9 @@ their tests, and `src/template/samples/*.json`; create `src-tauri/tests/template
       gains the 14 packages of §2.1 and nothing else, each from registry.npmjs.org with its
       integrity hash. `make desktop-deny` passes with `npm-licences.mjs` unchanged. `make
       desktop-notices` sees only what the built page imports, which is none of them until Task 10. So
-      `npmPackages` of `notices.mjs` is called here with one module of each of the 14, and reports
-      no problem.
+      a one-off `node` call, for which no file is added, gives `npmPackages` of `notices.mjs` one
+      module of each of the 14. It reports no problem. The name, version and licence of
+      each go into the commit message.
 - [ ] **Tests:** each case of the row "Schema" in §7, by its name. `same.test.ts` has a table of
       pairs that must differ and one of pairs that must not. One test freezes `Object.prototype`,
       then loads the schema, reads `every-node.json`, runs a transaction and undoes it. It runs in a
@@ -525,7 +533,8 @@ that looks like `{{…}}`) and `Problems.vue` (only a plain list of the messages
   once if it is the first since `template()` answered or since content was sent. `sent()` gives the
   number for a preview or a save and makes the next change a first one.
 - A change is reported with `goesOn: true`. `isUnsaved()` asks with the last number and `goesOn:
-  false`.
+  false`. If that call fails, it counts as unsaved work, as `hasWork` does for a PDF. If it answers
+  `noTemplate`, it counts as that too, because the page shows a template that the app doesn't have.
 - `settled()`: every report has been answered. `isUnheard`: one failed. The next change after that
   is reported again, and a report or a save that is accepted with that number or a higher one ends
   it.
@@ -570,7 +579,8 @@ that looks like `{{…}}`) and `Problems.vue` (only a plain list of the messages
 (`role="toolbar"`, arrow keys, Home, End).
 
 **Tests:** `session.test.ts` has the cases of the row "Panel and views" in §7 that are about
-numbers, and answers in another order than asked, a report that fails and the change after it;
+numbers, and answers in another order than asked, a report that fails and the change after it, and
+`nobody knows counts as unsaved` (a call that fails, and `noTemplate`);
 `TemplateView.test.ts` the lock, each answer of a save, a save that fails while someone goes on
 typing, the keys; `App.test.ts` a template over a PDF and the other way round, closing the window
 with a change that is still being reported, a page loaded again, `beforeInstall`. The list of
@@ -672,8 +682,8 @@ there is no editor, `CHANGELOG.md` if it lists the desktop app.
   for `template ready`, on Linux, Windows and macOS as `openAtStart` does. Its test has a stand-in
   app that logs the line, one that doesn't, and one that logs `document ready` instead.
 - [ ] Build the package, run the three start tests, and try the app by hand as §7 says: typing, an
-  input method, pasting from LibreOffice, Orca. Note what was tried and what wasn't, for the pull
-  request.
+  input method, pasting from LibreOffice, Orca; and a first save over a name that is taken, where the
+  system's dialog has to ask. Note what was tried and what wasn't, for the pull request.
 - [ ] Go through "Done when" below and note for each point how it was shown.
 - [ ] Commit: `docs(desktop): the template editor`.
 
@@ -685,4 +695,5 @@ there is no editor, `CHANGELOG.md` if it lists the desktop app.
 3. All checks pass, and CI has run on the three systems. If it ran first in the pull request, that
    says so.
 4. The pull request names the packages and crates with licence and reason, the changed tests, the
-   open questions of §9, and what was tried by hand.
+   open questions of §9, what was tried by hand, and that no job was split before this plan added to
+   `package` and `update`, with their times before and after.
