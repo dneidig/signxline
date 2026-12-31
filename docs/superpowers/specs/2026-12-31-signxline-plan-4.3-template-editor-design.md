@@ -121,7 +121,7 @@ The window begins at 720 × 520 points, so nothing may need more.
 - Selecting a blank or a spot in the text shows its settings above the tabs. So do the current list
   (kind of number, start) and table (rows, columns, widths, header cells).
 - **Problems** are listed below the editor, each with a button that goes to its place (§5.3).
-- **Notice and sources** of an opened file are shown until dismissed, since both are for the person
+- **Notice and sources** of an opened file or starter agreement are shown until dismissed, since both are for the person
   who uses the template (Plan 2.2, D-0224).
 
 Everything works from the keyboard. The toolbar is one tab stop with arrow keys, and a blank or spot
@@ -164,7 +164,8 @@ rules. In addition:
   - neighbouring pieces of text with the same marks, and a single one; marks in any order.
 
   Any other difference is a defect of ours. The app then says that it can't open the file, and never
-  opens a part of it.
+  opens a part of it. Content that is unsaved, as after the page was loaded again, isn't dropped
+  for that: it can be saved as it is.
 
 ### 4.2 Blanks
 
@@ -307,7 +308,8 @@ doesn't ask about them. The tab says that its values are for the preview only an
   Numbers are typed into text fields too: in a field of the type `number`, the web view hides a text
   that is no number, and the page could neither keep nor show it.
 - It is taken over by Enter, when it is left, and before saving, closing, opening something else and
-  installing an update. The default of a `multiline` blank is the exception, as the one setting that
+  installing an update. When the person wants to end the app, it is taken over only after a "no" to
+  the question. Losing the focus to a question or to the lock (§5.1) isn't leaving it. The default of a `multiline` blank is the exception, as the one setting that
   can hold line breaks: it has a field of several lines, where Enter begins a new line, and it is
   taken over in the other ways.
 - If its text isn't allowed, it stays open with its message, and other changes go on. Then nothing
@@ -384,7 +386,10 @@ commands), never one that was used before. A call with an older one is refused. 
 sent for the template before, or by the page before, and that arrives late, can count for this one.
 A save that has begun still counts when it ends: its change number, path and digest are kept. The
 page asks for `template()` only when it is loaded and after an opening. Whether the template is
-unsaved, as before an update, it learns from `template_changed` with its last number.
+unsaved, as before an update, it learns from `template_changed` with its last number. That call says
+whether the person went on working (`goesOn`). Only then does the app forget that the person wanted
+to end it. Asking alone, or a preview that runs by itself, must not have that effect, or the app would
+stay open after "yes, end without saving".
 
 `may_close()` is `false` while a template is unsaved or being saved, and an update waits then, as in
 4.2 §8. As for documents, the app can't protect what is typed once an update is being installed,
@@ -398,7 +403,8 @@ Templates and values are never logged. Errors carry a kind, as in 4.2 §8 point 
 ### 5.2 The worker
 
 A template can come from a stranger, and Plan 2.2 §6 asks for a process with limits. So the app
-itself never parses one. The workers of 4.2 §5 get two more requests, with the same limits and a
+itself never parses one from outside. It reads only the titles and notices of the starter agreements
+built into it (§5.6). The workers of 4.2 §5 get two more requests, with the same limits and a
 deadline of 60 s each:
 
 | Request | Gets | Answers |
@@ -491,7 +497,7 @@ that uses a worker (`open_template`, `open_dropped`, `preview_template`, `previe
 | `open_template()` | Shows the open dialog and opens the file chosen | opened, cancelled, unsaved; problems; unreadable, too large |
 | `open_dropped(token)` | As today, and now also for templates | as today, and problems |
 | `template()` | Gives the open template to the page, under a new number (§5.1) | number, name, content, the highest change number, unsaved or not, whether changes are missing; none, if none is open |
-| `template_changed(template, change)` | Tells the number of the page's last change (§5.1) | unsaved or not |
+| `template_changed(template, change, goesOn)` | Tells the number of the page's last change, and whether the person went on working (§5.1) | unsaved or not |
 | `preview_template(template, change, complete, content, values)` | §5.2 | the preview's number and its pages, with the problems of single values; or the template's problems; or why it can't be drawn; or `superseded` |
 | `preview_page(preview, page, width)` | Draws a page, as `page_image` does | a PNG; nothing, for an older draft |
 | `save_template(template, change, content, elsewhere, replace)` | §5.4 | saved, with the name; cancelled; problems; the file has changed, or is gone; it is read-only; it is one of the app's own; a save is running; it can't be written |
@@ -535,7 +541,7 @@ object it would find a function, or fail to be set.
 | Kind | What |
 |---|---|
 | Schema (Vitest) | Every file of `templates/`, the example, and a file with every node, mark and attribute goes through the editor and comes back with the same meaning, by the comparison of §4.1. That one is tested too: it finds each kind of difference, such as an attribute, a node, a mark or a setting that is missing or changed. A document with an attribute or a node that the schema doesn't know isn't opened. One file has empty `marks`, `attrs`, `content` and `footer` wherever the format allows them, and opens. One file has `null` in every optional attribute, and is edited inside its table: what isn't set isn't written, for `required` with each kind of spot. Blanks, a role and a spot called `constructor`. Marks on spots and line breaks aren't written. |
-| Editing (Vitest) | On the editor's state, without a browser: each command, typed `{{…}}`, new IDs for copied spots, deleting a used blank or role and undoing it, table widths, pasted HTML from a word processor made for the test, and what each paste says is lost. Each case of the table in §4.6, with and without widths and at 12 columns; a refused paste changes nothing. Cells beside other blocks, a selection across the edge of a table, 13 columns outside a table, a merged cell of enormous size, a paste while composing. 13 columns beside other blocks: refused outside a cell, paragraphs in one. Everything selected, with a table in it, is replaced; a cell with an aligned empty paragraph is empty; one with two empty paragraphs, with a line break or with a list whose item is empty isn't. All cells of a table selected and a paragraph pasted, and a selection from one cell into the next, are refused. Line breaks in `<pre>` and under `pre-wrap` stay line breaks. Tabs in plain text, in `<pre>` and in the editor's own HTML. Copied as plain text, a blank, each kind of spot and a line break read as §4.6 says. A page break and a rule pasted into a cell are named, and blanks copied inside the editor give no false message. Undoing a paste right after typing leaves the typing. `dragstart` and `drop` are prevented. |
+| Editing (Vitest) | On the editor's state, without a browser: each command, typed `{{…}}`, new IDs for copied spots, deleting a used blank or role and undoing it, table widths, pasted HTML from a word processor made for the test, and what each paste says is lost. Each case of the table in §4.6, with and without widths and at 12 columns; a refused paste changes nothing. Cells beside other blocks, a selection across the edge of a table, 13 columns outside a table, a merged cell of enormous size, a paste while composing. A blank or a role from another file, which this template lacks, is refused by name. 13 columns beside other blocks: refused outside a cell, paragraphs in one. Everything selected, with a table in it, is replaced; a cell with an aligned empty paragraph is empty; one with two empty paragraphs, with a line break or with a list whose item is empty isn't. All cells of a table selected and a paragraph pasted, and a selection from one cell into the next, are refused. Line breaks in `<pre>` and under `pre-wrap` stay line breaks. Tabs in plain text, in `<pre>` and in the editor's own HTML. Copied as plain text, a blank, each kind of spot and a line break read as §4.6 says. A page break and a rule pasted into a cell are named, and blanks copied inside the editor give no false message. Undoing a paste right after typing leaves the typing. `dragstart` and `drop` are prevented. |
 | Random edits (Vitest) | Seeded random commands on random documents. After each, the content keeps the rules that §4.5 names. Undoing everything, within the history's depth, gives the first document, by the comparison of §4.1, in which here a width in one cell of a column and in all of them are one. |
 | Both sides | The page's tests compare what the editor writes with files in a shared folder. A Rust test gives the same files to `parse`. So neither side can drift alone. |
 | Worker (Rust) | Both requests as processes, on good, refused and hostile files; values that break their rules, more than 100 of them, and with a default; limits passed by defaults alone; the empty template and each starter agreement; a preview that is ended for a newer one, followed by one that works |
