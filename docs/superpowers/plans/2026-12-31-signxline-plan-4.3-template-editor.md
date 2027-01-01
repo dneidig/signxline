@@ -207,10 +207,13 @@ this plan's commit makes in the spec too.
   template of more than 500 pages.
 - `the_longest_draft_is_drawn`: 500 pages.
 - `hostile_files_end_the_worker_only`: nesting of 100,000 arrays, 2 MiB of digits, bytes that aren't
-  UTF-8. Each is one certain problem, and the next call works. No template was found that ends a
-  worker within its limits. The slowest one tried, 1.8 MB of letters with combining accents, took 20
-  of the 60 seconds in a release build on the developer's computer, so a much slower one can get
-  `crashed` for it. 1.7 MB of plain text took 3 seconds.
+  UTF-8. Each is one certain problem, and the next call works. Two long drafts were timed, in a
+  release build on the developer's computer: 1.8 MB of letters with combining accents took 20 of the
+  60 seconds, and 1.7 MB of plain text took 3. So a much slower computer can get `crashed` for the
+  first. Neither had a table, a list, spots or many blanks in use. No draft with those was timed: a
+  large table, many small paragraphs and 500 used blanks each passed a limit of the format and ended
+  as problems. So a slower template than these two may exist. The deadline ends its worker, and the
+  next call works.
 - In `template_problems.rs`: `hidden_characters_are_not_plain`, `the_name_of_a_value_is_cut`,
   `the_page_gets_these_forms`, `every_kind_of_problem_is_known`.
 - `replies_that_lie_are_refused`: each rule of `is_sound` broken once. `debug_shows_sizes_only`.
