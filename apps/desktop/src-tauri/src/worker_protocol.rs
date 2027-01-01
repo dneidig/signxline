@@ -470,8 +470,8 @@ impl Reply {
     /// index, page or place from it that isn't there, no file that doesn't
     /// begin like a PDF, and no image that doesn't begin like a PNG of the
     /// width asked for. The same goes for a template: the app takes no text that
-    /// is longer than the crate's or the format's, and none with a control
-    /// character.
+    /// is longer than the crate's or the format's, none with a hidden character,
+    /// and no kind of problem that the crate doesn't have.
     pub fn is_sound(&self, request: &Request, bytes: &[Vec<u8>]) -> bool {
         let first = bytes.first();
         let file = first.filter(|file| file.starts_with(PDF_HEADER));
@@ -1290,31 +1290,53 @@ mod tests {
         let pointer = |name: String| problem(Place::Pointer(name));
         let variable = |name: String| problem(Place::Variable(name));
 
-        // Each text has a longest length, in characters, and no control character.
-        let with_code = |code: String| PlacedProblem {
-            code,
-            ..problem(Place::None)
-        };
+        // Each text has a longest length, in characters, and no hidden character.
+        // A pointer begins with a slash, which counts too.
+        let below = |name: String| pointer(format!("/{name}"));
         let with_text = |text: String| PlacedProblem {
             text,
             ..problem(Place::None)
         };
-        let texts: [(&dyn Fn(String) -> PlacedProblem, usize); 4] = [
-            (&pointer, 1000),
-            (&variable, 1000),
-            (&with_code, 50),
-            (&with_text, 1000),
-        ];
+        let texts: [(&dyn Fn(String) -> PlacedProblem, usize); 3] =
+            [(&below, 999), (&variable, 1000), (&with_text, 1000)];
         for (at, (make, longest)) in texts.into_iter().enumerate() {
             for (text, expected) in [
                 ("\u{e9}".repeat(longest), true),
                 ("x".repeat(longest + 1), false),
                 ("a\nb".into(), false),
                 ("a\u{7f}".into(), false),
+                ("a\u{202e}b".into(), false),
             ] {
                 let reply = Reply::Problems(list(&make(text), 1));
                 assert_eq!(reply.is_sound(&PREVIEW, &[]), expected, "text {at}");
             }
+        }
+        for name in ["", "title", "title/"] {
+            let reply = Reply::Problems(list(&pointer(name.into()), 1));
+            assert!(!reply.is_sound(&PREVIEW, &[]), "{name:?}");
+        }
+
+        // The code is one of the crate's.
+        for (code, expected) in [
+            ("invalid", true),
+            ("unknown", true),
+            ("duplicate", true),
+            ("limit", true),
+            ("reference", true),
+            ("newer", true),
+            ("missing", true),
+            ("", false),
+            ("Invalid", false),
+            ("invalid ", false),
+            ("invalid\n", false),
+            ("other", false),
+        ] {
+            let coded = PlacedProblem {
+                code: code.into(),
+                ..problem(Place::None)
+            };
+            let reply = Reply::Problems(list(&coded, 1));
+            assert_eq!(reply.is_sound(&PREVIEW, &[]), expected, "{code:?}");
         }
 
         // One problem to 100 of them.
@@ -1394,6 +1416,7 @@ mod tests {
             ("\u{e9}".repeat(200), true),
             ("x".repeat(201), false),
             ("a\nb".into(), false),
+            ("a\u{2066}b".into(), false),
         ] {
             let found = is_sound(&title, &[b"{}".to_vec()]);
             assert_eq!(found, expected, "{} bytes", title.len());
@@ -1418,6 +1441,7 @@ mod tests {
         }
         assert!(is_sound(Undrawable::Character('\u{4e2d}')));
         assert!(!is_sound(Undrawable::Character('\n')));
+        assert!(!is_sound(Undrawable::Character('\u{202e}')));
         for reason in [Undrawable::NoRoom, Undrawable::Pages, Undrawable::Writer] {
             assert!(is_sound(reason));
         }

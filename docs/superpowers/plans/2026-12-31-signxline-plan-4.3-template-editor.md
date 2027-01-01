@@ -59,13 +59,14 @@ this plan's commit makes in the spec too.
   | `update` | 10 to 13 | 14 to 16 | 19 to 23 |
 
   So `package` and `update` are over it before this plan. The plan adds tests to `checks` and `unit`,
-  the build of one more crate to all four (since Task 1), and one start of the app to `package`.
-  CONTRIBUTING also says to split such a job, or to find out what makes it slow, *before* one adds to
-  it. This plan does neither first, which departs from that rule: a split is a change in `.github/`
-  that isn't part of this plan. The Director was asked before Task 2 and decided (2026-12-31) that the
-  work goes on. The pull request says so in plain words, gives the times before and after, and offers
-  the split, which is the maintainer's to decide. If `checks` or `unit` comes close to 15 minutes, the
-  work stops and the Director is asked again.
+  the build of one more crate to all four (since Task 1), its own code and 14 npm packages to what
+  `package` and `update` build, and one start of the app to `package`. CONTRIBUTING also says to
+  split such a job, or to find out what makes it slow, *before* one adds to it. This plan does
+  neither first, which departs from that rule: a split is a change in `.github/` that isn't part of
+  this plan. The Director was asked before Task 2 and again before Task 3, and decided (2026-12-31)
+  that the work goes on with all of this. The pull request says so in plain words, gives the times
+  before and after, and offers the split, which is the maintainer's to decide. If `checks` or `unit`
+  comes close to 15 minutes, the work stops and the Director is asked again.
 - **On Linux:** as Plan 4.2. What only CI can show is the same too: the builds and the worker's
   limits on macOS and Windows.
 
@@ -83,7 +84,8 @@ this plan's commit makes in the spec too.
 - No log line or error report holds anything of a template, a value or a path. `Debug` of every type
   that holds one shows sizes only. The errors of the commands are `NameOnly`.
 - All text for users is in `src/strings.ts`. A message of the crate (`Problem.text`) is shown as
-  text, never as HTML.
+  text, never as HTML. One more sentence comes from the worker in the same field: "The saved file
+  would exceed 2 MiB.", for which the crate has none.
 - What has an ID as its key is a `Map` in TypeScript (§6), never a plain object.
 - The folders of the editor (`src/template/`, `clipboard/`, `panel/`, `preview/`, `problems/`)
   import nothing of Tauri; only `api.ts` does. No `<style scoped>`: a rule begins with the class of
@@ -158,14 +160,20 @@ this plan's commit makes in the spec too.
   String, text: String }`, `Place`: `Pointer(String)`, `Variable(String)`, `None`.
 - `Undrawable`: `Spot(String)`, `Character(char)`, `NoRoom`, `Pages`, `Writer`. The text of
   `RenderError::Pdf` is dropped. The sentences for these are the page's own.
+- The page gets these types as serde writes them, without a second set of types. A `Place` is
+  `{ "pointer": "/title" }`, `{ "variable": "name" }` or `"none"`. An `Undrawable` is
+  `{ "spot": "sign_client" }`, `{ "character": "x" }`, `"no_room"`, `"pages"` or `"writer"`. A
+  `ProblemList` is `{ "first": […], "more": 0 }`. `the_page_gets_these_forms` holds them fast.
 - `answers`: `Template` answers a check, `Draft` and `Undrawable` a preview, `Problems` both.
 - `is_sound`, since a template may have taken its worker over: at most 100 problems, and at least
-  one in `Reply::Problems`; a place of at most 1,000 characters, a code of at most 50, a text of at
-  most 1,000, none with a control character; a problem in `Draft.values` has the place `Variable`;
-  one in `Reply::Problems` may have it if the request was a preview, and not if it was a check;
-  `Draft` has 1 to 500 pages with finite sizes above 0, and a frame that begins like a PDF; the
-  frame of `Template` is UTF-8 of at most 2 MiB, and its title has at most 200 characters and no
-  control character; `Undrawable::Spot` is an ID.
+  one in `Reply::Problems`; a place of at most 1,000 characters, which begins with `/` if it is a
+  pointer, one of the crate's seven codes, a text of at most 1,000 characters, none with a control
+  character or one of those for lines and directions that the crate refuses (U+2028 to U+202E,
+  U+2066 to U+2069); a problem in `Draft.values` has the place `Variable`; one in `Reply::Problems`
+  may have it if the request was a preview, and not if it was a check; `Draft` has 1 to 500 pages
+  with finite sizes above 0, and a frame that begins like a PDF; the frame of `Template` is UTF-8 of
+  at most 2 MiB, and its title has at most 200 characters and none of those either;
+  `Undrawable::Spot` is an ID, and `Undrawable::Character` is none of those characters.
 - `Deadline::Template` with 60 s, in `Deadlines`, `APP`, `all` and `of`.
 
 **The worker**
@@ -177,10 +185,10 @@ this plan's commit makes in the spec too.
   problem with the code `limit`, whatever it names (`charge` names the blank at which the total was
   passed), one that names no given value, or a sixth try that fails, ends the request with
   `Problems`. Then `render_draft` with the bundled fonts, and the page sizes by `signxline-pdf`.
-- `to_place`: a string that begins with `/` is a pointer; in a value's problem the place is a
+- `Place::new`: a string that begins with `/` is a pointer; in a value's problem the place is a
   variable's ID; an empty one is none. A pointer can hold a key of the file, which may be very long
-  or have control characters. It is cut to its last parent that `is_sound` accepts, so that the
-  person sees the problem and not `crashed`.
+  or have hidden characters. It is cut to its last parent that `is_sound` accepts, so that the
+  person sees the problem and not `crashed`. The name of a value that isn't declared is cut too.
 
 **Tests** (`template_requests.rs` and `worker_protocol.rs`; as processes, like those of 4.2)
 
@@ -197,8 +205,14 @@ this plan's commit makes in the spec too.
   with a bad date beside it, which is listed too).
 - `what_cannot_be_drawn_is_said`: a spot wider than its cell, a character that no font has, a
   template of more than 500 pages.
+- `the_longest_draft_is_drawn`: 500 pages.
 - `hostile_files_end_the_worker_only`: nesting of 100,000 arrays, 2 MiB of digits, bytes that aren't
-  UTF-8. Each answers with problems or `Crashed`, and the next call works.
+  UTF-8. Each is one certain problem, and the next call works. No template was found that ends a
+  worker within its limits. The slowest one tried, 1.8 MB of letters with combining accents, took 20
+  of the 60 seconds in a release build on the developer's computer, so a much slower one can get
+  `crashed` for it. 1.7 MB of plain text took 3 seconds.
+- In `template_problems.rs`: `hidden_characters_are_not_plain`, `the_name_of_a_value_is_cut`,
+  `the_page_gets_these_forms`, `every_kind_of_problem_is_known`.
 - `replies_that_lie_are_refused`: each rule of `is_sound` broken once. `debug_shows_sizes_only`.
 - `template_replies_answer_their_requests`: a table of its own, since one reply answers two requests
   here: both new requests with every reply, old and new, and every old request with the new replies.
@@ -257,11 +271,15 @@ longer file is `TooLarge`. The digest (Task 4) is of the bytes read, the content
 `highest`, `saved` and `content_change` begin at 0.
 
 **Answers and errors.** `OpenOutcome` gets `Problems { first, more }` (it is no longer `Copy`, and
-`Debug` shows how many there are), so `open_dropped` keeps its types, and the tests of `arrivals.rs`
-stay. The errors of opening are those of `DocumentError`. The commands that take a template's number
-answer `{ kind: "noTemplate" }` as an outcome and not as an error: `assert_allowed` in `security.rs`
-calls every command and expects an answer. `TemplateError`, tagged by `kind`, has `updating`,
-`tooLarge`, `crashed`, `refused`.
+`Debug` shows how many there are), the two fields of a `ProblemList` beside `kind`, with each place
+in the form that Task 2 gives, and `api.ts` declares them so. The four outcomes of today stay the
+texts that they are, `"opened"` and so on: many existing assertions compare them. Only the new one
+is an object, by a small struct of its own in a variant with `#[serde(untagged)]`, which stands
+last. With that, `open_dropped` keeps its types, and the tests of `arrivals.rs` stay. The errors of
+opening are those of `DocumentError`. The commands that take a template's number answer `{ kind:
+"noTemplate" }` as an outcome and not as an error: `assert_allowed` in `security.rs` calls every
+command and expects an answer. `TemplateError`, tagged by `kind`, has `updating`, `tooLarge`,
+`crashed`, `refused`.
 
 The commands are registered as `commands::…`, which `capability_is_exactly_the_commands` asks for,
 by `pub(crate) use crate::template_commands::*;` in `commands.rs`. Should Tauri's macro not find
@@ -378,7 +396,8 @@ counts, with an ID from before); `names_are_cleaned` (a table); `a_name_without_
 - `values` comes as `serde_json::Value` and is read by hand, since Tauri's own error would quote it.
   Not an object of strings, a value over 10,000 characters or more than 1 MiB together: `refused`.
 - The answer: `{ kind: "drawn", preview, pages, values: { first, more } }`, `{ kind: "problems",
-  first, more }`, `{ kind: "undrawable", … }` `{ kind: "superseded" }` or `{ kind: "noTemplate" }`.
+  first, more }`, `{ kind: "undrawable", reason }` with an `Undrawable` in the form that Task 2
+  gives, `{ kind: "superseded" }` or `{ kind: "noTemplate" }`.
   The first `drawn` logs `template ready`, once per start: at the size in which the window begins,
   the preview isn't shown, so no page image is asked for.
 - `preview_page(preview, page, width)`: as `page_image`, from the last draft, and in the same queue
@@ -653,9 +672,10 @@ an empty image is ignored; another draft is drawn in place of the old one, which
   a list with an empty entry; the values in a `Map` that outlives a deleted blank; renaming copies.
   Its inputs are never open fields and call no `change()`. At most 10,000 characters each and 1 MiB
   together.
-- `places.ts`: pointer → position by child numbers, or → a panel's field; a spot's ID → its node; a
-  character → its first place in the text, the settings, the values. The document that was sent is
-  kept with the steps since, so positions are mapped.
+- `places.ts` reads `Place` and `Undrawable` in the forms of Task 2: pointer → position by child
+  numbers, or → a panel's field; a spot's ID → its node; a character → its first place in the text,
+  the settings, the values. The document that was sent is kept with the steps since, so positions
+  are mapped.
 - `hints.ts`: text like `{{…}}` with a button that makes it a blank or spot, an unused blank, a role
   without a signature.
 

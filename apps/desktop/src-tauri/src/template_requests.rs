@@ -341,6 +341,8 @@ mod tests {
         let undeclared = template(json!([]), paragraph(vec![blank("nobody")]));
         let mut control = empty();
         control["page"]["a\u{1}b"] = json!(0);
+        let mut turned = empty();
+        turned["page"]["a\u{202e}b"] = json!(0);
         // A key that is too long is cut away with its slash: what is left is
         // the page's settings, or the whole file.
         let long = "x".repeat(1_000_000);
@@ -367,6 +369,7 @@ mod tests {
             ),
             (format!(r#"{{"{long}":0}}"#), Place::None, "unknown"),
             (control.to_string(), pointer("/page"), "unknown"),
+            (turned.to_string(), pointer("/page"), "unknown"),
         ] {
             let file = file.into_bytes();
             let expected = [(place, code)];
@@ -547,6 +550,17 @@ mod tests {
         }
     }
 
+    /// The worker ends if the PDF engine can't open what was drawn.
+    #[tokio::test]
+    async fn the_longest_draft_is_drawn() {
+        // 499 breaks make 500 pages.
+        let mut content = vec![json!({ "type": "pageBreak" }); 499];
+        content.push(json!({ "type": "paragraph" }));
+        let source = template(json!([]), Value::Array(content));
+        let found = drawn(&source, &json!({})).await;
+        assert!(found.pages == vec![LETTER; 500], "{}", found.pages.len());
+    }
+
     #[tokio::test]
     async fn what_cannot_be_drawn_is_said() {
         // A twelfth of the page is narrower than a signature.
@@ -582,23 +596,32 @@ mod tests {
 
     // ------------------------------------------------------------- hostile
 
+    /// None of these even does that: the crate stops at the 33rd array, and
+    /// takes the other two for no JSON.
     #[tokio::test]
     async fn hostile_files_end_the_worker_only() {
         let workers = workers();
-        for (name, file) in [
-            ("nesting", "[".repeat(100_000).into_bytes()),
-            ("digits", vec![b'1'; 2 << 20]),
-            ("no UTF-8", b"{\"title\":\"\xFF\xFE\"}".to_vec()),
+        let invalid = (Place::None, "invalid");
+        for (name, file, expected) in [
+            (
+                "nesting",
+                "[".repeat(100_000).into_bytes(),
+                (pointer(&"/0".repeat(32)), "limit"),
+            ),
+            ("digits", vec![b'1'; 2 << 20], invalid.clone()),
+            ("no UTF-8", b"{\"title\":\"\xFF\xFE\"}".to_vec(), invalid),
         ] {
             for request in [Request::TemplateCheck, PREVIEW] {
                 let mut frames = vec![file.clone()];
                 if request.frames() == 2 {
                     frames.push(b"{}".to_vec());
                 }
-                match workers.call(request, frames, Deadline::Template).await {
-                    Ok(answer) => drop(problems(answer)),
-                    Err(failure) => assert_eq!(failure, WorkerFailure::Crashed, "{name}"),
-                }
+                let answer = workers.call(request, frames, Deadline::Template).await;
+                let found = problems(answer.unwrap());
+                let expected = std::slice::from_ref(&expected);
+                assert!(listed(&found) == expected, "{name}: {found:?}");
+                assert_eq!(found.more, 0, "{name}");
+
                 let next = vec![empty().to_string().into_bytes()];
                 let next = workers.call(Request::TemplateCheck, next, Deadline::Template);
                 let reply = next.await.unwrap().reply;

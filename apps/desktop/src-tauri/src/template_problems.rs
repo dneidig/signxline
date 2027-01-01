@@ -8,7 +8,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use signxline_templates::{Problem, RenderError};
+use signxline_templates::{Code, Problem, RenderError};
 
 /// The most problems in a list. The others are only counted.
 pub(crate) const MAX_PROBLEMS: usize = 100;
@@ -16,8 +16,16 @@ pub(crate) const MAX_PROBLEMS: usize = 100;
 /// The longest place, in characters.
 const MAX_PLACE: usize = 1000;
 
-/// The longest code, in characters.
-const MAX_CODE: usize = 50;
+/// The crate's kinds of problems.
+const CODES: [Code; 7] = [
+    Code::Invalid,
+    Code::Unknown,
+    Code::Duplicate,
+    Code::Limit,
+    Code::Reference,
+    Code::Newer,
+    Code::Missing,
+];
 
 /// The longest text of a problem, in characters.
 const MAX_TEXT: usize = 1000;
@@ -25,10 +33,17 @@ const MAX_TEXT: usize = 1000;
 /// The longest ID that the format allows.
 const MAX_ID: usize = 64;
 
-/// Whether a text has at most this many characters, and no control character.
+/// Whether a character can change how the text around it is shown: a control
+/// character, or one of those for lines and directions that the format refuses
+/// too.
+fn is_hidden(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether a text has at most this many characters, and none that is hidden.
 /// It looks at no more of the text than that.
 pub(crate) fn is_plain(text: &str, most: usize) -> bool {
-    text.chars().nth(most).is_none() && !text.chars().any(char::is_control)
+    text.chars().nth(most).is_none() && !text.chars().any(is_hidden)
 }
 
 /// Whether this is an ID as the format has them.
@@ -79,7 +94,7 @@ impl Place {
     }
 
     /// A pointer can hold a key of the file, which may be very long or have
-    /// control characters. It is cut to its last parent that the app accepts, so
+    /// hidden characters. It is cut to its last parent that the app accepts, so
     /// that the person sees the problem and not that the worker crashed.
     fn pointer(mut name: &str) -> Place {
         while !is_plain(name, MAX_PLACE) {
@@ -96,13 +111,14 @@ impl Place {
     /// template doesn't declare can be anything else, and it is cut for the same
     /// reason.
     fn variable(name: &str) -> Place {
-        let plain = name.chars().filter(|character| !character.is_control());
+        let plain = name.chars().filter(|character| !is_hidden(*character));
         Place::Variable(plain.take(MAX_PLACE).collect())
     }
 
     fn is_sound(&self) -> bool {
         match self {
-            Place::Pointer(name) | Place::Variable(name) => is_plain(name, MAX_PLACE),
+            Place::Pointer(name) => name.starts_with('/') && is_plain(name, MAX_PLACE),
+            Place::Variable(name) => is_plain(name, MAX_PLACE),
             Place::None => true,
         }
     }
@@ -141,7 +157,8 @@ impl PlacedProblem {
     }
 
     fn is_sound(&self) -> bool {
-        self.place.is_sound() && is_plain(&self.code, MAX_CODE) && is_plain(&self.text, MAX_TEXT)
+        let is_known = CODES.iter().any(|code| code.as_str() == self.code);
+        self.place.is_sound() && is_known && is_plain(&self.text, MAX_TEXT)
     }
 }
 
@@ -232,13 +249,122 @@ impl From<RenderError> for Undrawable {
 }
 
 impl Undrawable {
-    /// Whether the app takes this. No text that the format allows has a control
+    /// Whether the app takes this. No text that the format allows has a hidden
     /// character, so none can be missing.
     pub(crate) fn is_sound(&self) -> bool {
         match self {
             Undrawable::Spot(id) => is_id(id),
-            Undrawable::Character(character) => !character.is_control(),
+            Undrawable::Character(character) => !is_hidden(*character),
             Undrawable::NoRoom | Undrawable::Pages | Undrawable::Writer => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+    use serde_json::{Value, json};
+    use signxline_templates::{Code, Problem};
+
+    use super::{CODES, Place, PlacedProblem, ProblemList, Undrawable, is_plain};
+
+    fn json_of(value: impl Serialize) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    #[test]
+    fn hidden_characters_are_not_plain() {
+        for (character, expected) in [
+            ('\u{2027}', true),
+            ('\u{2028}', false),
+            ('\u{202e}', false),
+            ('\u{202f}', true),
+            ('\u{2065}', true),
+            ('\u{2066}', false),
+            ('\u{2069}', false),
+            ('\u{206a}', true),
+            ('\u{7f}', false),
+            // Words in Persian and Hindi need this one.
+            ('\u{200c}', true),
+        ] {
+            let text = format!("a{character}b");
+            assert_eq!(is_plain(&text, 3), expected, "{character:?}");
+        }
+    }
+
+    /// A new kind in the crate doesn't compile here. That is the reminder to put
+    /// it into the list too, which the test itself can't tell.
+    #[test]
+    fn every_kind_of_problem_is_known() {
+        let number = |code: Code| match code {
+            Code::Invalid => 0,
+            Code::Unknown => 1,
+            Code::Duplicate => 2,
+            Code::Limit => 3,
+            Code::Reference => 4,
+            Code::Newer => 5,
+            Code::Missing => 6,
+        };
+        assert_eq!(CODES.map(number), [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// The name of a value that the template doesn't declare can be any text.
+    #[test]
+    fn the_name_of_a_value_is_cut() {
+        let long = "\u{e9}".repeat(1001);
+        for (name, expected) in [
+            ("name", "name"),
+            ("/name", "/name"),
+            ("", ""),
+            ("a\nb\u{202e}c\u{2069}", "abc"),
+            (&long, &long[..2000]),
+            (&format!("\n{long}"), &long[..2000]),
+        ] {
+            let problem = Problem {
+                place: name.to_owned(),
+                code: Code::Unknown,
+                text: "This variable is not declared.".to_owned(),
+            };
+            let placed = PlacedProblem::new(&problem, true);
+            assert!(placed.place == Place::Variable(expected.to_owned()));
+            assert!(placed.is_sound());
+        }
+    }
+
+    /// The page gets these, so `api.ts` has to declare the same forms.
+    #[test]
+    fn the_page_gets_these_forms() {
+        let problem = |place| PlacedProblem {
+            place,
+            code: "invalid".to_owned(),
+            text: "A sentence.".to_owned(),
+        };
+        let list = ProblemList {
+            first: vec![
+                problem(Place::Pointer("/title".to_owned())),
+                problem(Place::Variable("name".to_owned())),
+                problem(Place::None),
+            ],
+            more: 2,
+        };
+        let expected = json!({
+            "first": [
+                { "place": { "pointer": "/title" }, "code": "invalid", "text": "A sentence." },
+                { "place": { "variable": "name" }, "code": "invalid", "text": "A sentence." },
+                { "place": "none", "code": "invalid", "text": "A sentence." },
+            ],
+            "more": 2,
+        });
+        assert_eq!(json_of(list), expected);
+
+        for (reason, expected) in [
+            (Undrawable::Spot("s".to_owned()), json!({ "spot": "s" })),
+            (Undrawable::Character('x'), json!({ "character": "x" })),
+            (Undrawable::NoRoom, json!("no_room")),
+            (Undrawable::Pages, json!("pages")),
+            (Undrawable::Writer, json!("writer")),
+        ] {
+            assert_eq!(json_of(reason), expected);
         }
     }
 }
