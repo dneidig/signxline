@@ -69,9 +69,9 @@ pub use connect::{
 };
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, Delivery, DisclosureRow, DocumentReflow, DocumentRow,
-    EnvelopeFilter, EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Phone, PhoneCheck, Purge,
-    RecipientRow, ReflowKind, ReflowSettings, SourceDocument, StoredReflow, TemplateFilter,
-    TemplateOrder, TemplateRow, Viewer,
+    EnvelopeFilter, EnvelopeKind, EnvelopeOrder, EnvelopeRow, GroupPlace, Host, Person, Phone,
+    PhoneCheck, Purge, RecipientRow, ReflowKind, ReflowSettings, SenderFilter, SourceDocument,
+    StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -98,7 +98,7 @@ pub use tabs::{
 pub trait Store: Send + Sync {
     /// Open envelopes with all recipients done acting and no live completion job.
     async fn completable(&self, limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError> {
-        self.begin().await?.completion_candidates(limit).await
+        self.begin_read().await?.completion_candidates(limit).await
     }
 
     fn driver(&self) -> Driver;
@@ -126,6 +126,15 @@ pub trait Store: Send + Sync {
     }
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError>;
+
+    /// A transaction that only reads: a statement in it that writes fails at
+    /// once, and so do row locks (`FOR UPDATE`) on PostgreSQL. On SQLite it
+    /// doesn't wait for the write lock or for this process's writers: it reads
+    /// beside a writer, as the database was at its first read. Use it where
+    /// nothing is written; a method that may write needs [`begin`](Self::begin).
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        self.begin().await
+    }
 
     async fn ping(&self) -> Result<(), StoreError>;
 
@@ -318,7 +327,13 @@ pub trait Tx:
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
-    /// The same, and nobody disables it before the end of the transaction.
+    /// The account's keys that an app without a secret can log in with: not
+    /// disabled, and without a client secret. The oldest first.
+    async fn public_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError>;
+    /// [`get_integration_key`](Self::get_integration_key), and nobody disables it before the end of the transaction.
     async fn hold_integration_key(
         &mut self,
         key: IntegrationKeyId,
@@ -998,7 +1013,7 @@ pub trait Tx:
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
-    /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
+    /// (see [`EnvelopeFilter`]), in its order, then by ID, from
     /// `filter.start`, at most `filter.count` of them; and how many match in
     /// all, `start` and `count` aside. The account, viewer and every filter
     /// are in the statement's `WHERE`, each value a bound parameter.

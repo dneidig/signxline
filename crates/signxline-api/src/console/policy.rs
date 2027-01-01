@@ -38,6 +38,7 @@ impl Entry {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Members(super::members::Action),
     Brands(super::brands::Action),
     Upload(Option<EnvelopeId>),
     Create,
@@ -52,6 +53,7 @@ pub(super) enum Operation {
     Pages(super::read::Id),
     Image(super::read::Id),
     Session,
+    Desktop,
     List,
     Folders,
     Logout,
@@ -65,7 +67,7 @@ impl Operation {
         use crate::access::Need;
         use signxline_core::rights::Right;
         match self {
-            Self::Brands(_) => Need::Right(Right::Admin),
+            Self::Members(_) | Self::Brands(_) => Need::Right(Right::Admin),
             Self::Upload(_) => Need::Right(Right::Upload),
             Self::Create
             | Self::Save(_)
@@ -81,6 +83,7 @@ impl Operation {
             | Self::Pages(_)
             | Self::Image(_)
             | Self::Session
+            | Self::Desktop
             | Self::List
             | Self::Folders
             | Self::Logout
@@ -97,6 +100,7 @@ impl Operation {
     }
     pub fn writes(self) -> bool {
         match self {
+            Self::Members(action) => action.writes(),
             Self::Brands(action) => action.writes(),
             Self::Upload(_)
             | Self::Create
@@ -115,6 +119,7 @@ impl Operation {
             | Self::Pages(_)
             | Self::Image(_)
             | Self::Session
+            | Self::Desktop
             | Self::List
             | Self::Folders => false,
         }
@@ -122,11 +127,13 @@ impl Operation {
 
     pub fn records_success(self) -> bool {
         // A review needs the same proof of origin as a write, but writes nothing.
-        self.writes() && !matches!(self, Self::Review(_)) || matches!(self, Self::Download(_))
+        self.writes() && !matches!(self, Self::Review(_))
+            || matches!(self, Self::Download(_) | Self::Members(_))
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Members(_) => "members",
             Self::Brands(_) => "brands",
             Self::Upload(_) => "upload",
             Self::Create => "create",
@@ -141,6 +148,7 @@ impl Operation {
             Self::Pages(_) => "pages",
             Self::Image(_) => "image",
             Self::Session => "session",
+            Self::Desktop => "desktop",
             Self::List => "list",
             Self::Folders => "folders",
             Self::Switch(_) => "switch",
@@ -402,7 +410,12 @@ pub(super) async fn authorize_console(
 
 #[test]
 fn operation_effects() {
-    for op in [Operation::Session, Operation::List, Operation::Folders] {
+    for op in [
+        Operation::Session,
+        Operation::Desktop,
+        Operation::List,
+        Operation::Folders,
+    ] {
         assert!(!op.writes() && !op.records_success());
     }
     let switch = Operation::Switch(

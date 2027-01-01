@@ -29,6 +29,7 @@ pub(super) struct Session {
     rights: Vec<&'static str>,
     max_bytes: u64,
     max_files: usize,
+    mail: bool,
 }
 
 pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, ApiError> {
@@ -89,6 +90,14 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     };
     rights.retain(|r| super::permissions::offered(ctx.rights, r));
     if step.is_none()
+        && selected.is_some()
+        && Operation::Members(super::members::Action::List)
+            .check()
+            .allows(ctx.rights)
+    {
+        rights.push("members");
+    }
+    if step.is_none()
         && let Some(a) = selected
         && Operation::Brands(super::brands::Action::List)
             .check()
@@ -96,6 +105,9 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         && crate::account_settings::can_brand(ctx.tx, ctx.state, a.id).await?
     {
         rights.push("brands");
+    }
+    if step.is_none() && selected.is_some() {
+        rights.push(Operation::Desktop.name());
     }
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
@@ -114,6 +126,7 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         accounts,
         rights,
         max_bytes: ctx.state.config.envelope_max_bytes,
+        mail: ctx.state.mail,
         max_files: crate::model::MAX_ITEMS,
     })
 }

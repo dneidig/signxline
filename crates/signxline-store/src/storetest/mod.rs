@@ -63,6 +63,7 @@ const CASES: &[(&str, Case)] = cases![
     template_rows_are_kept,
     templates_are_listed,
     account_roundtrip,
+    read_transaction_beside_a_writer,
     account_rename_keeps_settings,
     account_settings_are_locked,
     account_lock_lets_envelopes_through,
@@ -99,6 +100,7 @@ const CASES: &[(&str, Case)] = cases![
     dedupe_key_collapses,
     concurrent_claims_are_disjoint,
     integration_key_roundtrip,
+    public_keys_of_an_account,
     integration_key_delete_cascades,
     integration_key_disable_ends_visits,
     client_secret_hash_unique,
@@ -155,6 +157,7 @@ const CASES: &[(&str, Case)] = cases![
     list_filters_by_viewer_in_sql,
     list_orders_and_pages,
     list_filters_dates_status_ids_folders,
+    list_by_sender_and_order,
     list_hides_bin_unless_named,
     blob_ids_present_scoped,
     envelope_version_cas_once_concurrently,
@@ -370,6 +373,31 @@ async fn account_roundtrip(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     assert_eq!(tx.get_account(a.id).await.unwrap(), Some(a.clone()));
     assert_eq!(tx.get_account(AccountId::new()).await.unwrap(), None);
+    tx.rollback().await.unwrap();
+}
+
+/// A read transaction starts and reads while a writer holds its transaction
+/// open, sees only what was committed, and refuses to write (#118).
+async fn read_transaction_beside_a_writer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (a, b, c) = (account("A"), account("B"), account("C"));
+    put_account(&store, &a).await;
+    let mut writer = store.begin().await.unwrap();
+    writer.upsert_account(&b).await.unwrap();
+    let mut read = store.begin_read().await.unwrap();
+    assert_eq!(read.get_account(a.id).await.unwrap(), Some(a.clone()));
+    assert_eq!(read.get_account(b.id).await.unwrap(), None);
+    writer.commit().await.unwrap();
+    // Last: on PostgreSQL a failed statement ends the transaction.
+    let write = read.upsert_account(&c).await;
+    assert!(
+        matches!(write, Err(StoreError::Db(_))),
+        "a write in a read transaction: {write:?}"
+    );
+    drop(read);
+    let mut tx = store.begin_read().await.unwrap();
+    assert_eq!(tx.get_account(b.id).await.unwrap(), Some(b));
+    assert_eq!(tx.get_account(c.id).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
 
@@ -1162,6 +1190,39 @@ async fn oauth_setup(store: &Arc<dyn Store>) -> (Account, User, IntegrationKey) 
     let k = integration_key(a.id);
     put_integration_key(store, &k).await;
     (a, u, k)
+}
+
+async fn public_keys_of_an_account(store: Arc<dyn Store>) {
+    let (a, _, first) = oauth_setup(&store).await;
+    let other = account("B");
+    put_account(&store, &other).await;
+    let key = |account, seconds| IntegrationKey {
+        created_at: plus(now(), seconds),
+        ..integration_key(account)
+    };
+    let (third, second) = (key(a.id, 20), key(a.id, 10));
+    let (secret, disabled, foreign) = (key(a.id, 5), key(a.id, 6), key(other.id, 7));
+    for k in [&third, &second, &secret, &disabled, &foreign] {
+        put_integration_key(&store, k).await;
+    }
+    let mut tx = store.begin().await.unwrap();
+    let id = Uuid::new_v4();
+    tx.add_client_secret(secret.id, id, [7; 32], now())
+        .await
+        .unwrap();
+    tx.set_integration_key_disabled(disabled.id, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.public_integration_keys(a.id).await.unwrap(),
+        [first, second, third]
+    );
+    assert_eq!(
+        tx.public_integration_keys(other.id).await.unwrap(),
+        [foreign]
+    );
+    assert!(tx.remove_client_secret(secret.id, id).await.unwrap());
+    assert_eq!(tx.public_integration_keys(a.id).await.unwrap().len(), 4);
 }
 
 async fn integration_key_roundtrip(store: Arc<dyn Store>) {
@@ -4289,6 +4350,9 @@ fn all() -> EnvelopeFilter {
     EnvelopeFilter {
         kind: crate::EnvelopeKind::Envelope,
         newest_first: false,
+        senders: Vec::new(),
+        order: Default::default(),
+        descending: false,
         from: None,
         to: None,
         statuses: None,
@@ -4541,6 +4605,127 @@ async fn list_filters_dates_status_ids_folders(store: Arc<dyn Store>) {
             expected,
             "{what}"
         );
+    }
+}
+
+async fn list_by_sender_and_order(store: Arc<dyn Store>) {
+    use crate::{EnvelopeOrder as O, SenderFilter as S};
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let named = |name: &str| User {
+        name: name.to_owned(),
+        ..user(&format!("{}@Example.test", Uuid::new_v4()))
+    };
+    // Byte by byte, "Zoe" comes before "ann", and both before "Éva".
+    let (zoe, ann, mut eva) = (named("Zoe"), named("ann"), named("Éva"));
+    // Only ASCII letters are the same in both cases, on both databases.
+    eva.email.insert(0, 'É');
+    for u in [&zoe, &ann, &eva] {
+        put_user(&store, u).await;
+    }
+    let base = now();
+    let at = |n| base + ms(n);
+    let row = |u: &User, subject: &str, created, sent: Option<i64>, done: Option<i64>, last| {
+        EnvelopeRow {
+            sender_user_id: u.id,
+            email_subject: subject.to_owned(),
+            status: match (sent, done) {
+                (None, _) => EnvelopeStatus::Created,
+                (_, None) => EnvelopeStatus::Sent,
+                _ => EnvelopeStatus::Completed,
+            },
+            created_at: at(created),
+            sent_at: sent.map(at),
+            completed_at: done.map(at),
+            last_status_at: at(last),
+            ..envelope(&t, at(created))
+        }
+    };
+    let a = row(&ann, "b", 300, None, None, 300);
+    let b = row(&zoe, "É", 200, Some(700), None, 700);
+    let c = row(&eva, "B", 100, Some(600), Some(900), 900);
+    let d = row(&ann, "a", 400, Some(500), Some(1_000), 1_000);
+    for e in [&a, &b, &c, &d] {
+        put_envelope(&store, e).await;
+    }
+    // An edit moves the draft in the order of `Modified` only.
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_versioned(t.account.id, &t.admin(), &a, 1, None, Some(at(800)))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    for (order, up, down) in [
+        (O::StatusChanged, [&a, &b, &c, &d], [&d, &c, &b, &a]),
+        (O::Modified, [&b, &a, &c, &d], [&d, &c, &a, &b]),
+        (O::Created, [&c, &b, &a, &d], [&d, &a, &b, &c]),
+        // The draft has no such time and stays last.
+        (O::Sent, [&d, &c, &b, &a], [&b, &c, &d, &a]),
+        (O::Subject, [&c, &d, &a, &b], [&b, &a, &d, &c]),
+    ] {
+        for (descending, expected) in [(false, up), (true, down)] {
+            let filter = EnvelopeFilter {
+                order,
+                descending,
+                ..all()
+            };
+            let (got, total) = list_ids(&store, t.account.id, &t.admin(), &filter).await;
+            assert_eq!(got, expected.map(|e| e.id), "{order:?} {descending}");
+            assert_eq!(total, 4);
+        }
+    }
+    // Equal values go by ID, and pages neither repeat nor lose one.
+    let by_id = |list: &[&EnvelopeRow]| {
+        let mut ids: Vec<_> = list.iter().map(|e| e.id).collect();
+        ids.sort_by_key(ToString::to_string);
+        ids
+    };
+    let completed = [vec![c.id, d.id], by_id(&[&a, &b])].concat();
+    let status = [by_id(&[&c, &d]), vec![a.id, b.id]].concat();
+    let sender = [vec![b.id], by_id(&[&a, &d]), vec![c.id]].concat();
+    for (order, expected) in [
+        (O::Completed, completed),
+        (O::Status, status),
+        (O::Sender, sender),
+    ] {
+        let mut got = Vec::new();
+        for start in 0..4 {
+            let filter = EnvelopeFilter {
+                order,
+                start,
+                count: 1,
+                ..all()
+            };
+            got.extend(list_ids(&store, t.account.id, &t.admin(), &filter).await.0);
+        }
+        assert_eq!(got, expected, "{order:?}");
+    }
+
+    let address = |u: &User, name: &str| S::Named {
+        email: u.email.to_ascii_uppercase(),
+        name: name.to_owned(),
+    };
+    for (senders, expected) in [
+        (vec![S::User(ann.id)], vec![a.id, d.id]),
+        (vec![address(&ann, "ann")], vec![a.id, d.id]),
+        (vec![address(&eva, "Éva")], vec![c.id]),
+        (vec![address(&ann, "Ann")], vec![]),
+        (vec![address(&ann, "Zoe")], vec![]),
+        (vec![S::User(UserId::new())], vec![]),
+        (vec![S::User(zoe.id), address(&zoe, "Zoe")], vec![b.id]),
+        (vec![S::User(zoe.id), address(&ann, "ann")], vec![]),
+    ] {
+        let filter = EnvelopeFilter { senders, ..all() };
+        let n = expected.len() as u64;
+        assert_eq!(
+            list_ids(&store, t.account.id, &t.admin(), &filter).await,
+            (expected, n),
+            "{filter:?}"
+        );
+        // It never shows a viewer more than they may see.
+        let (got, total) = list_ids(&store, t.account.id, &t.other(), &filter).await;
+        assert_eq!((got.len(), total), (0, 0), "{filter:?}");
     }
 }
 
@@ -9396,6 +9581,7 @@ async fn oldest_live_invitation(store: Arc<dyn Store>) {
         let profile = tx.profiles(a.id).await.unwrap()[0].id;
         let mail = crate::InvitationMail {
             user: crate::DirectoryUser {
+                expires: None,
                 id: UserId::new().to_string(),
                 name: "A".into(),
                 email: "Invite@example.test".into(),

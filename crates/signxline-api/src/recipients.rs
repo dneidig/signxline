@@ -662,6 +662,8 @@ pub struct RecipientResponse {
     pub signed_date_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declined_date_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declined_reason: Option<String>,
     /// A signer's tabs (`EnvelopeRecipientTabs`), embedded by
     /// `include_tabs=true` or `include=recipients,tabs` (Plan 1.4b Task 11);
     /// absent otherwise.
@@ -689,6 +691,11 @@ impl fmt::Debug for RecipientResponse {
             .field("delivered_date_time", &self.delivered_date_time)
             .field("signed_date_time", &self.signed_date_time)
             .field("declined_date_time", &self.declined_date_time)
+            // The recipient's own words.
+            .field(
+                "declined_reason",
+                &self.declined_reason.as_ref().map(|_| ".."),
+            )
             .field("tabs", &self.tabs.as_ref().map(|_| ".."))
             .finish()
     }
@@ -837,6 +844,7 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
         delivered_date_time: opt_date_time(row.delivered_at)?,
         signed_date_time: opt_date_time(row.completed_at)?,
         declined_date_time: opt_date_time(row.declined_at)?,
+        declined_reason: row.decline_reason.clone(),
         tabs: None,
     })
 }
@@ -882,8 +890,8 @@ pub(crate) async fn get_recipients_of(
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     });
     let target = Target::of(kind, state, &writer, envelope_id, None);
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    crate::signing_groups::observe(&mut *tx, &target).await?;
+    let mut tx =
+        crate::signing_groups::begin_observed(state, std::slice::from_ref(&target)).await?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
         Some(crate::tabs::read_all(&mut *tx, caller, envelope_id, target.kind).await?)
@@ -2478,6 +2486,7 @@ mod tests {
             delivered_date_time: None,
             signed_date_time: None,
             declined_date_time: None,
+            declined_reason: Some("MARKER".to_owned()),
             tabs: Some(json!({"textTabs": [{"tabLabel": "MARKER", "value": "MARKER"}]})),
         };
         let shown = format!("{recipient:?}");

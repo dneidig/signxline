@@ -948,6 +948,38 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** Markup that an account's admin typed would run in every
   signer's browser. A missing flag must not let a signer skip the consent.
 
+## D-0139: Sender and order of the envelope list
+
+- **Basis:** signxline's own choice where the specification is silent.
+- **Status:** Decided (#168).
+- **Context:** A client that shows a sender's latest envelopes needs the list
+  of one sender, newest first.
+- **Sources:** The MIT-licensed OpenAPI specification of the eSignature REST
+  API v2.1, `GET /v2.1/accounts/{accountId}/envelopes`: `user_id` is the user
+  who created the envelopes; `email` and `user_name` must be given together and
+  name an account user; `user_filter` is `sender`, `recipient` or
+  `recipient_only`; `order` is `asc` or `desc`; and the values of `order_by`.
+  It gives neither the default order nor the place of envelopes without the
+  value sorted by. Its `signer` and `carbonCopy` have `declinedReason`.
+- **Decision:** `user_id`, `user_filter=sender`, and `email` with `user_name`
+  each limit the list to one sender, and together to the one they all name.
+  The address is compared without regard to the case of ASCII letters, the name exactly. A sender who doesn't
+  exist, or whose envelopes the caller may not see (D-0130), gives an empty
+  list, so the answer tells nothing about other members. For someone who acts
+  for another member, `user_filter=sender` means that member (D-0326). They
+  don't replace `from_date`, `envelope_ids` or `folder_ids`, one of which stays
+  required. `order_by` takes `status_changed` (the default), `last_modified`,
+  `created`, `sent`, `completed`, `status`, `subject` and `user_name` (the
+  sender's). `order` is `asc` by default. Texts compare byte by byte, equal
+  values go by envelope ID, and an envelope without the time sorted by comes
+  last in both directions. `user_filter=recipient` and `recipient_only`, and
+  `order_by=action_required`, `envelope_name`, `signer_list` and `expire` are
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`; any other value is
+  `INVALID_REQUEST_PARAMETER`. A recipient who declined has their reason in
+  `declinedReason`, wherever the REST API or Connect shows the recipient.
+- **Rationale:** An order or sender that is ignored gives a client wrong
+  results without a sign of it.
+
 ## D-0140: Coordinates confirmed, and the top of an anchor
 
 - **Basis:** signxline's own choice. The public fixed and auto-place tabs
@@ -3922,6 +3954,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   GET's `email`. List `email` filters by address. Either `alternate_admins_only`
   or `domain_users_only` set to true gives an empty list. The delete option
   `SigningGroupsEmail` does nothing.
+- **Console** Admins manage people, groups and shared access on a page of our
+  own. It runs the same code as the API. A console visit never shows it, and
+  senders and viewers see no change.
 - **Dispatch** We check the sender at first dispatch. A scheduled send
   goes back to draft if the sender is inactive or lacks Send. Closing
   the membership does not stop routing after first dispatch.
@@ -4100,7 +4135,12 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   also in a template and in `templateRoles`. `name` defaults to the group's and
   `email` must be empty. Any one member signs for all.
 - **Refused with a group:** `clientUserId`, signing in person, conditional
-  recipients, bulk copies, and the same group twice in one routing order.
+  recipients, and the same group twice in one routing order.
+- **In bulk:** a copy of a bulk list names either a person or a group for a role
+  (`signingGroupId`, which the contract has there), whichever of them the draft has.
+  For a group, `email` must be empty and `name` defaults to the group's. Test and send
+  refuse a group that is unknown or has no members. If that happens after the send,
+  only the copies with that group fail.
 - An account has at most 50 groups of 50 members. Admins change them, and every
   member can use them. Members need no signxline account. While
   `allowSigningGroups` is off, new uses are refused and envelopes that are out
@@ -4180,7 +4220,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   links sent to it and sessions opened from them. Email links and their
   sessions stay valid. Restoring the number does not restore old links.
 - **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
-  copies, in-person signing or conditional recipients.
+  copies, in-person signing or conditional recipients. The public page on the
+  limits of SMS delivery excludes groups and bulk sending too, and the contract
+  has no number for a copy's recipient.
 
 ## D-0343: Which messages go by text, and their words
 
@@ -4219,6 +4261,15 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - Ask after the access code, including for embedded signing. Ask again
   for downloads except for the signer's own copy for 20 minutes.
   A sender needs neither check. Changing the check ends existing sessions.
+- **In bulk:** a copy gives the check of its recipient with its own numbers, in any
+  of the three forms. It replaces the draft's check, or adds one. The contract has
+  no `requireIdLookup` there, so naming a check asks for it. If the draft has a check
+  and a copy gives none, test and send refuse the copy: it would go out without
+  the check, or with another person's number. The errors are the published
+  `BULK_SEND_…_SMS_AUTH` and `BULK_SEND_INVALID_ID_CHECK_CONFIGURATION`, for all forms.
+- **Not for groups:** the sender can't know which member opens the link, and members
+  have no numbers in the contract. DocuSign's public pages don't agree on whether it is
+  possible there. An access code works for groups.
 
 ## D-0346: Codes and their limits
 
@@ -4290,7 +4341,7 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Basis:** The published headers `X-RateLimit-*` and `X-BurstLimit-*` and the two
   `APIINVOCATION_LIMIT_EXCEEDED` codes. The status `429` follows RFC 6585.
 - **Decision:** Count the calls of members in fixed windows of a clock hour and of 30 seconds,
-  in each process (as D-0128). Send the headers only to accounts with such a limit, on
+  for all processes together (D-0367; until then in each process, as D-0128). Send the headers only to accounts with such a limit, on
   every answer. A refusal adds `Retry-After`. Calls of other people don't count.
 
 ## D-0363: Suspended accounts
@@ -4327,6 +4378,34 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Decision:** `USER_LIMIT_EXCEEDED` and `STORAGE_LIMIT_EXCEEDED` with `400`, and
   `ACCOUNT_SUSPENDED` with `403`. In a list of users, each refused one gets its code
   in `errorDetails`, and the answer as a whole is a success.
+
+## D-0367: API calls counted for all processes
+
+- **Basis:** Issue #153, a follow-up to Plan 3.6 (§11 of its design): the limit
+  must hold for the account, not for each process, without a write to the database
+  for each call. The published pages say nothing about how servers share a count.
+- **Decision:** The table `account_calls` keeps, per account and window, the end of
+  the window and the calls taken in it. A process takes a block of calls in one
+  short transaction and serves calls from it in memory: an eighth of the room left
+  in the fullest window, at least 1 and at most 50. A process takes for an account
+  one block at a time: requests that arrive together wait for that take and are
+  served from its block. A take that ends after the block moved on to later windows
+  leaves it as it is; its calls are left unused. The database never grants more than
+  the limit in a window. Calls left in a block when a 30-second window ends go back
+  to the hour at the next take; those of a process that stops or goes idle are lost
+  until the window ends, so another process can be refused early by at most one
+  block per process. A take that gets nothing still counts the call in the windows
+  with room, as before (a refused call is a call); the refusal then holds in that
+  process for the rest of that second without asking the database again. Windows end
+  by the clock of the process that opens them; a process whose clock is behind
+  counts in the window already open. With clocks that differ, a process can still
+  serve the rest of its block after another one has opened the next window, so a
+  window can see up to one block per process more than its limit.
+  `x-ratelimit-reset` and `Retry-After` both use the end the database holds.
+  `x-ratelimit-remaining` and `x-burstlimit-remaining` are the room the database had
+  at the process's last take plus the process's own unused calls: exact with one
+  process, an estimate with several. The counts of `/metrics/accounts` stay those of
+  each process.
 
 ## D-0440: Original agreements and the sender's notice
 

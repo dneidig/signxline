@@ -53,8 +53,8 @@ use crate::{
     DocumentRow, Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages,
     InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
     NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse,
-    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
-    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
+    RsaPublicKey, SchemaState, SenderFilter, SigningKey, SourceState, Store, StoreError, TabFilter,
+    TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -225,14 +225,24 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "hosted",
         sql: include_str!("../../migrations/sqlite/0033_hosted.sql"),
     },
+    Migration {
+        version: 34,
+        name: "shared_calls",
+        sql: include_str!("../../migrations/sqlite/0034_shared_calls.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
 /// queue on `busy_timeout` instead of failing when one upgrades a read.
 const BEGIN: &str = "BEGIN IMMEDIATE";
+/// A transaction that only reads takes no lock until its first read, and then
+/// only a snapshot: in WAL mode it runs beside a writer (#118).
+const BEGIN_READ: &str = "BEGIN DEFERRED";
 
-/// How long a statement waits for another writer.
-const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// How long a statement waits for another process, such as a command of the
+/// operator for the server. As long as writers of one process wait for each
+/// other: SQLite's waiting is by polling, so under load it takes many tries.
+const BUSY_WAIT: Duration = QUEUE_WAIT;
 /// How long `migrate` does, for another process that is migrating too.
 const MIGRATE_WAIT: Duration = Duration::from_secs(300);
 
@@ -242,6 +252,10 @@ const QUEUE_WAIT: Duration = Duration::from_secs(60);
 
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// Connections with `query_only` set, for [`Store::begin_read`]. None for a
+    /// database in memory, whose shared cache locks tables instead of using
+    /// WAL: reads there go through `pool` as writes do.
+    reads: Option<SqlitePool>,
     /// Writers of this process queue here, first come first served. SQLite's own
     /// waiting is by polling: under load one can lose until its time is up.
     writer: Arc<Mutex<()>>,
@@ -249,8 +263,13 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens `url` (for example `sqlite://data/signxline.db?mode=rwc`) with
-    /// `journal_mode=WAL`, `foreign_keys=ON` and `busy_timeout=5000`.
+    /// `journal_mode=WAL`, `foreign_keys=ON` and a `busy_timeout` of `BUSY_WAIT`.
     pub async fn open(url: &str) -> Result<SqliteStore, StoreError> {
+        SqliteStore::open_with(url, BUSY_WAIT).await
+    }
+
+    /// As [`SqliteStore::open`], with `wait` for the `busy_timeout`.
+    async fn open_with(url: &str, wait: Duration) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
             .collation("directory_lower", |a, b| {
@@ -266,7 +285,7 @@ impl SqliteStore {
             })
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-            .busy_timeout(BUSY_WAIT);
+            .busy_timeout(wait);
         // Switching a new file to WAL needs an exclusive lock that
         // busy_timeout doesn't wait for, so a second process opening the
         // same new file at once gets SQLITE_BUSY: retry for up to 5 s.
@@ -284,8 +303,15 @@ impl SqliteStore {
                 }
             }
         };
+        // A write in a read transaction then fails at once with
+        // SQLITE_READONLY instead of waiting for the lock.
+        let in_memory = url.contains(":memory:") || url.contains("mode=memory");
+        let reads = (!in_memory).then(|| {
+            SqlitePoolOptions::new().connect_lazy_with(options.clone().pragma("query_only", "ON"))
+        });
         Ok(SqliteStore {
             pool,
+            reads,
             writer: Arc::default(),
         })
     }
@@ -445,7 +471,18 @@ impl Store for SqliteStore {
         Ok(Box::new(SqliteTx {
             locks: Default::default(),
             tx: self.pool.begin_with(BEGIN).await?,
-            _turn: turn,
+            _turn: Some(turn),
+        }))
+    }
+
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        let Some(reads) = &self.reads else {
+            return self.begin().await;
+        };
+        Ok(Box::new(SqliteTx {
+            locks: Default::default(),
+            tx: reads.begin_with(BEGIN_READ).await?,
+            _turn: None,
         }))
     }
 
@@ -731,8 +768,8 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
 struct SqliteTx {
     locks: crate::rights::Locks,
     tx: Transaction<'static, Sqlite>,
-    /// Last, so that it outlives the transaction.
-    _turn: OwnedMutexGuard<()>,
+    /// Last, so that it outlives the transaction. None for one that only reads.
+    _turn: Option<OwnedMutexGuard<()>>,
 }
 
 fn account_row(r: &SqliteRow) -> Result<Account, StoreError> {
@@ -1416,6 +1453,22 @@ fn push_list_where(
     }
     if let Some(ids) = &f.ids {
         push_in(q, "id", ids.iter().map(|e| e.to_string()));
+    }
+    for sender in &f.senders {
+        match sender {
+            SenderFilter::User(id) => {
+                q.push(" AND sender_user_id = ").push_bind(id.to_string());
+            }
+            SenderFilter::Named { email, name } => {
+                q.push(
+                    " AND sender_user_id IN (SELECT u.id FROM app_user u WHERE lower(u.email) = ",
+                )
+                .push_bind(email.to_ascii_lowercase())
+                .push(" AND u.name = ")
+                .push_bind(name.clone())
+                .push(")");
+            }
+        }
     }
     match &f.folders {
         // The recycle bin only when it is named (D-0004).
@@ -2166,6 +2219,24 @@ impl Tx for SqliteTx {
         .as_ref()
         .map(integration_key_row)
         .transpose()
+    }
+
+    async fn public_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key k
+             WHERE account_id = ? AND disabled = 0 AND NOT EXISTS
+                 (SELECT 1 FROM integration_key_secret s WHERE s.integration_key_id = k.id)
+             ORDER BY created_at, id"
+        )))
+        .bind(account.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(integration_key_row)
+        .collect()
     }
 
     async fn hold_integration_key(
@@ -4262,11 +4333,7 @@ impl Tx for SqliteTx {
             filter.list_time()
         ));
         push_list_where(&mut q, account, viewer, filter);
-        if filter.newest_first {
-            q.push(" ORDER BY changed_at DESC");
-        } else {
-            q.push(" ORDER BY last_status_at");
-        }
+        q.push(" ORDER BY ").push(filter.order_sql(""));
         q.push(", id LIMIT ")
             .push_bind(i64::from(filter.count))
             .push(" OFFSET ")
@@ -5476,6 +5543,39 @@ impl Tx for SqliteTx {
 mod tests {
     use super::*;
 
+    /// While another process holds the write lock, a read transaction still
+    /// reads, and a write that waited all of `busy_timeout` is `Busy` (#118).
+    #[tokio::test]
+    async fn reads_pass_a_held_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}/r.db?mode=rwc", dir.path().display());
+        // A short wait, so that the write below ends soon.
+        let store = SqliteStore::open_with(&url, Duration::from_millis(500))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        let options = SqliteConnectOptions::from_str(&url).unwrap();
+        let mut other = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::raw_sql("BEGIN IMMEDIATE; INSERT INTO instance (id, master_key_id) VALUES (1, 'k')")
+            .execute(&mut other)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let mut tx = store.begin_read().await.unwrap();
+            assert_eq!(tx.completion_candidates(10).await.unwrap(), vec![]);
+            tx.rollback().await.unwrap();
+            assert_eq!(store.completable(10).await.unwrap(), vec![]);
+        }
+        let write = store.begin().await;
+        assert!(
+            matches!(write, Err(StoreError::Busy(_))),
+            "{:?}",
+            write.err()
+        );
+        sqlx::raw_sql("ROLLBACK").execute(&mut other).await.unwrap();
+        store.begin().await.unwrap().rollback().await.unwrap();
+    }
+
     /// Writers take turns in the order they came.
     #[tokio::test]
     async fn writers_queue_in_order() {
@@ -5526,7 +5626,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .unwrap();
-            assert_eq!(wait, 5000);
+            assert_eq!(wait, 60_000);
             held.push(conn);
         }
     }

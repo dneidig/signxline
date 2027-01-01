@@ -50,8 +50,8 @@ use crate::{
     DocumentRow, Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages,
     InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
     NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse,
-    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
-    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
+    RsaPublicKey, SchemaState, SenderFilter, SigningKey, SourceState, Store, StoreError, TabFilter,
+    TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -221,6 +221,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 33,
         name: "hosted",
         sql: include_str!("../../migrations/postgres/0033_hosted.sql"),
+    },
+    Migration {
+        version: 34,
+        name: "shared_calls",
+        sql: include_str!("../../migrations/postgres/0034_shared_calls.sql"),
     },
 ];
 
@@ -398,6 +403,13 @@ impl Store for PgStore {
         Ok(Box::new(PgTx {
             locks: Default::default(),
             tx: self.pool.begin().await?,
+        }))
+    }
+
+    async fn begin_read(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        Ok(Box::new(PgTx {
+            locks: Default::default(),
+            tx: self.pool.begin_with("BEGIN READ ONLY").await?,
         }))
     }
 
@@ -1339,6 +1351,23 @@ fn push_list_where(
     if let Some(ids) = &f.ids {
         push_in(q, "id", ids.iter().map(|e| e.to_string()));
     }
+    for sender in &f.senders {
+        match sender {
+            SenderFilter::User(id) => {
+                q.push(" AND sender_user_id = ").push_bind(id.to_string());
+            }
+            SenderFilter::Named { email, name } => {
+                q.push(
+                    // ASCII letters only, as on SQLite.
+                    r#" AND sender_user_id IN (SELECT u.id FROM app_user u WHERE lower(u.email COLLATE "C") = "#,
+                )
+                .push_bind(email.to_ascii_lowercase())
+                .push(" AND u.name = ")
+                .push_bind(name.clone())
+                .push(")");
+            }
+        }
+    }
     match &f.folders {
         // The recycle bin only when it is named (D-0004).
         None => {
@@ -2104,6 +2133,24 @@ impl Tx for PgTx {
         .as_ref()
         .map(integration_key_row)
         .transpose()
+    }
+
+    async fn public_integration_keys(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key k
+             WHERE account_id = $1 AND disabled = FALSE AND NOT EXISTS
+                 (SELECT 1 FROM integration_key_secret s WHERE s.integration_key_id = k.id)
+             ORDER BY created_at, id"
+        )))
+        .bind(account.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(integration_key_row)
+        .collect()
     }
 
     async fn hold_integration_key(
@@ -4326,11 +4373,8 @@ impl Tx for PgTx {
         ));
         push_list_where(&mut q, account, viewer, filter);
         // IDs compare byte by byte, as on SQLite, whatever the collation.
-        if filter.newest_first {
-            q.push(" ORDER BY changed_at DESC");
-        } else {
-            q.push(" ORDER BY last_status_at");
-        }
+        q.push(" ORDER BY ")
+            .push(filter.order_sql(r#" COLLATE "C""#));
         q.push(r#", id COLLATE "C" LIMIT "#)
             .push_bind(i64::from(filter.count))
             .push(" OFFSET ")
