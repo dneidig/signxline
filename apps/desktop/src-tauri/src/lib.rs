@@ -14,6 +14,9 @@ mod save;
 mod seal_key;
 mod server;
 mod settings;
+mod starters;
+mod template;
+mod template_commands;
 #[doc(hidden)]
 pub mod template_problems;
 mod template_requests;
@@ -182,6 +185,7 @@ pub fn configure<R: Runtime>(
             commands::app_info,
             commands::check_for_update,
             commands::close_document,
+            commands::close_template,
             commands::delete_seal_key,
             commands::document,
             commands::export_seal_key,
@@ -191,9 +195,11 @@ pub fn configure<R: Runtime>(
             commands::install_update,
             commands::licences,
             commands::make_seal_key,
+            commands::new_template,
             commands::open_document,
             commands::open_download_page,
             commands::open_dropped,
+            commands::open_template,
             commands::page_error,
             commands::page_image,
             commands::page_ready,
@@ -202,6 +208,9 @@ pub fn configure<R: Runtime>(
             commands::set_auto_check,
             commands::set_signature,
             commands::set_values,
+            commands::starters,
+            commands::template,
+            commands::template_changed,
             commands::watch,
             server::commands::connection,
             server::commands::connect,

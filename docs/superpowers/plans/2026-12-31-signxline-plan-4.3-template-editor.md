@@ -46,7 +46,9 @@ this plan's commit makes in the spec too.
   `src/App.test.ts` also gets answers for the new calls in its mocked app, and
   `src-tauri/tests/security.rs` gets the arguments of the new commands and the new methods of
   `TestDialogs` (`pick_template` answers none there, so that the PDF stays open for the commands
-  that need it). Neither changes an assertion. Where anything else would have to change, the work
+  that need it). `src-tauri/tests/server.rs`, which came with Plan 4.6, has a stand-in for the
+  dialogs of its own. It gets the two new methods too, each only `unreachable!()` (Tasks 3 and 4).
+  None of this changes an assertion. Where anything else would have to change, the work
   stops and the Director is asked.
 - **Time in CI.** CONTRIBUTING asks for less than 15 minutes per job. Three runs of `desktop.yml` on
   `main` (2a08c60a, edd3a3a1, aed3e833, all of 2026-12-31) took, in minutes:
@@ -78,7 +80,8 @@ this plan's commit makes in the spec too.
   under `push`), the root `Makefile` (Task 13: one line in `desktop-start-test`), `README.md` and
   `docs/`. No change in `crates/`, `templates/`, `scripts/`, any `deny.toml` or
   `rust-toolchain.toml`.
-- `#![forbid(unsafe_code)]`, the flat `src-tauri/src` and the content policy stay as they are.
+- `#![forbid(unsafe_code)]` and the content policy stay as they are. New Rust files stand directly
+  in `src-tauri/src`.
 - No test or assertion is removed or relaxed. The table above is all that changes in existing ones.
 - The page gets a file's name without its folder, and never a path.
 - No log line or error report holds anything of a template, a value or a path. `Debug` of every type
@@ -230,7 +233,8 @@ this plan's commit makes in the spec too.
 
 **Files:** create `template.rs` (state), `template_commands.rs`, `starters.rs`; modify
 `document.rs`, `dialogs.rs`, `commands.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`,
-`tests/security.rs`, `src/api.ts`.
+`tests/security.rs`, `tests/server.rs`, `src/api.ts`, and a comment in
+`save.rs` and in `seal_key.rs`.
 
 **State.** `document.rs` keeps the one lock. Its `State` gets `template: Option<OpenTemplate>`
 beside `open`. One function, `State::put(Thing)`, is the only place that opens either, and it clears
@@ -265,8 +269,11 @@ today, or the app would never end after a "yes". `is_unsaved`, `may_close`, `hol
   opened or closed while `saving` is set.
 
 No file handle is kept, unlike for a PDF: on Windows the file couldn't be replaced while one is
-open. So `Documents::is_open_file` compares with a handle that it opens from the path, outside the
-lock. It guards the export of the seal key against writing over the open template.
+open. So `State::is_open_file` compares with a handle that it opens from the path. It does so under
+the lock: since Plan 4.6, `with_open_files` and `write_checked` hold that one through the final
+rename, and both ask this function. So neither the export of the seal key, nor a copy or a download,
+is written over the open template. While a file is being checked, its handle is in `opening`, as a
+PDF's is.
 
 **Opening** (`open_template_file(path)`): `open_regular`, then at most 2 MiB + 1 byte is read; a
 longer file is `TooLarge`. The digest (Task 4) is of the bytes read, the content is what
@@ -322,7 +329,9 @@ them that way, they stand in `commands.rs` itself.
 - `a_link_opens_its_file`, `a_pipe_is_not_opened`, `a_long_file_is_not_read_whole`.
 - `starters_are_the_library`: the eight names are those of `templates/`, and each is accepted by
   `template_check`.
-- `the_seal_key_is_not_written_over_a_template`.
+- `a_template_is_known_while_it_is_checked`, as a PDF is while it is opened.
+- `nothing_is_written_over_a_template`: by the two ways to ask, that of the seal key's export and
+  that of a copy or a download.
 - `security.rs`: the three lists agree, and every new command is called there.
 
 - [ ] Commit: `feat(desktop): templates can be opened, made and closed`.
@@ -334,7 +343,8 @@ them that way, they stand in `commands.rs` itself.
 **Files:** create `template_save.rs`; modify `Cargo.toml` (`sha2` moves from the tests' dependencies
 to the app's), `template.rs`, `template_commands.rs`, `save.rs` (`look_at`, `write_atomically` and
 `Mode` are used from outside), `settings.rs` and `log.rs` (each tells the places of its files),
-`dialogs.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`, `tests/security.rs`, `src/api.ts`.
+`dialogs.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`, `tests/security.rs`,
+`tests/server.rs`, `src/api.ts`.
 
 `save_template(template, change, content, elsewhere, replace)`, in this order. A content over 16 MiB
 is refused as `tooLarge` before it is kept; `highest` is raised all the same.
@@ -548,6 +558,10 @@ blank on purpose is caught.
 `LabelDialog.vue`, `TemplateNotice.vue`, and in `src/problems/` `hints.ts` (only the finder of text
 that looks like `{{…}}`) and `Problems.vue` (only a plain list of the messages), and tests; modify
 `App.vue`, `strings.ts`, `api.ts`, `App.test.ts`. Task 12 adds the places and the other hints.
+
+Two texts in `strings.ts` say that a file wasn't written because it is that of the open PDF: those
+for `isOriginal` of the seal key's export and of a download. Since Task 3 it can also be that of the
+open template, so they say so. That of a copy stays: there, a PDF is open.
 
 **`session.ts`** knows the change numbers and nothing of Vue or ProseMirror:
 

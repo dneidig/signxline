@@ -71,7 +71,8 @@ pub(crate) enum SaveError {
     /// The worker didn't answer.
     #[error("Crashed")]
     Crashed,
-    /// The person chose the original, or a file that is being opened.
+    /// The person chose the original, the file of the open template, or a file that is
+    /// being opened.
     #[error("IsOriginal")]
     IsOriginal,
     /// The person chose a file in which the app keeps the seal key.

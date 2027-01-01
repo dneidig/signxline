@@ -11,6 +11,10 @@ pub trait Dialogs<R: Runtime>: Send + Sync {
     /// so it is never called on the window's thread or in async code.
     fn pick_pdf(&self, app: &AppHandle<R>) -> Option<PathBuf>;
 
+    /// The template to open, or `None` if the person cancelled. Waits for the answer
+    /// in the same way.
+    fn pick_template(&self, app: &AppHandle<R>) -> Option<PathBuf>;
+
     /// Where to save the copy, or `None` if the person cancelled. The dialog
     /// begins with this name, and asks before a file that is there is replaced.
     /// Waits for the answer in the same way.
@@ -30,6 +34,16 @@ pub struct SystemDialogs;
 impl<R: Runtime> Dialogs<R> for SystemDialogs {
     fn pick_pdf(&self, app: &AppHandle<R>) -> Option<PathBuf> {
         pdf_dialog(app).blocking_pick_file()?.into_path().ok()
+    }
+
+    fn pick_template(&self, app: &AppHandle<R>) -> Option<PathBuf> {
+        let dialog = if cfg!(target_os = "macos") {
+            // There, the filters are one list of endings, and "*" isn't one.
+            app_dialog(app)
+        } else {
+            file_dialog(app, "JSON", &["json", "JSON"]).add_filter("All files", &["*"])
+        };
+        dialog.blocking_pick_file()?.into_path().ok()
     }
 
     fn save_target(&self, app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
@@ -61,7 +75,12 @@ fn file_dialog<R: Runtime>(
     extensions: &[&str],
 ) -> FileDialogBuilder<R> {
     // GTK takes the case as it is.
-    let mut dialog = app.dialog().file().add_filter(kind, extensions);
+    app_dialog(app).add_filter(kind, extensions)
+}
+
+/// A dialog for all files, over the app's window.
+fn app_dialog<R: Runtime>(app: &AppHandle<R>) -> FileDialogBuilder<R> {
+    let mut dialog = app.dialog().file();
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
     }

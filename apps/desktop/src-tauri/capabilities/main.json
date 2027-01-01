@@ -13,6 +13,7 @@
     "allow-check-send",
     "allow-choose-account",
     "allow-close-document",
+    "allow-close-template",
     "allow-connect",
     "allow-connection",
     "allow-delete-seal-key",
@@ -29,10 +30,12 @@
     "allow-licences",
     "allow-make-seal-key",
     "allow-new-sent-list",
+    "allow-new-template",
     "allow-open-console",
     "allow-open-document",
     "allow-open-download-page",
     "allow-open-dropped",
+    "allow-open-template",
     "allow-page-error",
     "allow-page-image",
     "allow-page-ready",
@@ -46,6 +49,9 @@
     "allow-set-send-entries",
     "allow-set-signature",
     "allow-set-values",
+    "allow-starters",
+    "allow-template",
+    "allow-template-changed",
     "allow-watch"
   ]
 }

@@ -129,7 +129,8 @@ export interface DocumentView {
   hasInitials: boolean;
 }
 
-// What open_document, open_dropped, page_image, set_values and set_signature throw.
+// What open_document, open_dropped, page_image, set_values, set_signature, new_template
+// and open_template throw.
 export interface DocumentError {
   kind:
     | "password"
@@ -216,7 +217,7 @@ export interface KeyError {
     | "otherCertificate"
     // The user chose the file in which the app itself keeps the key.
     | "isOwnFile"
-    // The user chose the file of the document that is open or being opened.
+    // The user chose the file of what is open or being opened.
     | "isOriginal"
     | "io";
 }
@@ -228,7 +229,60 @@ export type OpenOutcome =
   | "cancelled"
   | "unsaved"
   // Only from openDropped: the token is of no file any more.
-  | "gone";
+  | "gone"
+  // The file isn't a template that the format allows. What was open stays.
+  | ({ kind: "problems" } & ProblemList);
+
+// Where a problem of a template is: at a JSON pointer, at the variable with this ID, or
+// at no place that is known.
+export type Place = { pointer: string } | { variable: string } | "none";
+
+export interface Problem {
+  place: Place;
+  code: "invalid" | "unknown" | "duplicate" | "limit" | "reference" | "newer" | "missing";
+  // Can quote the file, so it may only be shown as plain text.
+  text: string;
+}
+
+export interface ProblemList {
+  // At most 100.
+  first: Problem[];
+  // How many there are besides.
+  more: number;
+}
+
+// One of the agreements that come with the app.
+export interface Starter {
+  // For newTemplate.
+  name: string;
+  title: string;
+  // What the user should know before using it.
+  notice: string;
+}
+
+export interface TemplateView {
+  // Another number for each answer. What is sent with an older one doesn't count.
+  id: number;
+  // The file's, without its folder. The title, if there is no file yet.
+  name: string;
+  // The template as JSON.
+  content: string;
+  // The highest number of a change that the app knows. The next change gets the one
+  // above.
+  change: number;
+  unsaved: boolean;
+  // Changes were lost when the page was loaded again.
+  missing: boolean;
+}
+
+// "noTemplate" means that no template is open, or that the number was an older one.
+export type TemplateChanged = { kind: "known"; unsaved: boolean } | { kind: "noTemplate" };
+
+// What template_changed throws.
+export interface TemplateError {
+  // An update is replacing the app, which then starts again. The change counts as unsaved.
+  kind: "updating";
+}
 
 export type CloseOutcome = "closed" | "unsaved" | "saving";
 
@@ -289,7 +343,7 @@ export function openDocument(): Promise<OpenOutcome> {
   return invoke("open_document");
 }
 
-// Opens the file of the notice "arrived". On "unsaved", the page asks the user. The
+// Opens the file of the notice "arrived", as a template if its name ends in ".json". On "unsaved", the page asks the user. The
 // token still works then: after closeDocument(true), the page calls this again. The
 // same goes for the error "updating", once the update has failed. After any other answer
 // the token is used up. "gone" means that it was before, or that too many files came
@@ -366,9 +420,47 @@ export function deleteSealKey(): Promise<KeyOutcome> {
 
 // Without `force`, unsaved work stays. After "closeAsked", the app also ends if this
 // answers "closed". It forgets that the user wanted that as soon as it accepts values,
-// opens a document, or answers "unsaved" or "saving" to a call without `force`.
+// opens a document or a template, hears by templateChanged that the user goes on, or
+// answers "unsaved" or "saving" to a call without `force`.
 export function closeDocument(force: boolean): Promise<CloseOutcome> {
   return invoke("close_document", { force });
+}
+
+// Opens an empty template, or the starter agreement with this name. It has no file yet.
+// "unsaved" as for openDocument: there is unsaved work, whatever is open.
+export function newTemplate(starter: string | null): Promise<OpenOutcome> {
+  return invoke("new_template", { starter });
+}
+
+export function starters(): Promise<Starter[]> {
+  return invoke("starters");
+}
+
+// Shows the system's dialog, and opens the file as a template.
+export function openTemplate(): Promise<OpenOutcome> {
+  return invoke("open_template");
+}
+
+// null if no template is open. Only called when the page is loaded and after an opening,
+// since the numbers of the answers before are refused from then on.
+export function getTemplate(): Promise<TemplateView | null> {
+  return invoke("template");
+}
+
+// Tells the app the number of the page's last change. `template` is the id of the view.
+// `goesOn` says that the user went on working, and so doesn't want to end the app after
+// all. Without it, this only asks whether anything is unsaved.
+export function templateChanged(
+  template: number,
+  change: number,
+  goesOn: boolean,
+): Promise<TemplateChanged> {
+  return invoke("template_changed", { template, change, goesOn });
+}
+
+// As closeDocument, for a template.
+export function closeTemplate(force: boolean): Promise<CloseOutcome> {
+  return invoke("close_template", { force });
 }
 
 // Called once, when the page can show notices. What the app had to say before is

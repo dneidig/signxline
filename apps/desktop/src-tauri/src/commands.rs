@@ -1,5 +1,6 @@
 //! What the page can call. A new command also goes into `configure`, `build.rs`,
-//! `capabilities/main.json` and `src/api.ts`.
+//! `capabilities/main.json` and `src/api.ts`. Those for templates are in
+//! `template_commands.rs`.
 //!
 //! The errors are for developers. The page has its own text for each command
 //! that fails, and for each `UpdateError`.
@@ -10,7 +11,7 @@
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -28,6 +29,8 @@ use crate::notice::{Notice, Notices};
 use crate::save::{self, SaveError, SaveOutcome, Unlock};
 use crate::seal_key::{KeyError, KeyOutcome, Passphrase, SealKeyInfo, SealKeys};
 use crate::settings::SettingsStore;
+use crate::template::TemplateError;
+pub(crate) use crate::template_commands::*;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
 use crate::workers::Workers;
 
@@ -307,18 +310,55 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
 
 /// An error whose display form is only its name, perhaps with that of another such
 /// error, which says nothing about the document or a file. So it can be logged.
-trait NameOnly: Display {}
+pub(crate) trait NameOnly: Display {}
 
 impl NameOnly for DocumentError {}
 impl NameOnly for SaveError {}
 impl NameOnly for KeyError {}
+impl NameOnly for TemplateError {}
 
 /// Logs the error.
-fn logged<T, E: NameOnly>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
+pub(crate) fn logged<T, E: NameOnly>(
+    log: &PageLog,
+    command: &str,
+    result: Result<T, E>,
+) -> Result<T, E> {
     if let Err(error) = &result {
         log.warning(&format!("{command} failed: {error}"));
     }
     result
+}
+
+/// What a file is opened as.
+#[derive(Clone, Copy)]
+pub(crate) enum FileKind {
+    Pdf,
+    Template,
+}
+
+impl FileKind {
+    /// For a file from outside, by the end of its name. Everything that isn't called a
+    /// template is a PDF.
+    fn of(path: &Path) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.to_ascii_lowercase().ends_with(".json") {
+            Self::Template
+        } else {
+            Self::Pdf
+        }
+    }
+
+    async fn open(
+        self,
+        documents: &Documents,
+        workers: &Workers,
+        path: PathBuf,
+    ) -> Result<OpenOutcome, DocumentError> {
+        match self {
+            Self::Pdf => documents.open_file(workers, path).await,
+            Self::Template => documents.open_template_file(workers, path).await,
+        }
+    }
 }
 
 /// Asks the person for a file and opens it. The page gets no path, not even of
@@ -327,11 +367,14 @@ fn logged<T, E: NameOnly>(log: &PageLog, command: &str, result: Result<T, E>) ->
 pub(crate) async fn open_document<R: Runtime>(
     app: AppHandle<R>,
 ) -> Result<OpenOutcome, DocumentError> {
-    let result = pick_and_open(&app).await;
+    let result = pick_and_open(&app, FileKind::Pdf).await;
     logged(&app.state::<PageLog>(), "open_document", result)
 }
 
-async fn pick_and_open<R: Runtime>(app: &AppHandle<R>) -> Result<OpenOutcome, DocumentError> {
+pub(crate) async fn pick_and_open<R: Runtime>(
+    app: &AppHandle<R>,
+    kind: FileKind,
+) -> Result<OpenOutcome, DocumentError> {
     let documents = app.state::<Documents>();
     let workers = app.state::<Workers>();
     if !documents.may_open()? {
@@ -340,9 +383,12 @@ async fn pick_and_open<R: Runtime>(app: &AppHandle<R>) -> Result<OpenOutcome, Do
     let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
     let handle = app.clone();
     // On a thread of its own, because it waits for the person.
-    let picked = tauri::async_runtime::spawn_blocking(move || dialogs.pick_pdf(&handle)).await;
-    match picked {
-        Ok(Some(path)) => documents.open_file(&workers, path).await,
+    let picked = tauri::async_runtime::spawn_blocking(move || match kind {
+        FileKind::Pdf => dialogs.pick_pdf(&handle),
+        FileKind::Template => dialogs.pick_template(&handle),
+    });
+    match picked.await {
+        Ok(Some(path)) => kind.open(&documents, &workers, path).await,
         Ok(None) => Ok(OpenOutcome::Cancelled),
         Err(_) => Err(DocumentError::Unreadable),
     }
@@ -378,7 +424,8 @@ async fn take_and_open<R: Runtime>(
     let Some(path) = arrivals.take(&token) else {
         return Ok(OpenOutcome::Gone);
     };
-    let result = documents.open_file(&workers, path.clone()).await;
+    let kind = FileKind::of(&path);
+    let result = kind.open(&documents, &workers, path.clone()).await;
     // Work or an update began while the file was prepared. As above, the page can try
     // again after that.
     if matches!(
@@ -598,11 +645,13 @@ pub(crate) fn watch(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tauri::test::{mock_builder, mock_context, noop_assets};
 
     use super::*;
     use crate::document::tests::{id, one_page, saved};
     use crate::log;
+    use crate::starters;
     use crate::test_pdfs::save_classic;
     use crate::worker::tests::workers;
 
@@ -705,6 +754,72 @@ mod tests {
         let text = log::testing::take();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(text.ends_with(": document ready\n"), "{text}");
+    }
+
+    /// By the end of the name only, whatever is in the file.
+    #[tokio::test]
+    async fn files_are_opened_by_their_names() {
+        let pdf = save_classic(one_page());
+        let template = starters::EMPTY.as_bytes();
+        let opened = || Ok(json!("opened"));
+        for (name, bytes, expected, is_template) in [
+            ("a.JSON", template, opened(), true),
+            ("a.sxl.json", template, opened(), true),
+            (".json", template, opened(), true),
+            ("a.json.pdf", &pdf, opened(), false),
+            ("a", &pdf, opened(), false),
+            ("x.json", &pdf, Ok(json!("problems")), false),
+            ("x.txt", template, Err(DocumentError::Damaged), false),
+        ] {
+            let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+            app.manage(Arrivals::default());
+            app.manage(Documents::default());
+            app.manage(workers());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            app.state::<Arrivals>().put_back("token".into(), path);
+
+            let result = take_and_open(app.handle(), "token".into()).await;
+            let found = result.map(|outcome| match json!(outcome) {
+                Value::Object(mut fields) => fields["kind"].take(),
+                text => text,
+            });
+            assert_eq!(found, expected, "{name}");
+            let documents = app.state::<Documents>();
+            assert_eq!(documents.template().is_some(), is_template, "{name}");
+            let is_document = expected == opened() && !is_template;
+            assert_eq!(documents.view().is_some(), is_document, "{name}");
+            assert!(!app.state::<Arrivals>().knows("token"), "{name}");
+        }
+    }
+
+    /// The page can name a starter agreement and nothing else.
+    #[test]
+    fn a_new_template_is_empty_or_a_starter() {
+        log::testing::install();
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        app.manage(PageLog::default());
+        app.manage(Documents::default());
+        log::testing::take();
+        let new =
+            |name: Option<&str>| new_template(app.state(), app.state(), name.map(str::to_owned));
+        for starter in starters::all() {
+            let name = json!(starter)["name"].as_str().unwrap().to_owned();
+            assert_eq!(new(Some(&name)), Ok(OpenOutcome::Opened));
+            let view = template(app.state()).unwrap();
+            assert_eq!(view.name, starter.title);
+            assert_eq!(view.content, starter.content);
+            assert!(!view.unsaved);
+        }
+        assert_eq!(new(None), Ok(OpenOutcome::Opened));
+        assert_eq!(new(Some("secret")), Err(DocumentError::Refused));
+        let view = template(app.state()).unwrap();
+        assert_eq!(view.name, "Untitled template");
+        assert_eq!(view.content, starters::EMPTY);
+        let text = log::testing::take();
+        assert!(text.ends_with(": new_template failed: Refused\n"), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     #[test]

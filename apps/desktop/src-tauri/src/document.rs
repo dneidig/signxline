@@ -1,5 +1,6 @@
 //! The open document: what the person filled in and placed, and whether that is
-//! saved (Plan 4.2 spec §3 and §7.1).
+//! saved (Plan 4.2 spec §3 and §7.1). Or the open template, whose own part is in
+//! `template.rs` (Plan 4.3 spec §5.1): only one of the two is open.
 //!
 //! The app keeps the prepared file and the values. The page gets a name without
 //! a folder, sizes, fields and images, and never a path or the bytes of a file.
@@ -19,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::commands::one_line;
 use crate::items::{Choice, Field, Item, ItemKind, Kind, PageSize, Rect};
 use crate::save::{self, Place, SaveError};
-use crate::worker_protocol::{Answer, CAP, Reason, Reply, Request, WorkerFailure};
+use crate::template::{OpenTemplate, TemplateChanged, TemplateError, TemplateView};
+use crate::template_problems::ProblemList;
+use crate::worker_protocol::{Answer, CAP, MAX_TEMPLATE, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
 
 /// The most bytes of a file, which goes to the worker in one frame.
@@ -97,8 +100,8 @@ impl From<io::Error> for DocumentError {
     }
 }
 
-/// What became of a request to open a document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// What became of a request to open a document or a template.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum OpenOutcome {
     Opened,
@@ -108,6 +111,25 @@ pub(crate) enum OpenOutcome {
     Unsaved,
     /// The token of a file from outside is of no file any more.
     Gone,
+    /// The file isn't a template that the format allows. What was open stays. Serde
+    /// wants such a variant last.
+    #[serde(untagged)]
+    Problems(OpenProblems),
+}
+
+/// The page tells this from the other outcomes, which are texts, by the `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct OpenProblems {
+    kind: &'static str,
+    #[serde(flatten)]
+    list: ProblemList,
+}
+
+impl From<ProblemList> for OpenOutcome {
+    fn from(list: ProblemList) -> Self {
+        let kind = "problems";
+        Self::Problems(OpenProblems { kind, list })
+    }
 }
 
 /// What became of a request to close the document.
@@ -611,9 +633,19 @@ impl Open {
     }
 }
 
+/// What can be open.
+enum Thing {
+    Document(Box<Open>),
+    Template(OpenTemplate),
+}
+
+/// `open` and `template` are never both there: only [`State::put`] sets them.
 #[derive(Default)]
 struct State {
     open: Option<Open>,
+    template: Option<OpenTemplate>,
+    /// The last ID that a template had. They have numbers of their own.
+    last_template: u32,
     /// The files that a worker prepares now, each by a number of its own.
     opening: BTreeMap<u32, Handle>,
     /// The number of the last one.
@@ -637,6 +669,7 @@ impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("State")
             .field("open", &self.open)
+            .field("template", &self.template)
             .field("signature", &self.signature.as_ref().map(Vec::len))
             .field("initials", &self.initials.as_ref().map(Vec::len))
             .field("saving", &self.saving)
@@ -647,16 +680,41 @@ impl fmt::Debug for State {
 }
 
 impl State {
-    fn is_unsaved(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|open| open.unsaved || open.send.unsaved)
+    /// Opens this in the place of what was open.
+    fn put(&mut self, thing: Thing) {
+        (self.open, self.template) = match thing {
+            Thing::Document(open) => (Some(*open), None),
+            Thing::Template(template) => (None, Some(template)),
+        };
+        // That was about the thing before.
+        self.close_asked = false;
     }
 
-    /// Whether this is the file of the open document, or of one that is being opened.
+    fn next_template(&mut self) -> u32 {
+        self.last_template = self.last_template.wrapping_add(1);
+        self.last_template
+    }
+
+    fn is_unsaved(&self) -> bool {
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.unsaved || open.send.unsaved)
+            || self.template.as_ref().is_some_and(OpenTemplate::is_unsaved)
+    }
+
+    /// Whether this is the file of what is open, or of something that is being opened.
     fn is_open_file(&self, file: &Handle) -> bool {
         let open = self.open.iter().map(|open| &open.original);
-        open.chain(self.opening.values()).any(|own| own == file)
+        open.chain(self.opening.values()).any(|own| own == file) || self.is_template_file(file)
+    }
+
+    /// The template's file isn't kept open, because Windows couldn't replace it then. So
+    /// what is at its path now is opened here. One that was moved since, or that can't be
+    /// opened, isn't known any more.
+    fn is_template_file(&self, file: &Handle) -> bool {
+        let path = self.template.as_ref().and_then(OpenTemplate::path);
+        let own = path.and_then(|path| open_regular(path).ok());
+        own.and_then(|own| Handle::from_file(own).ok())
+            .is_some_and(|own| own == *file)
     }
 
     fn may_close(&self) -> bool {
@@ -843,7 +901,8 @@ impl Documents {
     }
 
     /// Each change is made in one step after all checks, so what is in the lock
-    /// is always whole. File replacement holds it through the final rename.
+    /// is always whole. File replacement holds it through the final rename, and looks at
+    /// the file of an open template.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -893,10 +952,94 @@ impl Documents {
         }
         state.opened = state.opened.wrapping_add(1);
         open.id = state.opened;
-        state.open = Some(open);
-        // That was about the document before.
-        state.close_asked = false;
+        state.put(Thing::Document(Box::new(open)));
         Ok(OpenOutcome::Opened)
+    }
+
+    /// Opens a template that isn't in a file: one of the app's own, so no worker checks it.
+    pub(crate) fn new_template(
+        &self,
+        title: &str,
+        content: String,
+    ) -> Result<OpenOutcome, DocumentError> {
+        self.put_template(one_line(title, MAX_NAME_CHARS), None, content)
+    }
+
+    /// Reads the file, has a worker check it, and opens what the worker gives back unless
+    /// there is unsaved work by then.
+    pub(crate) async fn open_template_file(
+        &self,
+        workers: &Workers,
+        path: PathBuf,
+    ) -> Result<OpenOutcome, DocumentError> {
+        let read = tauri::async_runtime::spawn_blocking(move || read_template(&path)).await;
+        let (name, path, file, bytes) = read.unwrap_or(Err(DocumentError::Unreadable))?;
+        // Until the template is open, which knows its path.
+        let _opening = self.begin_opening(file);
+        let Answer { reply, mut bytes } = workers
+            .call(Request::TemplateCheck, vec![bytes], Deadline::Template)
+            .await?;
+        match reply {
+            Reply::Template { .. } => {
+                let content = bytes.pop().and_then(|file| String::from_utf8(file).ok());
+                let content = content.ok_or(DocumentError::Crashed)?;
+                self.put_template(name, Some(path), content)
+            }
+            Reply::Problems(list) => Ok(list.into()),
+            _ => Err(DocumentError::Crashed),
+        }
+    }
+
+    fn put_template(
+        &self,
+        name: String,
+        path: Option<PathBuf>,
+        content: String,
+    ) -> Result<OpenOutcome, DocumentError> {
+        let mut state = self.lock();
+        state.check_held()?;
+        if !state.may_close() {
+            return Ok(OpenOutcome::Unsaved);
+        }
+        let id = state.next_template();
+        let template = OpenTemplate::new(id, name, path, content);
+        state.put(Thing::Template(template));
+        Ok(OpenOutcome::Opened)
+    }
+
+    /// The open template for a page that was just loaded or has just opened it. Each answer
+    /// has another ID, and the ones before are refused from then on.
+    pub(crate) fn template(&self) -> Option<TemplateView> {
+        let mut state = self.lock();
+        state.template.as_ref()?;
+        let id = state.next_template();
+        state.template.as_mut().map(|template| template.renew(id))
+    }
+
+    /// The page has changes up to this number, whose content may follow later. Also during
+    /// an update that replaces the app: the template counts as unsaved then. `goes_on` says
+    /// that the person went on working, and so doesn't want to end the app after all. Without
+    /// it, the page only asks whether anything is unsaved.
+    pub(crate) fn template_changed(
+        &self,
+        id: u32,
+        change: u64,
+        goes_on: bool,
+    ) -> Result<TemplateChanged, TemplateError> {
+        let mut state = self.lock();
+        let template = state.template.as_mut().filter(|open| open.id() == id);
+        let unsaved = template.map(|template| {
+            template.changed(change);
+            template.is_unsaved()
+        });
+        if state.held {
+            return Err(TemplateError::Updating);
+        }
+        let Some(unsaved) = unsaved else {
+            return Ok(TemplateChanged::NoTemplate);
+        };
+        state.close_asked &= !goes_on;
+        Ok(TemplateChanged::Known { unsaved })
     }
 
     /// Keeps what the person filled in and placed. If any of it can't be, it
@@ -1066,7 +1209,7 @@ impl Documents {
         answer.bytes.pop().ok_or(DocumentError::Crashed)
     }
 
-    /// Drops the document and its values. The two images stay. Also returns
+    /// Drops the document and its values, or the template. The two images stay. Also returns
     /// whether the person wanted to end the app, which can end now.
     ///
     /// Without `force`, unsaved work stays. That is also how the page says that
@@ -1082,6 +1225,7 @@ impl Documents {
             return (CloseOutcome::Unsaved, false);
         }
         state.open = None;
+        state.template = None;
         (CloseOutcome::Closed, mem::take(&mut state.close_asked))
     }
 
@@ -1171,19 +1315,37 @@ pub(crate) fn open_regular(path: &Path) -> Result<File, DocumentError> {
 
 /// The file's name for the page, what identifies the file, and its bytes.
 fn read_file(path: &Path) -> Result<(String, Handle, Vec<u8>), DocumentError> {
+    let (file, bytes) = read_regular(path, MAX_BYTES)?;
+    Ok((page_name(path), file, bytes))
+}
+
+/// As [`read_file`], with the real path: a save replaces the file and not a link to it.
+/// The bytes are of that path, or they could be of another file than it.
+fn read_template(path: &Path) -> Result<(String, PathBuf, Handle, Vec<u8>), DocumentError> {
+    let real = fs::canonicalize(path)?;
+    let (file, bytes) = read_regular(&real, MAX_TEMPLATE as u64)?;
+    Ok((page_name(path), real, file, bytes))
+}
+
+/// What identifies a regular file, and its bytes, if there are at most this many.
+fn read_regular(path: &Path, most: u64) -> Result<(Handle, Vec<u8>), DocumentError> {
     let file = open_regular(path)?;
-    if file.metadata()?.len() > MAX_BYTES {
+    if file.metadata()?.len() > most {
         return Err(DocumentError::TooLarge);
     }
     let mut bytes = Vec::new();
     // It can grow while it is read.
-    (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BYTES {
+    (&file).take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
         return Err(DocumentError::TooLarge);
     }
+    Ok((Handle::from_file(file)?, bytes))
+}
+
+/// The file's name without its folder.
+fn page_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = one_line(&name, MAX_NAME_CHARS);
-    Ok((name, Handle::from_file(file)?, bytes))
+    one_line(&name, MAX_NAME_CHARS)
 }
 
 // ---------------------------------------------------------------- the page
@@ -2875,5 +3037,304 @@ mod send_tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         d.close(true);
         assert_eq!(write(false, false), Ok(true));
+    }
+}
+
+/// The template beside the document: one of them is open, and the same locks hold for both.
+#[cfg(test)]
+mod template_tests {
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::{
+        tests::{form, id, is_unsaved, one_page, unsaved},
+        *,
+    };
+    use crate::starters::EMPTY;
+    use crate::test_pdfs::save_classic;
+    use crate::worker::tests::workers;
+
+    const KNOWN: TemplateChanged = TemplateChanged::Known { unsaved: true };
+
+    fn template() -> Documents {
+        let documents = Documents::default();
+        let result = documents.new_template("Untitled", EMPTY.into());
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+        documents
+    }
+
+    /// As the page does after an opening.
+    fn template_id(documents: &Documents) -> u32 {
+        documents.template().unwrap().id
+    }
+
+    fn changed_template() -> Documents {
+        let documents = template();
+        let id = template_id(&documents);
+        assert_eq!(documents.template_changed(id, 1, true), Ok(KNOWN));
+        documents
+    }
+
+    fn file(name: &str, bytes: &[u8]) -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    async fn open_pdf(documents: &Documents) -> Result<OpenOutcome, DocumentError> {
+        let (_dir, path) = file("a.pdf", &save_classic(one_page()));
+        documents.open_file(&workers(), path).await
+    }
+
+    async fn open_file(documents: &Documents) -> Result<OpenOutcome, DocumentError> {
+        let (_dir, path) = file("a.sxl.json", EMPTY.as_bytes());
+        documents.open_template_file(&workers(), path).await
+    }
+
+    fn has(documents: &Documents) -> (bool, bool) {
+        let state = documents.lock();
+        (state.open.is_some(), state.template.is_some())
+    }
+
+    #[tokio::test]
+    async fn one_thing_is_open() {
+        let documents = form();
+        assert_eq!(open_file(&documents).await, Ok(OpenOutcome::Opened));
+        assert_eq!(has(&documents), (false, true));
+        assert!(documents.view().is_none());
+        assert_eq!(open_pdf(&documents).await, Ok(OpenOutcome::Opened));
+        assert_eq!(has(&documents), (true, false));
+        assert!(documents.template().is_none());
+
+        let documents = unsaved();
+        assert_eq!(open_file(&documents).await, Ok(OpenOutcome::Unsaved));
+        let result = documents.new_template("New", EMPTY.into());
+        assert_eq!(result, Ok(OpenOutcome::Unsaved));
+        assert_eq!(has(&documents), (true, false));
+
+        let documents = changed_template();
+        assert_eq!(open_pdf(&documents).await, Ok(OpenOutcome::Unsaved));
+        assert_eq!(open_file(&documents).await, Ok(OpenOutcome::Unsaved));
+        assert_eq!(has(&documents), (false, true));
+        assert_eq!(documents.template().unwrap().name, "Untitled");
+    }
+
+    #[tokio::test]
+    async fn nothing_replaces_what_is_being_sent() {
+        let documents = form();
+        let sending = documents.hold_send().unwrap();
+        assert_eq!(open_file(&documents).await, Ok(OpenOutcome::Unsaved));
+        drop(sending);
+        assert_eq!(open_file(&documents).await, Ok(OpenOutcome::Opened));
+    }
+
+    #[test]
+    fn an_old_id_is_refused() {
+        let documents = template();
+        let first = template_id(&documents);
+        let second = template_id(&documents);
+        assert!(second > first);
+        let old = documents.template_changed(first, 1, true);
+        assert_eq!(old, Ok(TemplateChanged::NoTemplate));
+        assert!(!is_unsaved(&documents));
+        assert_eq!(documents.template_changed(second, 1, true), Ok(KNOWN));
+        // Nor is an ID used again for another template.
+        assert_eq!(documents.close(true).0, CloseOutcome::Closed);
+        let none = documents.template_changed(second, 2, true);
+        assert_eq!(none, Ok(TemplateChanged::NoTemplate));
+        documents.new_template("New", EMPTY.into()).unwrap();
+        assert!(template_id(&documents) > second);
+        // Documents have numbers of their own.
+        assert_eq!(id(&form()), 0);
+        let forms = (json!(KNOWN), json!(TemplateChanged::NoTemplate));
+        let expected = json!({ "kind": "known", "unsaved": true });
+        assert_eq!(forms, (expected, json!({ "kind": "noTemplate" })));
+    }
+
+    #[test]
+    fn only_going_on_drops_the_wish_to_end() {
+        let documents = changed_template();
+        let id = template_id(&documents);
+        // For a new number and for one that is known.
+        for change in [2, 2, 1] {
+            assert!(!documents.ask_to_close());
+            assert_eq!(documents.template_changed(id, change, false), Ok(KNOWN));
+            assert!(documents.is_close_asked(), "{change}");
+            assert_eq!(documents.template_changed(id, change, true), Ok(KNOWN));
+            assert!(!documents.is_close_asked(), "{change}");
+        }
+        // A late call of the page before says nothing.
+        assert!(!documents.ask_to_close());
+        documents.template_changed(id - 1, 3, true).unwrap();
+        assert!(documents.is_close_asked());
+    }
+
+    #[test]
+    fn closing_a_template_ends_the_app_that_was_asked_to_end() {
+        let documents = changed_template();
+        assert!(!documents.ask_to_close());
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, true));
+        assert_eq!(has(&documents), (false, false));
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, false));
+    }
+
+    #[test]
+    fn closing_the_window_asks_for_a_template() {
+        // Only the number was told, no content.
+        let documents = changed_template();
+        assert!(!documents.ask_to_close());
+        assert_eq!(documents.close(false), (CloseOutcome::Unsaved, false));
+        assert!(!documents.is_close_asked());
+        assert_eq!(has(&documents), (false, true));
+        assert!(template().ask_to_close());
+    }
+
+    #[tokio::test]
+    async fn opening_drops_the_wish_to_end() {
+        for kind in ["new", "file", "pdf"] {
+            let documents = template();
+            documents.lock().close_asked = true;
+            let result = match kind {
+                "new" => documents.new_template("New", EMPTY.into()),
+                "file" => open_file(&documents).await,
+                _ => open_pdf(&documents).await,
+            };
+            assert_eq!(result, Ok(OpenOutcome::Opened), "{kind}");
+            let closed = documents.close(false);
+            assert_eq!(closed, (CloseOutcome::Closed, false), "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_update_waits_for_a_template() {
+        let documents = changed_template();
+        assert!(!documents.hold());
+        assert!(template().hold());
+    }
+
+    #[tokio::test]
+    async fn a_change_during_an_update_counts() {
+        let documents = template();
+        let id = template_id(&documents);
+        assert!(documents.hold());
+        let updating = Err(TemplateError::Updating);
+        assert_eq!(documents.template_changed(id, 1, true), updating);
+        assert!(is_unsaved(&documents));
+        let result = documents.new_template("New", EMPTY.into());
+        assert_eq!(result, Err(DocumentError::Updating));
+        assert_eq!(open_file(&documents).await, Err(DocumentError::Updating));
+        documents.release();
+        assert!(!documents.hold());
+        let view = documents.template().unwrap();
+        assert_eq!((view.change, view.missing), (1, true));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_no_template_closes_nothing() {
+        let documents = template();
+        let (_dir, path) = file("secret.json", br#"{"secret":1}"#);
+        let result = documents.open_template_file(&workers(), path).await;
+        let outcome = result.unwrap();
+        assert!(!format!("{outcome:?}").contains("secret"), "{outcome:?}");
+        let found = json!(outcome);
+        assert_eq!(found["kind"], "problems");
+        assert!(!found["first"].as_array().unwrap().is_empty());
+        assert_eq!(found["more"], 0);
+        assert_eq!(found.as_object().unwrap().len(), 3);
+        assert_eq!(documents.template().unwrap().name, "Untitled");
+        // The others are still texts.
+        assert_eq!(json!(OpenOutcome::Opened), "opened");
+        assert_eq!(json!(OpenOutcome::Gone), "gone");
+    }
+
+    #[tokio::test]
+    async fn a_long_file_is_not_read_whole() {
+        let (_dir, path) = file("a.json", b"");
+        // Only the length: nothing is written.
+        let long = OpenOptions::new().write(true).open(&path).unwrap();
+        long.set_len(MAX_TEMPLATE as u64 + 1).unwrap();
+        let (documents, workers) = (Documents::default(), workers());
+        let result = documents.open_template_file(&workers, path.clone()).await;
+        assert_eq!(result, Err(DocumentError::TooLarge));
+        assert_eq!(workers.started(), 0);
+        long.set_len(MAX_TEMPLATE as u64).unwrap();
+        assert!(read_template(&path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipe_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        let status = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(status.unwrap().success());
+        let (documents, workers) = (Documents::default(), workers());
+        let result = documents.open_template_file(&workers, path).await;
+        assert_eq!(result, Err(DocumentError::Damaged));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_opens_its_file() {
+        let (dir, path) = file("real.sxl.json", EMPTY.as_bytes());
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let documents = Documents::default();
+        let result = documents.open_template_file(&workers(), link).await;
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+        let real = fs::canonicalize(&path).unwrap();
+        let state = documents.lock();
+        let open = state.template.as_ref().unwrap();
+        assert_eq!(open.path(), Some(real.as_path()));
+        drop(state);
+        assert_eq!(documents.template().unwrap().name, "link.json");
+    }
+
+    /// As `a_file_is_known_while_it_is_opened` shows for a PDF.
+    #[tokio::test]
+    async fn a_template_is_known_while_it_is_checked() {
+        let (_dir, path) = file("a.sxl.json", EMPTY.as_bytes());
+        let handle = Handle::from_path(&path).unwrap();
+        let (documents, workers) = (Documents::default(), workers());
+        {
+            let mut opening = pin!(documents.open_template_file(&workers, path.clone()));
+            // The file is read on another thread first. Nobody asks again after the poll
+            // that gives it to a worker, so the template can't be open yet.
+            while documents.lock().opening.is_empty() {
+                let once = poll_fn(|cx| Poll::Ready(opening.as_mut().poll(cx).is_pending()));
+                assert!(once.await);
+                tokio::task::yield_now().await;
+            }
+            assert!(documents.lock().template.is_none());
+            assert!(documents.is_open_file(&handle));
+            // It is given up.
+        }
+        assert!(!documents.is_open_file(&handle));
+    }
+
+    /// By the two ways in which the app writes to a place that the person chose: the
+    /// export of the seal key asks `with_open_files`, a copy and a download `write_checked`.
+    #[tokio::test]
+    async fn nothing_is_written_over_a_template() {
+        let (_dir, path) = file("a.sxl.json", EMPTY.as_bytes());
+        let documents = Documents::default();
+        let opened = documents.open_template_file(&workers(), path.clone()).await;
+        assert_eq!(opened, Ok(OpenOutcome::Opened));
+        assert!(documents.lock().opening.is_empty());
+        let handle = Handle::from_path(&path).unwrap();
+        assert!(documents.with_open_files(|is_open| is_open(&handle)));
+        let write = || save::write_checked(&documents, &path, b"x", |_, _| false, || false);
+        assert_eq!(write(), Err(SaveError::IsOriginal));
+        assert_eq!(fs::read(&path).unwrap(), EMPTY.as_bytes());
+
+        documents.close(true);
+        assert!(!documents.with_open_files(|is_open| is_open(&handle)));
+        drop(handle);
+        assert_eq!(write(), Ok(true));
     }
 }

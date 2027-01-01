@@ -284,6 +284,12 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
         Some(self.pdf.clone())
     }
 
+    /// None, so that the PDF stays open for the commands that need it.
+    fn pick_template(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
     /// Beside the file, with the name that is offered.
     fn save_target(&self, _app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
         self.shown.fetch_add(1, Ordering::Relaxed);
@@ -506,9 +512,10 @@ fn args(command: &str) -> Value {
         "set_send_entries" => {
             json!({"document":0,"revision":1,"entries":{"signers":[],"subject":"","message":"","inOrder":false}})
         }
-        "close_document" => json!({ "force": false }),
+        "close_document" | "close_template" => json!({ "force": false }),
         "import_seal_key" => json!({ "filePassword": "", "passphrase": "0123456789" }),
         "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
+        "new_template" => json!({ "starter": null }),
         // No file has this one.
         "open_dropped" => json!({ "token": "0".repeat(32) }),
         "page_error" => json!({ "text": "from a test" }),
@@ -517,6 +524,7 @@ fn args(command: &str) -> Value {
         "set_auto_check" => json!({ "enabled": true }),
         "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
         "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
+        "template_changed" => json!({ "template": 1, "change": 1, "goesOn": true }),
         "install_update" => json!({ "version": "1.3.0" }),
         "watch" => json!({ "channel": "__CHANNEL__:7" }),
         _ => json!({}),

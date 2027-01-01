@@ -204,7 +204,7 @@ pub(crate) enum KeyError {
     /// The person chose the file in which the app itself keeps the key.
     #[error("IsOwnFile")]
     IsOwnFile,
-    /// The person chose the file of the document that is open or being opened.
+    /// The person chose the file of what is open or being opened.
     #[error("IsOriginal")]
     IsOriginal,
     /// A file can't be read or written.
