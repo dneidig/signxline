@@ -188,3 +188,32 @@ fn the_built_app_renders_a_page() {
     let info = reader.next_frame(&mut pixels).unwrap();
     assert_eq!(info.width, 100);
 }
+
+#[test]
+fn the_built_app_checks_a_template() {
+    let template = json!({
+        "format": "signxline-template",
+        "version": 1,
+        "title": "Untitled template",
+        "language": "en-US",
+        "page": { "size": "letter" },
+        "roles": [],
+        "variables": [],
+        "body": { "type": "doc", "content": [{ "type": "paragraph" }] },
+    });
+    let header = json!({
+        "version": 1,
+        "parent": std::process::id(),
+        "request": "template_check"
+    });
+    let (out, status) = run_worker(&header, &[template.to_string().into_bytes()]);
+    assert_eq!(status.code(), Some(0));
+    let (tag, answer, rest) = split_frame(&out);
+    assert_eq!(tag, b'J');
+    let expected = br#"{"ok":{"template":{"title":"Untitled template"}}}"#;
+    assert_eq!(answer, expected);
+    let (tag, file, rest) = split_frame(rest);
+    assert_eq!(tag, b'B');
+    assert!(rest.is_empty(), "{} bytes more", rest.len());
+    assert_eq!(serde_json::from_slice::<Value>(file).unwrap(), template);
+}

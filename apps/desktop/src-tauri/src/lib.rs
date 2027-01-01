@@ -13,6 +13,9 @@ mod notice;
 mod save;
 mod seal_key;
 mod settings;
+#[doc(hidden)]
+pub mod template_problems;
+mod template_requests;
 #[cfg(test)]
 mod test_pdfs;
 mod update;

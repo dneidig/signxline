@@ -462,6 +462,7 @@ mod tests {
             Request::Render { .. } => Deadline::Render,
             Request::Build(_) => Deadline::Build,
             Request::Verify { .. } | Request::Echo(_) => Deadline::Verify,
+            Request::TemplateCheck | Request::TemplatePreview { .. } => Deadline::Template,
         };
         workers().call(request, bytes, deadline).await
     }

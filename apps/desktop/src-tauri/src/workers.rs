@@ -50,6 +50,8 @@ pub const RENDER: Duration = Duration::from_secs(20);
 pub const BUILD: Duration = Duration::from_secs(120);
 /// The deadline to verify a sealed copy.
 pub const VERIFY: Duration = Duration::from_secs(120);
+/// The deadline to check a template, or to draw a draft of one.
+pub const TEMPLATE: Duration = Duration::from_secs(60);
 
 /// What the test worker writes before its answer: everything before it is
 /// the test runner's.
@@ -67,6 +69,7 @@ pub enum Deadline {
     Render,
     Build,
     Verify,
+    Template,
 }
 
 /// The deadlines of the calls. A worker that misses its deadline is killed;
@@ -79,6 +82,7 @@ pub struct Deadlines {
     pub render: Duration,
     pub build: Duration,
     pub verify: Duration,
+    pub template: Duration,
 }
 
 impl Deadlines {
@@ -89,6 +93,7 @@ impl Deadlines {
         render: RENDER,
         build: BUILD,
         verify: VERIFY,
+        template: TEMPLATE,
     };
 
     /// The same deadline for every call, and for the start.
@@ -99,6 +104,7 @@ impl Deadlines {
             render: deadline,
             build: deadline,
             verify: deadline,
+            template: deadline,
         }
     }
 
@@ -108,6 +114,7 @@ impl Deadlines {
             Deadline::Render => self.render,
             Deadline::Build => self.build,
             Deadline::Verify => self.verify,
+            Deadline::Template => self.template,
         }
     }
 }
@@ -534,5 +541,27 @@ mod tests {
         assert_eq!(read(&render, &rendered, image).await, Ok(()));
         let other: &[&[u8]] = &[b"not a PNG, but longer than the header of one"];
         assert_eq!(read(&render, &rendered, other).await, crashed);
+    }
+
+    /// What is wrong with a template is an answer of its own.
+    #[tokio::test]
+    async fn a_refused_template_is_crashed() {
+        let refused = json!({ "refused": "password" });
+        let problem = json!({ "place": "none", "code": "invalid", "text": "Wrong." });
+        let problems = json!({ "ok": { "problems": { "first": [problem], "more": 0 } } });
+        for request in [
+            Request::TemplateCheck,
+            Request::TemplatePreview { seconds: 0 },
+        ] {
+            let crashed = Err(WorkerFailure::Crashed);
+            assert_eq!(read(&request, &refused, &[]).await, crashed);
+            assert_eq!(read(&request, &problems, &[]).await, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_template_has_its_own_deadline() {
+        let expected = Duration::from_secs(60);
+        assert_eq!(Deadlines::APP.of(Deadline::Template), expected);
     }
 }

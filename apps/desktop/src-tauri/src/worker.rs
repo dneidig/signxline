@@ -12,6 +12,7 @@
 use std::ffi::OsString;
 use std::io::{self, BufWriter, Read, Write};
 
+use crate::template_requests;
 use crate::worker_limits;
 use crate::worker_protocol::{
     Answered, CAP, Frame, PROTOCOL_VERSION, Preamble, Reason, Refusal, Request, RequestHeader,
@@ -107,6 +108,8 @@ fn answer(request: Request, frames: Vec<Vec<u8>>) -> Result<Encoded, u8> {
         Request::Render { page, width } => worker_requests::render(first(frames)?, page, width),
         Request::Build(build) => worker_requests::build(build, frames),
         Request::Verify { space } => worker_requests::verify(first(frames)?, &space),
+        Request::TemplateCheck => template_requests::check(&first(frames)?),
+        Request::TemplatePreview { seconds } => template_requests::preview(frames, seconds),
     };
     encode(outcome, CAP)
 }

@@ -7,8 +7,10 @@
 //! `{"refused": …}`, then the `B` frames its reply names. A frame longer than
 //! `CAP` is refused from its length alone, before any of its body is read.
 //!
-//! There are four requests: `prepare`, `render`, `build` and `verify`. Test
-//! builds have one more, `echo`.
+//! There are six requests: `prepare`, `render`, `build` and `verify` for a PDF,
+//! `template_check` and `template_preview` for a template (Plan 4.3 spec §5.2).
+//! Test builds have one more, `echo`. A request for a template can have one of
+//! several replies, and is never refused.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -20,6 +22,7 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::items::{Field, Item, ItemKind, PageSize};
+use crate::template_problems::{ProblemList, Undrawable, is_plain};
 
 /// The version of the protocol this build speaks. A worker that gets another
 /// one ends without an answer: after an update in place, a new worker can be
@@ -38,6 +41,15 @@ const MAX_PIXELS: u64 = 32_000_000;
 
 /// The largest space for a seal that the PDF engine makes, in bytes.
 pub(crate) const MAX_SPACE: usize = 128 * 1024;
+
+/// The longest file of a template that the format allows, in bytes.
+pub(crate) const MAX_TEMPLATE: usize = 2 << 20;
+
+/// The longest title that the format allows, in characters.
+const MAX_TITLE: usize = 200;
+
+/// The most pages of a draft that the template crate draws.
+const MAX_DRAFT_PAGES: usize = 500;
 
 /// What a file begins with, as the server asks of one.
 const PDF_HEADER: &[u8] = b"%PDF-";
@@ -251,6 +263,17 @@ pub enum Request {
     /// Whether a sealed copy still has this space for its seal. Its frame is
     /// the copy with the seal's digits set back to `0`.
     Verify { space: Space },
+    /// Checks a template. Its frame is the template.
+    TemplateCheck,
+    /// Draws a draft of a template, made at this time, in seconds since 1970.
+    /// Its frames are the template, then the values as a JSON object of strings.
+    /// They are a frame so that no `Debug` of a request can show one.
+    TemplatePreview { seconds: i64 },
+}
+
+/// Whether this time can be written, with a year of four digits.
+fn has_year(seconds: i64) -> bool {
+    OffsetDateTime::from_unix_timestamp(seconds).is_ok_and(|at| (1..=9999).contains(&at.year()))
 }
 
 /// What a copy is built from, beside the bytes frames.
@@ -281,13 +304,10 @@ impl Build {
     /// Whether the PDF engine takes these values. A page past the end isn't
     /// found here, because only the worker knows how many there are.
     fn is_valid(&self) -> bool {
-        // The time is written with a year of four digits.
-        let has_time = OffsetDateTime::from_unix_timestamp(self.seconds)
-            .is_ok_and(|at| (1..=9999).contains(&at.year()));
         let is_printable = self.id.bytes().all(|byte| matches!(byte, 0x20..=0x7E));
         self.items.iter().all(|item| item.page >= 1)
             && self.space <= MAX_SPACE
-            && has_time
+            && has_year(self.seconds)
             && is_printable
             && !self.id.trim().is_empty()
     }
@@ -300,6 +320,8 @@ impl Request {
             #[cfg(test)]
             Request::Echo(_) => 1,
             Request::Prepare | Request::Render { .. } | Request::Verify { .. } => 1,
+            Request::TemplateCheck => 1,
+            Request::TemplatePreview { .. } => 2,
             Request::Build(build) => {
                 let uses = |kind: ItemKind| build.items.iter().any(|item| item.kind == kind);
                 let signature = uses(ItemKind::Signature);
@@ -316,6 +338,7 @@ impl Request {
         match self {
             Request::Render { page, width } => *page >= 1 && (1..=MAX_SIDE).contains(width),
             Request::Build(build) => build.is_valid(),
+            Request::TemplatePreview { seconds } => has_year(*seconds),
             _ => true,
         }
     }
@@ -359,9 +382,25 @@ pub enum Reply {
     },
     /// No frame follows.
     Verified { same: bool },
+    /// The template is accepted. The frame is the file as it is to be saved.
+    Template {
+        /// For the name that "Save as" proposes, so that the app doesn't have to
+        /// parse the file.
+        title: String,
+    },
+    /// The frame is the draft, a PDF.
+    Draft {
+        pages: Vec<PageSize>,
+        /// The problems of the values that were left out.
+        values: ProblemList,
+    },
+    /// The template isn't accepted, or a limit is passed. No frame follows.
+    Problems(ProblemList),
+    /// The template is accepted, but it can't be drawn. No frame follows.
+    Undrawable(Undrawable),
 }
 
-/// Of a document only how much there is.
+/// Of a document or a template only how much there is.
 impl fmt::Debug for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -380,6 +419,17 @@ impl fmt::Debug for Reply {
             Reply::Rendered => f.write_str("Rendered"),
             Reply::Built { space } => f.debug_struct("Built").field("space", space).finish(),
             Reply::Verified { same } => f.debug_struct("Verified").field("same", same).finish(),
+            Reply::Template { title } => f
+                .debug_struct("Template")
+                .field("title", &title.chars().count())
+                .finish(),
+            Reply::Draft { pages, values } => f
+                .debug_struct("Draft")
+                .field("pages", &pages.len())
+                .field("values", values)
+                .finish(),
+            Reply::Problems(problems) => f.debug_tuple("Problems").field(problems).finish(),
+            Reply::Undrawable(reason) => f.debug_tuple("Undrawable").field(reason).finish(),
         }
     }
 }
@@ -391,11 +441,12 @@ impl Reply {
             #[cfg(test)]
             Reply::Echo(_) => 1,
             Reply::Prepared { .. } | Reply::Rendered | Reply::Built { .. } => 1,
-            Reply::Verified { .. } => 0,
+            Reply::Template { .. } | Reply::Draft { .. } => 1,
+            Reply::Verified { .. } | Reply::Problems(_) | Reply::Undrawable(_) => 0,
         }
     }
 
-    /// Whether this is the kind of reply the request asks for. A copy has a
+    /// Whether this is a kind of reply the request asks for. A copy has a
     /// space for a seal exactly if one was asked for.
     pub fn answers(&self, request: &Request) -> bool {
         match (request, self) {
@@ -405,6 +456,11 @@ impl Reply {
             | (Request::Render { .. }, Reply::Rendered)
             | (Request::Verify { .. }, Reply::Verified { .. }) => true,
             (Request::Build(build), Reply::Built { space }) => space.is_some() == (build.space > 0),
+            (Request::TemplateCheck, Reply::Template { .. } | Reply::Problems(_)) => true,
+            (
+                Request::TemplatePreview { .. },
+                Reply::Draft { .. } | Reply::Problems(_) | Reply::Undrawable(_),
+            ) => true,
             _ => false,
         }
     }
@@ -413,7 +469,9 @@ impl Reply {
     /// with it. A document may have taken its worker over, so the app takes no
     /// index, page or place from it that isn't there, no file that doesn't
     /// begin like a PDF, and no image that doesn't begin like a PNG of the
-    /// width asked for.
+    /// width asked for. The same goes for a template: the app takes no text that
+    /// is longer than the crate's or the format's, and none with a control
+    /// character.
     pub fn is_sound(&self, request: &Request, bytes: &[Vec<u8>]) -> bool {
         let first = bytes.first();
         let file = first.filter(|file| file.starts_with(PDF_HEADER));
@@ -444,8 +502,41 @@ impl Reply {
             }),
             (Reply::Rendered | Reply::Built { .. }, _) => false,
             (Reply::Verified { .. }, _) => true,
+            (Reply::Template { title }, _) => {
+                is_plain(title, MAX_TITLE) && first.is_some_and(|file| is_template_file(file))
+            }
+            // Only a value is left out of a draft.
+            (Reply::Draft { pages, values }, _) => {
+                file.is_some()
+                    && are_draft_pages(pages)
+                    && values.is_sound()
+                    && values.variables() == values.first.len()
+            }
+            // Only a preview has values, whose variables can be named.
+            (Reply::Problems(problems), request) => {
+                let has_values = matches!(request, Request::TemplatePreview { .. });
+                !problems.first.is_empty()
+                    && problems.is_sound()
+                    && (has_values || problems.variables() == 0)
+            }
+            (Reply::Undrawable(reason), _) => reason.is_sound(),
         }
     }
+}
+
+/// Whether a file could be a template. The app never parses one, so it can't
+/// tell more.
+fn is_template_file(file: &[u8]) -> bool {
+    file.len() <= MAX_TEMPLATE && std::str::from_utf8(file).is_ok()
+}
+
+/// Whether a draft can have these pages.
+fn are_draft_pages(pages: &[PageSize]) -> bool {
+    let is_length = |length: f64| length.is_finite() && length > 0.0;
+    (1..=MAX_DRAFT_PAGES).contains(&pages.len())
+        && pages
+            .iter()
+            .all(|page| is_length(page.width) && is_length(page.height))
 }
 
 /// Whether the bytes begin with the header of a PNG of this width, and of a
@@ -502,11 +593,13 @@ pub enum Reason {
 
 impl Reason {
     /// Whether the request can be refused for this: only a build has items,
-    /// and only one of its own can be named.
+    /// and only one of its own can be named. A request for a template can't be
+    /// refused at all: its problems are replies.
     pub fn is_sound(&self, request: &Request) -> bool {
         match (self, request) {
             #[cfg(test)]
             (_, Request::Echo(_)) => true,
+            (_, Request::TemplateCheck | Request::TemplatePreview { .. }) => false,
             (Reason::Unusable { item }, Request::Build(build)) => *item < build.items.len(),
             (Reason::Unusable { .. }, _) => false,
             _ => true,
@@ -579,6 +672,7 @@ pub struct EchoReply {
 mod tests {
     use super::*;
     use crate::items::{Choice, Kind, Rect};
+    use crate::template_problems::{Place, PlacedProblem};
 
     fn raw_header(tag: u8, len: u64) -> Vec<u8> {
         let mut out = vec![tag];
@@ -1084,6 +1178,266 @@ mod tests {
         ] {
             let found = is_valid(&|build| build.id = id.into());
             assert_eq!(found, expected, "ID {id:?}");
+        }
+    }
+
+    // ----------------------------------------------------------- templates
+
+    const CHECK: Request = Request::TemplateCheck;
+    const PREVIEW: Request = Request::TemplatePreview { seconds: 0 };
+
+    const LETTER: PageSize = PageSize {
+        width: 612.0,
+        height: 792.0,
+        rotation: 0,
+    };
+
+    fn problem(place: Place) -> PlacedProblem {
+        PlacedProblem {
+            place,
+            code: "invalid".into(),
+            text: "This value does not fit the field.".into(),
+        }
+    }
+
+    /// A list with this problem so many times.
+    fn list(problem: &PlacedProblem, count: usize) -> ProblemList {
+        ProblemList {
+            first: vec![problem.clone(); count],
+            more: 0,
+        }
+    }
+
+    #[test]
+    fn a_preview_has_a_time_with_a_year() {
+        // The first and the last second of the years 1 to 9999.
+        for (seconds, expected) in [
+            (-62_135_596_800, true),
+            (253_402_300_799, true),
+            (-62_135_596_801, false),
+            (253_402_300_800, false),
+            (i64::MIN, false),
+            (i64::MAX, false),
+        ] {
+            let found = Request::TemplatePreview { seconds }.is_valid();
+            assert_eq!(found, expected, "second {seconds}");
+        }
+        assert!(CHECK.is_valid());
+    }
+
+    /// One reply answers two requests here, so this has a table of its own.
+    #[test]
+    fn template_replies_answer_their_requests() {
+        let some = || list(&problem(Place::None), 1);
+        let echo = EchoReply {
+            env: Vec::new(),
+            open: Vec::new(),
+            limits: Vec::new(),
+        };
+        let prepared = Reply::Prepared {
+            pages: Vec::new(),
+            fields: Vec::new(),
+            unusable: Vec::new(),
+        };
+        let sealable = Reply::Built {
+            space: Some(space()),
+        };
+        // Each reply, whether it answers a check, and whether a preview.
+        let old = [
+            Reply::Echo(echo),
+            prepared,
+            Reply::Rendered,
+            Reply::Built { space: None },
+            sealable,
+            Reply::Verified { same: true },
+        ];
+        let old = old.map(|reply| (reply, false, false));
+        let title = String::new();
+        let draft = Reply::Draft {
+            pages: Vec::new(),
+            values: ProblemList::default(),
+        };
+        let new = [
+            (Reply::Template { title }, true, false),
+            (draft, false, true),
+            (Reply::Problems(some()), true, true),
+            (Reply::Undrawable(Undrawable::NoRoom), false, true),
+        ];
+        for (reply, check, preview) in old.iter().chain(&new) {
+            assert_eq!(reply.answers(&CHECK), *check, "{reply:?}");
+            assert_eq!(reply.answers(&PREVIEW), *preview, "{reply:?}");
+        }
+        for request in [
+            Request::Echo(Echo::default()),
+            Request::Prepare,
+            Request::Render { page: 1, width: 1 },
+            Request::Build(build(&[], 0)),
+            Request::Build(build(&[], 1)),
+            Request::Verify { space: space() },
+        ] {
+            for (reply, ..) in &new {
+                assert!(!reply.answers(&request), "{request:?}, {reply:?}");
+            }
+        }
+
+        assert_eq!((CHECK.frames(), PREVIEW.frames()), (1, 2));
+        let frames = new.map(|(reply, ..)| reply.frames());
+        assert_eq!(frames, [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn replies_that_lie_are_refused() {
+        let pointer = |name: String| problem(Place::Pointer(name));
+        let variable = |name: String| problem(Place::Variable(name));
+
+        // Each text has a longest length, in characters, and no control character.
+        let with_code = |code: String| PlacedProblem {
+            code,
+            ..problem(Place::None)
+        };
+        let with_text = |text: String| PlacedProblem {
+            text,
+            ..problem(Place::None)
+        };
+        let texts: [(&dyn Fn(String) -> PlacedProblem, usize); 4] = [
+            (&pointer, 1000),
+            (&variable, 1000),
+            (&with_code, 50),
+            (&with_text, 1000),
+        ];
+        for (at, (make, longest)) in texts.into_iter().enumerate() {
+            for (text, expected) in [
+                ("\u{e9}".repeat(longest), true),
+                ("x".repeat(longest + 1), false),
+                ("a\nb".into(), false),
+                ("a\u{7f}".into(), false),
+            ] {
+                let reply = Reply::Problems(list(&make(text), 1));
+                assert_eq!(reply.is_sound(&PREVIEW, &[]), expected, "text {at}");
+            }
+        }
+
+        // One problem to 100 of them.
+        for (count, expected) in [(0, false), (1, true), (100, true), (101, false)] {
+            for request in [CHECK, PREVIEW] {
+                let reply = Reply::Problems(list(&problem(Place::None), count));
+                let found = reply.is_sound(&request, &[]);
+                assert_eq!(found, expected, "{count} problems, {request:?}");
+            }
+        }
+
+        // A check has no values.
+        let named = list(&variable("name".into()), 1);
+        let mut mixed = list(&pointer("/title".into()), 1);
+        assert!(Reply::Problems(mixed.clone()).is_sound(&CHECK, &[]));
+        mixed.first.extend(named.first.clone());
+        for problems in [named, mixed] {
+            let reply = Reply::Problems(problems);
+            assert!(reply.is_sound(&PREVIEW, &[]), "{reply:?}");
+            assert!(!reply.is_sound(&CHECK, &[]), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn drafts_that_lie_are_refused() {
+        let file = b"%PDF-1.7".to_vec();
+        let variable = problem(Place::Variable("name".into()));
+        let is_sound = |pages: Vec<PageSize>, values: ProblemList, bytes: &[Vec<u8>]| {
+            Reply::Draft { pages, values }.is_sound(&PREVIEW, bytes)
+        };
+        let files = std::slice::from_ref(&file);
+
+        for (count, expected) in [(0, false), (1, true), (500, true), (501, false)] {
+            let found = is_sound(vec![LETTER; count], ProblemList::default(), files);
+            assert_eq!(found, expected, "{count} pages");
+        }
+        for length in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            let narrow = PageSize {
+                width: length,
+                ..LETTER
+            };
+            let low = PageSize {
+                height: length,
+                ..LETTER
+            };
+            for page in [narrow, low] {
+                let pages = vec![LETTER, page];
+                let found = is_sound(pages, ProblemList::default(), files);
+                assert!(!found, "{length}");
+            }
+        }
+
+        // Only values are left out, and at most 100 of them are listed.
+        for (count, expected) in [(1, true), (100, true), (101, false)] {
+            let found = is_sound(vec![LETTER], list(&variable, count), files);
+            assert_eq!(found, expected, "{count} values");
+        }
+        for place in [Place::None, Place::Pointer("/title".into())] {
+            let mut values = list(&variable, 1);
+            values.first.push(problem(place));
+            let shown = format!("{:?}", values.first);
+            assert!(!is_sound(vec![LETTER], values, files), "{shown}");
+        }
+
+        let wrong = [b"%PDF".to_vec()];
+        assert!(!is_sound(vec![LETTER], ProblemList::default(), &wrong));
+        assert!(!is_sound(vec![LETTER], ProblemList::default(), &[]));
+    }
+
+    #[test]
+    fn templates_that_lie_are_refused() {
+        let is_sound = |title: &str, bytes: &[Vec<u8>]| {
+            let title = title.to_owned();
+            Reply::Template { title }.is_sound(&CHECK, bytes)
+        };
+        for (title, expected) in [
+            ("\u{e9}".repeat(200), true),
+            ("x".repeat(201), false),
+            ("a\nb".into(), false),
+        ] {
+            let found = is_sound(&title, &[b"{}".to_vec()]);
+            assert_eq!(found, expected, "{} bytes", title.len());
+        }
+        // 2 MiB, and one byte more.
+        for (length, expected) in [(2_097_152, true), (2_097_153, false)] {
+            let found = is_sound("Title", &[vec![b' '; length]]);
+            assert_eq!(found, expected, "{length} bytes");
+        }
+        assert!(!is_sound("Title", &[vec![0xFF]]), "no UTF-8");
+        assert!(!is_sound("Title", &[]), "no file");
+    }
+
+    #[test]
+    fn reasons_that_lie_are_refused() {
+        let is_sound = |reason: Undrawable| Reply::Undrawable(reason).is_sound(&PREVIEW, &[]);
+        for id in ["s", "sign_client_2", &"x".repeat(64)] {
+            assert!(is_sound(Undrawable::Spot(id.into())), "{id}");
+        }
+        for id in ["", "S", "1a", "_a", "a-b", "a b", "\u{e9}", &"x".repeat(65)] {
+            assert!(!is_sound(Undrawable::Spot(id.into())), "{id}");
+        }
+        assert!(is_sound(Undrawable::Character('\u{4e2d}')));
+        assert!(!is_sound(Undrawable::Character('\n')));
+        for reason in [Undrawable::NoRoom, Undrawable::Pages, Undrawable::Writer] {
+            assert!(is_sound(reason));
+        }
+    }
+
+    #[test]
+    fn a_template_is_never_refused() {
+        for reason in [
+            Reason::Password,
+            Reason::Signed,
+            Reason::Damaged,
+            Reason::TooLarge,
+            Reason::TooComplex,
+            Reason::Layers,
+            Reason::CannotDraw,
+            Reason::Unusable { item: 0 },
+        ] {
+            for request in [CHECK, PREVIEW] {
+                assert!(!reason.is_sound(&request), "{reason:?}, {request:?}");
+            }
         }
     }
 }
