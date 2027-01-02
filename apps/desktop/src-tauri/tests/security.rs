@@ -526,6 +526,10 @@ fn args(command: &str) -> Value {
         "open_dropped" => json!({ "token": "0".repeat(32) }),
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
+        "preview_page" => json!({ "preview": 1, "page": 1, "width": 100 }),
+        "preview_template" => json!({
+            "template": 1, "change": 1, "complete": true, "content": "{}", "values": {},
+        }),
         "save_copy" => json!({ "document": 1, "seal": false, "passphrase": null }),
         "save_template" => json!({
             "template": 1, "change": 1, "content": "{}", "elsewhere": false, "replace": false,

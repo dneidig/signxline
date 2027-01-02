@@ -17,6 +17,7 @@ mod settings;
 mod starters;
 mod template;
 mod template_commands;
+mod template_preview;
 #[doc(hidden)]
 pub mod template_problems;
 mod template_requests;
@@ -204,6 +205,8 @@ pub fn configure<R: Runtime>(
             commands::page_error,
             commands::page_image,
             commands::page_ready,
+            commands::preview_page,
+            commands::preview_template,
             commands::save_copy,
             commands::save_template,
             commands::seal_key,

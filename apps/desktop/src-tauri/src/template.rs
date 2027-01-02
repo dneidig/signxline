@@ -34,6 +34,9 @@ pub(crate) enum TemplateError {
     /// The system doesn't let the app write there.
     #[error("CantWrite")]
     CantWrite,
+    /// The page sent values that can't be, or asked for a page that isn't there.
+    #[error("Refused")]
+    Refused,
 }
 
 impl From<WorkerFailure> for TemplateError {
@@ -173,6 +176,11 @@ impl OpenTemplate {
             self.is_complete = is_complete;
             self.content = content;
         }
+    }
+
+    /// Whether the content is newer than this change.
+    pub(crate) fn has_newer(&self, change: u64) -> bool {
+        self.content_change > change
     }
 
     /// The content with this number was written to this file. `began_at` is the ID that

@@ -136,6 +136,7 @@ impl Limit {
 pub(crate) struct PageLog {
     ready: AtomicBool,
     document_ready: AtomicBool,
+    template_ready: AtomicBool,
     errors: Limit,
     warnings: Limit,
 }
@@ -145,6 +146,7 @@ impl Default for PageLog {
         Self {
             ready: AtomicBool::new(false),
             document_ready: AtomicBool::new(false),
+            template_ready: AtomicBool::new(false),
             errors: Limit::new("page errors", MAX_ERRORS),
             warnings: Limit::new("warnings about commands", MAX_WARNINGS),
         }
@@ -164,6 +166,13 @@ impl PageLog {
     fn document_ready(&self) {
         if !self.document_ready.swap(true, Ordering::Relaxed) {
             tracing::info!("document ready");
+        }
+    }
+
+    /// The first draft of a template was drawn, as above.
+    pub(crate) fn template_ready(&self) {
+        if !self.template_ready.swap(true, Ordering::Relaxed) {
+            tracing::info!("template ready");
         }
     }
 

@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use serde_json::Value;
+use tauri::ipc::Response;
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::commands::{FileKind, PageLog, close_document, logged, pick_and_open};
@@ -10,6 +12,7 @@ use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome};
 use crate::starters::{self, Starter};
 use crate::template::{TemplateChanged, TemplateError, TemplateView};
+use crate::template_preview::{self, TemplatePreview};
 use crate::template_save::{self, OwnFiles, TemplateSaved, Wanted};
 use crate::workers::Workers;
 
@@ -93,6 +96,53 @@ pub(crate) async fn save_template<R: Runtime>(
     let workers = app.state::<Workers>();
     let result = template_save::save(&documents, &workers, wanted, pick, own).await;
     logged(&app.state::<PageLog>(), "save_template", result)
+}
+
+/// Draws a draft of the template. `change` is the number of the page's last change, and
+/// `complete` says whether all of them are in the content. `values` is read by the app and
+/// not by Tauri, whose error would quote what the person typed.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "three of them are the app's own state"
+)]
+pub(crate) async fn preview_template(
+    documents: State<'_, Documents>,
+    workers: State<'_, Workers>,
+    log: State<'_, PageLog>,
+    template: u32,
+    change: u64,
+    complete: bool,
+    content: String,
+    values: Value,
+) -> Result<TemplatePreview, TemplateError> {
+    let wanted = template_preview::Wanted {
+        template,
+        change,
+        is_complete: complete,
+        content,
+        values,
+    };
+    let result = template_preview::preview(&documents, &workers, wanted).await;
+    if matches!(result, Ok(TemplatePreview::Drawn { .. })) {
+        log.template_ready();
+    }
+    logged(&log, "preview_template", result)
+}
+
+/// A page of the draft as a PNG, in bytes and not as JSON. `preview` is the draft's number.
+/// Nothing if there is a newer one.
+#[tauri::command]
+pub(crate) async fn preview_page(
+    documents: State<'_, Documents>,
+    workers: State<'_, Workers>,
+    log: State<'_, PageLog>,
+    preview: u64,
+    page: u32,
+    width: u32,
+) -> Result<Response, TemplateError> {
+    let result = documents.preview_page(&workers, preview, page, width).await;
+    logged(&log, "preview_page", result).map(Response::new)
 }
 
 /// Closes what is open, as `close_document` does, and like that ends the app if the person

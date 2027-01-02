@@ -39,6 +39,8 @@
     "allow-page-error",
     "allow-page-image",
     "allow-page-ready",
+    "allow-preview-page",
+    "allow-preview-template",
     "allow-save-copy",
     "allow-save-template",
     "allow-seal-key",

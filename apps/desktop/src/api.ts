@@ -278,7 +278,8 @@ export interface TemplateView {
 // "noTemplate" means that no template is open, or that the number was an older one.
 export type TemplateChanged = { kind: "known"; unsaved: boolean } | { kind: "noTemplate" };
 
-// What template_changed and save_template throw. The first only throws "updating".
+// What template_changed, preview_template, preview_page and save_template throw. The first
+// only throws "updating".
 export interface TemplateError {
   kind:
     // An update is replacing the app, which then starts again. The change counts as unsaved.
@@ -289,8 +290,34 @@ export interface TemplateError {
     | "crashed"
     // The user chose a file in which the app keeps something of its own.
     | "ownFile"
-    | "cantWrite";
+    | "cantWrite"
+    // The page sent values that aren't allowed, or asked for a page that isn't there.
+    | "refused";
 }
+
+// Why a template can't be drawn: the signing spot with this ID is too wide for its place,
+// no font has this character, something doesn't fit, there are too many pages, or the PDF
+// couldn't be written.
+export type Undrawable = { spot: string } | { character: string } | "no_room" | "pages" | "writer";
+
+export type TemplatePreview =
+  | {
+      kind: "drawn";
+      // The draft's number, for previewPage.
+      preview: number;
+      pages: PageSize[];
+      // Those of single values, which aren't in the draft.
+      values: ProblemList;
+    }
+  // The format doesn't allow the content, or there is no draft with these values.
+  | ({ kind: "problems" } & ProblemList)
+  | { kind: "undrawable"; reason: Undrawable }
+  // A newer preview or a save took its place, or the template was closed or loaded again.
+  // Two calls with the same `change` can overtake each other. So if this answers the page's
+  // last call and no save ended it, the page asks again.
+  | { kind: "superseded" }
+  // As in TemplateChanged.
+  | { kind: "noTemplate" };
 
 export type TemplateSaved =
   | {
@@ -486,6 +513,24 @@ export function templateChanged(
   goesOn: boolean,
 ): Promise<TemplateChanged> {
   return invoke("template_changed", { template, change, goesOn });
+}
+
+// Draws a draft of the template with these values, by the IDs of the variables: at most
+// 10,000 characters each, and 1 MiB of UTF-8 together with their IDs. `complete` says whether every change up to the
+// number `change` is in the content, which the app keeps whatever becomes of the preview.
+export function previewTemplate(
+  template: number,
+  change: number,
+  complete: boolean,
+  content: string,
+  values: ReadonlyMap<string, string>,
+): Promise<TemplatePreview> {
+  return invoke("preview_template", { template, change, complete, content, values });
+}
+
+// A page of the draft as a PNG, `width` pixels wide. Empty if there is another draft by now.
+export function previewPage(preview: number, page: number, width: number): Promise<ArrayBuffer> {
+  return invoke("preview_page", { preview, page, width });
 }
 
 // Saves the template. `content` is the template as JSON, with every change up to the number

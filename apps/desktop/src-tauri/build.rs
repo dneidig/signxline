@@ -23,6 +23,8 @@ const COMMANDS: &[&str] = &[
     "page_error",
     "page_image",
     "page_ready",
+    "preview_page",
+    "preview_template",
     "save_copy",
     "save_template",
     "seal_key",

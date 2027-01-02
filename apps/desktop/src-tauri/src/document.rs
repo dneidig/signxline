@@ -22,6 +22,7 @@ use crate::commands::one_line;
 use crate::items::{Choice, Field, Item, ItemKind, Kind, PageSize, Rect};
 use crate::save::{self, Place, SaveError};
 use crate::template::{Digest, OpenTemplate, TemplateChanged, TemplateError, TemplateView};
+use crate::template_preview::{Begun, Previews, Turn};
 use crate::template_problems::ProblemList;
 use crate::worker_protocol::{Answer, CAP, MAX_TEMPLATE, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
@@ -650,6 +651,8 @@ struct State {
     template: Option<OpenTemplate>,
     /// The last ID that a template had. They have numbers of their own.
     last_template: u32,
+    /// Those of the template.
+    previews: Previews,
     /// The files that a worker prepares now, each by a number of its own.
     opening: BTreeMap<u32, Handle>,
     /// The number of the last one.
@@ -674,6 +677,7 @@ impl fmt::Debug for State {
         f.debug_struct("State")
             .field("open", &self.open)
             .field("template", &self.template)
+            .field("previews", &self.previews)
             .field("signature", &self.signature.as_ref().map(Vec::len))
             .field("initials", &self.initials.as_ref().map(Vec::len))
             .field("saving", &self.saving)
@@ -690,8 +694,36 @@ impl State {
             Thing::Document(open) => (Some(*open), None),
             Thing::Template(template) => (None, Some(template)),
         };
-        // That was about the thing before.
+        // Those were about the thing before.
+        self.previews.forget();
         self.close_asked = false;
+    }
+
+    /// Keeps what the page sent, first of all, so that the work is known whatever else
+    /// happens. None if no template is open, or the ID is an older one.
+    fn keep_content(
+        &mut self,
+        id: u32,
+        change: u64,
+        is_complete: bool,
+        content: &str,
+    ) -> Result<Option<&OpenTemplate>, TemplateError> {
+        let is_too_large = content.len() > MAX_CONTENT;
+        let mut template = self.template.as_mut().filter(|open| open.id() == id);
+        if let Some(template) = &mut template {
+            if is_too_large {
+                template.changed(change);
+            } else {
+                template.keep(change, is_complete, content.to_owned());
+            }
+        }
+        if self.held {
+            return Err(TemplateError::Updating);
+        }
+        if template.is_some() && is_too_large {
+            return Err(TemplateError::TooLarge);
+        }
+        Ok(template.map(|template| &*template))
     }
 
     fn next_template(&mut self) -> u32 {
@@ -1047,6 +1079,8 @@ impl Documents {
     pub(crate) fn template(&self) -> Option<TemplateView> {
         let mut state = self.lock();
         state.template.as_ref()?;
+        // The page before may have asked for it with other values.
+        state.previews.forget();
         let id = state.next_template();
         state.template.as_mut().map(|template| template.renew(id))
     }
@@ -1086,37 +1120,91 @@ impl Documents {
         change: u64,
         content: &str,
     ) -> Result<Option<SavingTemplate<'_>>, TemplateError> {
-        let is_too_large = content.len() > MAX_CONTENT;
         let mut state = self.lock();
-        let template = state.template.as_mut().filter(|open| open.id() == id);
-        let file = template.map(|template| {
-            // First of all, so that the work is known whatever else happens.
-            if is_too_large {
-                template.changed(change);
-            } else {
-                template.keep(change, true, content.to_owned());
-            }
-            template.file()
-        });
-        if state.held {
-            return Err(TemplateError::Updating);
-        }
-        let Some(file) = file else {
+        let Some(template) = state.keep_content(id, change, true, content)? else {
             return Ok(None);
         };
-        if is_too_large {
-            return Err(TemplateError::TooLarge);
-        }
+        let file = template.file();
         if state.saving {
             return Err(TemplateError::Saving);
         }
         state.saving = true;
+        // The person waits for the save. The page asks for a preview again after it.
+        state.previews.end();
         Ok(Some(SavingTemplate {
             documents: self,
             id,
             change,
             file,
         }))
+    }
+
+    /// Keeps the content that the page wants to see, and begins its preview, which ends each
+    /// one before it. Without `has_values`, the page sent values that can't be used.
+    pub(crate) fn begin_preview(
+        &self,
+        id: u32,
+        change: u64,
+        is_complete: bool,
+        content: &str,
+        has_values: bool,
+    ) -> Result<Begun, TemplateError> {
+        let mut state = self.lock();
+        let template = state.template.as_ref().filter(|open| open.id() == id);
+        // If newer content overtook this call, that one's preview goes on. Two calls with
+        // the same content can't be told apart, such as when only the values differ.
+        let is_late = template.is_some_and(|template| template.has_newer(change));
+        if template.is_some() && !is_late {
+            // What it shows is out of date, also if this one is refused below.
+            state.previews.end();
+        }
+        let kept = state.keep_content(id, change, is_complete, content)?;
+        if kept.is_none() {
+            return Ok(Begun::NoTemplate);
+        }
+        if !has_values {
+            return Err(TemplateError::Refused);
+        }
+        if state.saving || is_late {
+            return Ok(Begun::Superseded);
+        }
+        Ok(Begun::Running(state.previews.begin()))
+    }
+
+    /// Keeps the draft, whose pages the page asks for next. Returns its number. None if
+    /// this preview was superseded.
+    pub(crate) fn end_preview(&self, turn: &Turn, draft: Vec<u8>, pages: usize) -> Option<u64> {
+        self.lock().previews.put(turn, draft, pages)
+    }
+
+    /// A page of the last draft as a PNG, as in [`Self::page_image`]. Empty if `preview` is
+    /// the number of another one.
+    pub(crate) async fn preview_page(
+        &self,
+        workers: &Workers,
+        preview: u64,
+        page: u32,
+        width: u32,
+    ) -> Result<Vec<u8>, TemplateError> {
+        let _turn = self.drawing.lock().await;
+        let request = Request::Render { page, width };
+        let draft = {
+            let state = self.lock();
+            if state.held {
+                return Err(TemplateError::Updating);
+            }
+            let Some(draft) = state.previews.draft(preview) else {
+                return Ok(Vec::new());
+            };
+            if !draft.has_page(page) || !request.is_valid() {
+                return Err(TemplateError::Refused);
+            }
+            draft.file()
+        };
+        let mut answer = workers
+            .call(request, vec![draft.to_vec()], Deadline::Render)
+            .await?;
+        answer.bytes.pop().ok_or(TemplateError::Crashed)
     }
 
     /// Keeps what the person filled in and placed. If any of it can't be, it
@@ -1303,6 +1391,7 @@ impl Documents {
         }
         state.open = None;
         state.template = None;
+        state.previews.forget();
         (CloseOutcome::Closed, mem::take(&mut state.close_asked))
     }
 
