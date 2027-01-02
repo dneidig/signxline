@@ -32,3 +32,29 @@ test("the editor works with Object.prototype frozen", async () => {
   expect(writeTemplate(state.doc)).toBe(after);
   expect(Object.isFrozen(Object.prototype)).toBe(true);
 });
+
+test("its own changes work with it too", async () => {
+  Object.freeze(Object.prototype);
+  const { undo } = await import("prosemirror-history");
+  const { Editor, paragraph } = await import("../test/editor");
+  const { remove } = await import("./settings");
+  const { insertSpot, signatureBlock } = await import("./spots");
+
+  const roles = [{ id: "constructor", name: "constructor" }];
+  const editor = new Editor([paragraph()], { roles });
+  editor.select(1);
+  editor.type("{{constructor}}{{sign: constructor}}");
+  expect(editor.run(insertSpot({ kind: "sign", role: "constructor" }))).toBe(true);
+  const copied = editor.state.doc.slice(2, 3);
+  editor.dispatch(editor.state.tr.replaceRange(1, 1, copied));
+  expect(editor.run(signatureBlock("constructor"))).toBe(true);
+  const before = editor.words;
+  expect(before).toContain(
+    "<sign_constructor_3>[constructor]<sign_constructor><sign_constructor_2>",
+  );
+  expect(editor.run(remove("variables", "constructor"))).toBe(true);
+  expect(editor.words).not.toContain("[constructor]");
+  expect(undo(editor.state, editor.dispatch)).toBe(true);
+  expect(editor.words).toBe(before);
+  expect(Object.isFrozen(Object.prototype)).toBe(true);
+});

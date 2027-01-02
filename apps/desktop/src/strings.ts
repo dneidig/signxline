@@ -437,6 +437,11 @@ export const strings = {
     // An error without a kind: nobody knows what was done.
     failed: "Something went wrong. Look at what is said here about the seal key, then try again.",
   },
+
+  template: {
+    // Goes into the text of a template.
+    signatureBlock: { signature: "Signature", name: "Name", date: "Date" },
+  },
 } as const;
 
 export const server = {
