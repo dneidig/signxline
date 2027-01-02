@@ -689,12 +689,14 @@ an empty image is ignored; another draft is drawn in place of the old one, which
 - `usePreview.ts`: half a second after the last change of the text, a setting or a value, and also
   after a first input in an open field, whose content is then incomplete. It also asks once when a
   template is shown, without any change: after an opening, and after the page was loaded again. It
-  sends only values of declared blanks. It ignores `superseded` and answers that aren't the newest.
-  After a save it asks again. `crashed` says so and offers to try again; it doesn't try by itself.
+  sends only values of declared blanks. It ignores answers that aren't the newest. If the newest is
+  `superseded` and no save runs, it asks again: two calls that differ only in values have the same
+  change number, so the app can't tell if they overtook each other. After a save it asks again too.
+  `crashed` says so and offers to try again; it doesn't try by itself.
 - `FillIn.vue` says that its values are for the preview only and aren't saved. By type, `choice` as
   a list with an empty entry; the values in a `Map` that outlives a deleted blank; renaming copies.
   Its inputs are never open fields and call no `change()`. At most 10,000 characters each and 1 MiB
-  together.
+  of UTF-8 together with their IDs, which is how the app counts.
 - `places.ts` reads `Place` and `Undrawable` in the forms of Task 2: pointer → position by child
   numbers, or → a panel's field; a spot's ID → its node; a character → its first place in the text,
   the settings, the values. The document that was sent is kept with the steps since, so positions
@@ -706,7 +708,8 @@ an empty image is ignored; another draft is drawn in place of the old one, which
 again; each kind of place, also for a text that was changed or deleted since; a problem in an open
 field; `null` counts as nothing in a pointer's way (an empty paragraph that `write` made from a
 heading has the same number); each hint; the pause with fake timers; that the preview runs while it
-isn't shown; old pages stay greyed; `a preview keeps the wish to end`, with a pause that ends while the
+isn't shown; old pages stay greyed; the newest answer is `superseded`, with a save and
+without one; `a preview keeps the wish to end`, with a pause that ends while the
 question is shown.
 
 - [ ] Commit: `feat(desktop): live preview, form and problems of a template`.

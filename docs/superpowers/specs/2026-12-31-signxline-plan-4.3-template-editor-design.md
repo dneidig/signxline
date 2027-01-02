@@ -428,8 +428,8 @@ an answer, as with another version. As for PDFs, there is one worker at a time.
   problems (§5.3), and its content is what a page that is loaded again gets back.
 - **Newest first:** a preview starts when nothing has changed for half a second. If a newer one is
   asked for, a waiting one is dropped and a running one is ended, by dropping its call, which kills
-  the worker. Its command answers `superseded`, which the page ignores. Saving ends a running
-  preview too, and the page asks for it again afterwards.
+  the worker. Its command answers `superseded`, which the page ignores unless it was its newest.
+  Saving ends a running preview too, and the page asks for it again afterwards.
 - The old pages stay, greyed, until the new ones are there, or if there is a problem.
 
 ### 5.3 Problems and hints
