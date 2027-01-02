@@ -1,0 +1,886 @@
+{
+ "format": "signxline-template",
+ "version": 1,
+ "title": "Every node and attribute",
+ "language": "en-US",
+ "page": {
+  "size": "a4",
+  "font": "sans",
+  "margin": 54.5,
+  "fontSize": 10.25
+ },
+ "roles": [
+  {
+   "id": "client",
+   "name": "Client"
+  },
+  {
+   "id": "witness",
+   "name": "Witness"
+  }
+ ],
+ "variables": [
+  {
+   "id": "client_name",
+   "label": "Client name",
+   "help": "As on the invoice",
+   "type": "text",
+   "required": true,
+   "default": "Ada Example"
+  },
+  {
+   "id": "address",
+   "label": "Address",
+   "type": "multiline",
+   "required": false,
+   "default": "1 Sample Street\nExample Town"
+  },
+  {
+   "id": "start",
+   "label": "Start",
+   "type": "date",
+   "default": "2030-01-31",
+   "format": "MMMM D, YYYY"
+  },
+  {
+   "id": "fee",
+   "label": "Fee",
+   "type": "number",
+   "default": "1234.50",
+   "format": "grouped"
+  },
+  {
+   "id": "plan",
+   "label": "Plan",
+   "type": "choice",
+   "default": "Small",
+   "options": [
+    "Small",
+    "Large"
+   ]
+  }
+ ],
+ "notice": "Made for a test. Nobody has to sign it.",
+ "sources": [
+  {
+   "title": "A sample",
+   "author": "Nobody",
+   "url": "https://example.org/sample",
+   "licence": "CC-BY-4.0",
+   "changes": "Shortened"
+  },
+  {
+   "title": "Another",
+   "author": "Nobody",
+   "url": "https://example.org/other",
+   "licence": "CC0-1.0"
+  }
+ ],
+ "footer": {
+  "pageNumbers": false
+ },
+ "body": {
+  "type": "doc",
+  "content": [
+   {
+    "type": "heading",
+    "attrs": {
+     "level": 1,
+     "textAlign": "center"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "Every node"
+     }
+    ]
+   },
+   {
+    "type": "heading",
+    "attrs": {
+     "level": 2,
+     "textAlign": "left"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "Second "
+     },
+     {
+      "type": "variable",
+      "attrs": {
+       "id": "client_name"
+      }
+     }
+    ]
+   },
+   {
+    "type": "heading",
+    "attrs": {
+     "level": 3,
+     "textAlign": "right"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "Third"
+     },
+     {
+      "type": "hardBreak"
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "initial_client",
+       "role": "client",
+       "kind": "initial",
+       "width": 60
+      }
+     }
+    ]
+   },
+   {
+    "type": "heading",
+    "attrs": {
+     "level": 1
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "No alignment"
+     }
+    ]
+   },
+   {
+    "type": "paragraph",
+    "attrs": {
+     "textAlign": "left"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "Plain, "
+     },
+     {
+      "type": "text",
+      "marks": [
+       {
+        "type": "bold"
+       }
+      ],
+      "text": "bold"
+     },
+     {
+      "type": "text",
+      "text": ", "
+     },
+     {
+      "type": "text",
+      "marks": [
+       {
+        "type": "italic"
+       }
+      ],
+      "text": "italic"
+     },
+     {
+      "type": "text",
+      "text": ", "
+     },
+     {
+      "type": "text",
+      "marks": [
+       {
+        "type": "underline"
+       }
+      ],
+      "text": "underlined"
+     },
+     {
+      "type": "text",
+      "text": " and "
+     },
+     {
+      "type": "text",
+      "marks": [
+       {
+        "type": "bold"
+       },
+       {
+        "type": "italic"
+       },
+       {
+        "type": "underline"
+       }
+      ],
+      "text": "all three"
+     },
+     {
+      "type": "text",
+      "text": "."
+     }
+    ]
+   },
+   {
+    "type": "paragraph",
+    "attrs": {
+     "textAlign": "center"
+    },
+    "content": [
+     {
+      "type": "variable",
+      "attrs": {
+       "id": "client_name"
+      }
+     },
+     {
+      "type": "text",
+      "text": " lives at"
+     },
+     {
+      "type": "hardBreak"
+     },
+     {
+      "type": "variable",
+      "marks": [
+       {
+        "type": "bold"
+       },
+       {
+        "type": "italic"
+       },
+       {
+        "type": "underline"
+       }
+      ],
+      "attrs": {
+       "id": "address"
+      }
+     }
+    ]
+   },
+   {
+    "type": "paragraph",
+    "attrs": {
+     "textAlign": "right"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "From "
+     },
+     {
+      "type": "variable",
+      "marks": [
+       {
+        "type": "italic"
+       }
+      ],
+      "attrs": {
+       "id": "start"
+      }
+     },
+     {
+      "type": "text",
+      "text": " for "
+     },
+     {
+      "type": "variable",
+      "attrs": {
+       "id": "fee"
+      }
+     },
+     {
+      "type": "text",
+      "text": " on "
+     },
+     {
+      "type": "variable",
+      "attrs": {
+       "id": "plan"
+      }
+     }
+    ]
+   },
+   {
+    "type": "paragraph"
+   },
+   {
+    "type": "bulletList",
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "One"
+         }
+        ]
+       },
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Still one"
+         }
+        ]
+       },
+       {
+        "type": "orderedList",
+        "attrs": {
+         "start": 3,
+         "type": "a"
+        },
+        "content": [
+         {
+          "type": "listItem",
+          "content": [
+           {
+            "type": "paragraph",
+            "content": [
+             {
+              "type": "text",
+              "text": "Inside"
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph"
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "type": "1"
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Kind 1"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "type": "A"
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Kind A"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "type": "i"
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Kind i"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "type": "I"
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Kind I"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "start": 9999
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "content": [
+         {
+          "type": "text",
+          "text": "Kind not set"
+         }
+        ]
+       },
+       {
+        "type": "bulletList",
+        "content": [
+         {
+          "type": "listItem",
+          "content": [
+           {
+            "type": "paragraph",
+            "content": [
+             {
+              "type": "text",
+              "text": "Inside"
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "table",
+    "content": [
+     {
+      "type": "tableRow",
+      "content": [
+       {
+        "type": "tableHeader",
+        "attrs": {
+         "colwidth": [
+          1
+         ]
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "What"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "tableHeader",
+        "attrs": {
+         "colwidth": [
+          2
+         ]
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "How much"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "type": "tableRow",
+      "content": [
+       {
+        "type": "tableCell",
+        "attrs": {
+         "colwidth": [
+          1
+         ]
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "Work"
+           }
+          ]
+         },
+         {
+          "type": "bulletList",
+          "content": [
+           {
+            "type": "listItem",
+            "content": [
+             {
+              "type": "paragraph",
+              "content": [
+               {
+                "type": "text",
+                "text": "Design"
+               }
+              ]
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "tableCell",
+        "attrs": {
+         "colwidth": [
+          2
+         ]
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "variable",
+            "attrs": {
+             "id": "fee"
+            }
+           }
+          ]
+         },
+         {
+          "type": "paragraph",
+          "attrs": {
+           "textAlign": "right"
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "table",
+    "content": [
+     {
+      "type": "tableRow",
+      "content": [
+       {
+        "type": "tableCell",
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "No widths"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "tableHeader",
+        "content": [
+         {
+          "type": "orderedList",
+          "content": [
+           {
+            "type": "listItem",
+            "content": [
+             {
+              "type": "paragraph",
+              "content": [
+               {
+                "type": "text",
+                "text": "List"
+               }
+              ]
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "horizontalRule"
+   },
+   {
+    "type": "pageBreak"
+   },
+   {
+    "type": "keepTogether",
+    "content": [
+     {
+      "type": "heading",
+      "attrs": {
+       "level": 2
+      },
+      "content": [
+       {
+        "type": "text",
+        "text": "Signatures"
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Sign "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "sign_client",
+         "role": "client",
+         "kind": "sign"
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Date "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "date_client",
+         "role": "client",
+         "kind": "date",
+         "width": 24
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Name "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "name_client",
+         "role": "client",
+         "kind": "name",
+         "width": 200
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Email "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "email_client",
+         "role": "client",
+         "kind": "email",
+         "width": 400
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Title "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "title_client",
+         "role": "client",
+         "kind": "title",
+         "label": "Your title",
+         "required": false,
+         "width": 100
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Company "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "company_client",
+         "role": "client",
+         "kind": "company",
+         "label": "Your company",
+         "required": true
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Text "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "text_client",
+         "role": "client",
+         "kind": "text",
+         "label": "Anything else",
+         "required": false,
+         "width": 300
+        }
+       }
+      ]
+     },
+     {
+      "type": "paragraph",
+      "content": [
+       {
+        "type": "text",
+        "text": "Checkbox "
+       },
+       {
+        "type": "spot",
+        "attrs": {
+         "id": "checkbox_client",
+         "role": "client",
+         "kind": "checkbox",
+         "label": "I have read it",
+         "required": true
+        }
+       }
+      ]
+     },
+     {
+      "type": "bulletList",
+      "content": [
+       {
+        "type": "listItem",
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "Inside"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "type": "table",
+      "content": [
+       {
+        "type": "tableRow",
+        "content": [
+         {
+          "type": "tableCell",
+          "content": [
+           {
+            "type": "paragraph",
+            "content": [
+             {
+              "type": "spot",
+              "attrs": {
+               "id": "sign_witness",
+               "role": "witness",
+               "kind": "sign"
+              }
+             }
+            ]
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "type": "horizontalRule"
+     }
+    ]
+   }
+  ]
+ }
+}

@@ -1,0 +1,266 @@
+{
+ "format": "signxline-template",
+ "version": 1,
+ "title": "Null everywhere",
+ "language": "en-US",
+ "page": {
+  "size": "letter"
+ },
+ "roles": [
+  {
+   "id": "r",
+   "name": "Reader"
+  }
+ ],
+ "variables": [],
+ "body": {
+  "type": "doc",
+  "content": [
+   {
+    "type": "heading",
+    "attrs": {
+     "level": 1,
+     "textAlign": null
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "Nothing is set"
+     }
+    ]
+   },
+   {
+    "type": "paragraph",
+    "attrs": {
+     "textAlign": null
+    },
+    "content": [
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_sign",
+       "role": "r",
+       "kind": "sign",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_initial",
+       "role": "r",
+       "kind": "initial",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_date",
+       "role": "r",
+       "kind": "date",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_name",
+       "role": "r",
+       "kind": "name",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_title",
+       "role": "r",
+       "kind": "title",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_company",
+       "role": "r",
+       "kind": "company",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_email",
+       "role": "r",
+       "kind": "email",
+       "label": null,
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_text",
+       "role": "r",
+       "kind": "text",
+       "label": "Label",
+       "required": null,
+       "width": null
+      }
+     },
+     {
+      "type": "spot",
+      "attrs": {
+       "id": "s_checkbox",
+       "role": "r",
+       "kind": "checkbox",
+       "label": "Label",
+       "required": null,
+       "width": null
+      }
+     }
+    ]
+   },
+   {
+    "type": "orderedList",
+    "attrs": {
+     "start": null,
+     "type": null
+    },
+    "content": [
+     {
+      "type": "listItem",
+      "content": [
+       {
+        "type": "paragraph",
+        "attrs": {
+         "textAlign": null
+        },
+        "content": [
+         {
+          "type": "text",
+          "text": "One"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "type": "table",
+    "content": [
+     {
+      "type": "tableRow",
+      "content": [
+       {
+        "type": "tableHeader",
+        "attrs": {
+         "colwidth": null,
+         "colspan": null,
+         "rowspan": null
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "attrs": {
+           "textAlign": null
+          },
+          "content": [
+           {
+            "type": "text",
+            "text": "A"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "tableHeader",
+        "attrs": {
+         "colwidth": null,
+         "colspan": null,
+         "rowspan": null
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "attrs": {
+           "textAlign": null
+          },
+          "content": [
+           {
+            "type": "text",
+            "text": "B"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "type": "tableRow",
+      "content": [
+       {
+        "type": "tableCell",
+        "attrs": {
+         "colwidth": null,
+         "colspan": null,
+         "rowspan": null
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "attrs": {
+           "textAlign": null
+          },
+          "content": [
+           {
+            "type": "text",
+            "text": "C"
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "tableCell",
+        "attrs": {
+         "colspan": 1,
+         "rowspan": 1
+        },
+        "content": [
+         {
+          "type": "paragraph",
+          "content": [
+           {
+            "type": "text",
+            "text": "D"
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}
