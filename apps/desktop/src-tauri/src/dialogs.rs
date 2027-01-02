@@ -15,6 +15,9 @@ pub trait Dialogs<R: Runtime>: Send + Sync {
     /// in the same way.
     fn pick_template(&self, app: &AppHandle<R>) -> Option<PathBuf>;
 
+    /// Where to save the template, as `save_target` does for a copy.
+    fn template_target(&self, app: &AppHandle<R>, name: &str) -> Option<PathBuf>;
+
     /// Where to save the copy, or `None` if the person cancelled. The dialog
     /// begins with this name, and asks before a file that is there is replaced.
     /// Waits for the answer in the same way.
@@ -37,13 +40,13 @@ impl<R: Runtime> Dialogs<R> for SystemDialogs {
     }
 
     fn pick_template(&self, app: &AppHandle<R>) -> Option<PathBuf> {
-        let dialog = if cfg!(target_os = "macos") {
-            // There, the filters are one list of endings, and "*" isn't one.
-            app_dialog(app)
-        } else {
-            file_dialog(app, "JSON", &["json", "JSON"]).add_filter("All files", &["*"])
-        };
+        let dialog = template_dialog(app);
         dialog.blocking_pick_file()?.into_path().ok()
+    }
+
+    fn template_target(&self, app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
+        let dialog = template_dialog(app).set_file_name(name);
+        dialog.blocking_save_file()?.into_path().ok()
     }
 
     fn save_target(&self, app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
@@ -66,6 +69,16 @@ impl<R: Runtime> Dialogs<R> for SystemDialogs {
 /// A dialog for PDFs.
 fn pdf_dialog<R: Runtime>(app: &AppHandle<R>) -> FileDialogBuilder<R> {
     file_dialog(app, "PDF", &["pdf", "PDF"])
+}
+
+/// A dialog for templates, which can have any name.
+fn template_dialog<R: Runtime>(app: &AppHandle<R>) -> FileDialogBuilder<R> {
+    if cfg!(target_os = "macos") {
+        // There, the filters are one list of endings, and "*" isn't one.
+        app_dialog(app)
+    } else {
+        file_dialog(app, "JSON", &["json", "JSON"]).add_filter("All files", &["*"])
+    }
 }
 
 /// A dialog for files with these extensions, over the app's window.

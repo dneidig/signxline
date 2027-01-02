@@ -290,6 +290,12 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
         None
     }
 
+    /// None, as no template is open.
+    fn template_target(&self, _app: &AppHandle<R>, _name: &str) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
     /// Beside the file, with the name that is offered.
     fn save_target(&self, _app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
         self.shown.fetch_add(1, Ordering::Relaxed);
@@ -521,6 +527,9 @@ fn args(command: &str) -> Value {
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
         "save_copy" => json!({ "document": 1, "seal": false, "passphrase": null }),
+        "save_template" => json!({
+            "template": 1, "change": 1, "content": "{}", "elsewhere": false, "replace": false,
+        }),
         "set_auto_check" => json!({ "enabled": true }),
         "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
         "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),

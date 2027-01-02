@@ -475,7 +475,8 @@ a signature. "Save" asks once when the first kind is there, because of §1.3.
   doesn't end in `.json`, the app says that it can be opened again by the dialog only, not by
   dropping.
 - **The app's own files** are never written over: the two of the seal key, by the check of 4.2
-  (`is_own_file`), and also `settings.json`, its damaged copy and the two log files. That holds for
+  (`is_own_file`), and also `settings.json`, its damaged copy, the two log files, and what the
+  connection to a server (Plan 4.6) keeps. That holds for
   their places too when they don't exist, and for links that lead to them.
 - Changes made while a save runs stay unsaved: a save counts for its own number only (§5.1).
 

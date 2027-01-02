@@ -1,4 +1,14 @@
 //! One connection to a signxline server.
+/// What a connection keeps in the app's data folder. `new_sent_list` also keeps damaged
+/// lists there, whose names begin with [`OLD_SENT`].
+pub(crate) const FILES: [&str; 4] = [
+    "connection.json",
+    "connection.json.bad",
+    "sent.json",
+    "server.lock",
+];
+pub(crate) const OLD_SENT: &str = "sent.json.";
+
 mod address;
 mod client;
 pub(crate) mod commands;

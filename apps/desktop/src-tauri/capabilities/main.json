@@ -40,6 +40,7 @@
     "allow-page-image",
     "allow-page-ready",
     "allow-save-copy",
+    "allow-save-template",
     "allow-seal-key",
     "allow-send-document",
     "allow-send-draft",

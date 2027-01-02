@@ -105,7 +105,7 @@ this plan's commit makes in the spec too.
   the `Makefile` and the start test: the staged diff of each gets a risk review.
 - A task that changes `Cargo.toml` or `package.json` lists in its commit message what the lock file
   gained, with versions and licences, and which packages become part of the app without a change
-  there (`sha2` in Task 4, `tokio-macros` in Task 5: the tests use them already). It runs `make
+  there (`tokio-macros` in Task 5: the tests use it already). It runs `make
   desktop-notices` too.
 
 ## Review focus
@@ -313,11 +313,11 @@ them that way, they stand in `commands.rs` itself.
 - On `OpenTemplate` alone: `a_change_makes_it_unsaved`, `an_old_id_is_refused`,
   `loaded_again_goes_on_from_the_highest`, `loaded_again_with_changes_missing` (also after a second loading). With `keep` and `saved`, in
   Task 4: the same after `keep`, and with a save that began before the first loading or between
-  the two; `late_content_is_not_kept`, `a_save_clears_only_its_own_number`,
-  `an_older_save_does_not_lower_the_number`.
+  the two (`a_save_from_between_two_loadings_brings_nothing_back`); `older_content_is_not_kept`,
+  `a_save_counts_for_its_number`, which also shows that an older save doesn't lower the number.
 - On `Documents`, which has the wish: `only_going_on_drops_the_wish_to_end`: with `goesOn: true`, for a
-  new number and for a known one, and for neither with `goesOn: false`. Task 4 adds to it that `keep`
-  doesn't drop it.
+  new number and for a known one, and for neither with `goesOn: false`. Task 4 shows that a
+  save, and so `keep`, doesn't drop it (`a_save_keeps_the_wish_to_end`).
 - `closing_a_template_ends_the_app_that_was_asked_to_end`: `close` with `force` answers the wish, once.
 - `one_thing_is_open`: a PDF over a template and the other way round, each unsaved and saved.
 - `opening_drops_the_wish_to_end`: with `new_template`, a template file and a PDF; closing the new
@@ -340,11 +340,12 @@ them that way, they stand in `commands.rs` itself.
 
 §5.4, §5.5. Safety-critical: `save.rs`, `commands.rs`.
 
-**Files:** create `template_save.rs`; modify `Cargo.toml` (`sha2` moves from the tests' dependencies
-to the app's), `template.rs`, `template_commands.rs`, `save.rs` (`look_at`, `write_atomically` and
-`Mode` are used from outside), `settings.rs` and `log.rs` (each tells the places of its files),
-`dialogs.rs`, `lib.rs`, `build.rs`, `capabilities/main.json`, `tests/security.rs`,
-`tests/server.rs`, `src/api.ts`.
+**Files:** create `template_save.rs`; modify `document.rs`, `template.rs`, `template_commands.rs`,
+`commands.rs`, `save.rs` (`look_at`, `stage` and `Mode` are used from outside, and the
+check for own files comes here), `seal_key.rs` (uses that check), `settings.rs`, `log.rs` and
+`server/mod.rs` (each names its files), `dialogs.rs`, `lib.rs`, `build.rs`,
+`capabilities/main.json`, `tests/security.rs`, `tests/server.rs`, `src/api.ts`. `sha2` is a
+dependency of the app already.
 
 `save_template(template, change, content, elsewhere, replace)`, in this order. A content over 16 MiB
 is refused as `tooLarge` before it is kept; `highest` is raised all the same.
@@ -358,17 +359,21 @@ is refused as `tooLarge` before it is kept; `highest` is raised all the same.
 4. **The target.** With a path and without `elsewhere`, the path. Else
    `Dialogs::template_target(proposed)`; none is `cancelled`. The proposal is the title that the
    worker answered, without control characters and `<>:"/\|?*`, without spaces and dots at both
-   ends, at most 100 characters, "template" if nothing is left, "_" in front of a name that Windows
+   ends, at most 100 characters and 240 bytes, "template" if nothing is left, "_" in front of a name that Windows
    keeps (`CON`, `NUL`, `COM1` …), and `.sxl.json`. The answer's name is taken as it is.
 5. **Checks of the target,** by `look_at`, which follows links: the app's own files → `ownFile`.
-   These are the seal key's two, `settings.json`, `settings.json.bad`, `signxline.log` and
-   `signxline.log.1`, compared by file and, for those that don't exist, by place (`is_own_place`).
+   These are the seal key's two, `settings.json`, `settings.json.bad`, `signxline.log`,
+   `signxline.log.1`, and the connection's `connection.json`, `connection.json.bad`, `sent.json`,
+   `server.lock` and damaged lists (`sent.json.….bad`), compared by file and, for those that don't exist, by place (`is_own_place`).
    Marked read-only → `readOnly`. If the target is the template's own path from step 4, without a
    dialog, and `replace` is false: gone → `gone`; its digest isn't ours → `changed`. The digest is
    read here, right before writing. For a target from the dialog neither is asked, since the dialog
-   asked about it, or else the first save of a new template would always be `gone`. `replace` lifts
-   only these two.
-6. `write_atomically(target, bytes, Mode::Normal)`, then `saved(…)` with the real path, its name and
+   asked about it, or else the first save of a new template would always be `gone`. If the folder is gone too, the
+   answer is `gone`, and `cantWrite` with `replace`. `replace` lifts only these two. A link that
+   leads nowhere is `cantWrite`, since a save would replace the link.
+6. `stage(target, bytes, Mode::Normal)`, then the checks of step 5 again, since writing can take
+   long on a slow disk, and then the rename. If the name was free before and isn't now, that is
+   `cantWrite`, since nobody was asked about the file. Then `saved(…)` with the real path, its name and
    the digest of what was written. An error is `cantWrite`, and nothing of the state changes.
 
 The answer is `{ kind: "saved", name, unsaved, isJson }`, `cancelled`, `changed`, `gone`,
@@ -379,7 +384,8 @@ The answer is `{ kind: "saved", name, unsaved, isJson }`, `cancelled`, `changed`
 taken, and the answer is `saved`; that the system's own dialog asks about a taken name is tried by
 hand in Task 13); `problems_write_nothing`; `a_failed_write_keeps_the_file` (a folder without write permission); `a_changed_file_is_asked_about`,
 `a_missing_file_is_asked_about`, and with `replace` both are written; `a_read_only_file_is_kept`;
-`a_link_stays_a_link`; `rights_are_kept` (Unix); `own_files_are_never_written` (each of the six,
+`a_link_stays_a_link`; `a_link_that_leads_nowhere_stays`; `a_change_while_it_is_written_is_seen`;
+`rights_are_kept` (Unix); `own_files_are_never_written` (each of them,
 there and not there, by a link, by another spelling of the folder);
 `changes_during_a_save_stay_unsaved`; `closing_waits_for_a_save`; `loaded_again_during_a_save` (it
 counts, with an ID from before); `names_are_cleaned` (a table); `a_name_without_json_is_kept`.

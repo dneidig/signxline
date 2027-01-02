@@ -330,7 +330,7 @@ pub(crate) fn logged<T, E: NameOnly>(
 }
 
 /// What a file is opened as.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Pdf,
     Template,
@@ -339,7 +339,7 @@ pub(crate) enum FileKind {
 impl FileKind {
     /// For a file from outside, by the end of its name. Everything that isn't called a
     /// template is a PDF.
-    fn of(path: &Path) -> Self {
+    pub(crate) fn of(path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if name.to_ascii_lowercase().ends_with(".json") {
             Self::Template

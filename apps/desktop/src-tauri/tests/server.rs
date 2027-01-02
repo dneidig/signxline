@@ -377,6 +377,9 @@ impl Dialogs<MockRuntime> for Files {
     fn pick_template(&self, _: &AppHandle<MockRuntime>) -> Option<PathBuf> {
         unreachable!()
     }
+    fn template_target(&self, _: &AppHandle<MockRuntime>, _: &str) -> Option<PathBuf> {
+        unreachable!()
+    }
     fn save_target(&self, _: &AppHandle<MockRuntime>, _: &str) -> Option<PathBuf> {
         Some(self.0.join("download.pdf"))
     }

@@ -278,11 +278,41 @@ export interface TemplateView {
 // "noTemplate" means that no template is open, or that the number was an older one.
 export type TemplateChanged = { kind: "known"; unsaved: boolean } | { kind: "noTemplate" };
 
-// What template_changed throws.
+// What template_changed and save_template throw. The first only throws "updating".
 export interface TemplateError {
-  // An update is replacing the app, which then starts again. The change counts as unsaved.
-  kind: "updating";
+  kind:
+    // An update is replacing the app, which then starts again. The change counts as unsaved.
+    | "updating"
+    // The template is being saved already.
+    | "saving"
+    | "tooLarge"
+    | "crashed"
+    // The user chose a file in which the app keeps something of its own.
+    | "ownFile"
+    | "cantWrite";
 }
+
+export type TemplateSaved =
+  | {
+      kind: "saved";
+      // The file's, without its folder.
+      name: string;
+      // The user went on working while the template was saved.
+      unsaved: boolean;
+      // Whether the name ends in ".json". Any other file can only be opened as a template
+      // by openTemplate, and not by dropping it.
+      isJson: boolean;
+    }
+  | { kind: "cancelled" }
+  // Another program changed or removed the file. Nothing was written.
+  | { kind: "changed" }
+  | { kind: "gone" }
+  // The file is marked so that nobody writes to it. Nothing was written.
+  | { kind: "readOnly" }
+  // The format doesn't allow the content. Nothing was written.
+  | ({ kind: "problems" } & ProblemList)
+  // As in TemplateChanged.
+  | { kind: "noTemplate" };
 
 export type CloseOutcome = "closed" | "unsaved" | "saving";
 
@@ -456,6 +486,19 @@ export function templateChanged(
   goesOn: boolean,
 ): Promise<TemplateChanged> {
   return invoke("template_changed", { template, change, goesOn });
+}
+
+// Saves the template. `content` is the template as JSON, with every change up to the number
+// `change`. The system's dialog asks for a place if there is no file yet, or if the user
+// wants it `elsewhere`. `replace` is the user's answer to "changed" or "gone".
+export function saveTemplate(
+  template: number,
+  change: number,
+  content: string,
+  elsewhere: boolean,
+  replace: boolean,
+): Promise<TemplateSaved> {
+  return invoke("save_template", { template, change, content, elsewhere, replace });
 }
 
 // As closeDocument, for a template.

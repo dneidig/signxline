@@ -16,11 +16,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::commands::one_line;
 use crate::items::{Choice, Field, Item, ItemKind, Kind, PageSize, Rect};
 use crate::save::{self, Place, SaveError};
-use crate::template::{OpenTemplate, TemplateChanged, TemplateError, TemplateView};
+use crate::template::{Digest, OpenTemplate, TemplateChanged, TemplateError, TemplateView};
 use crate::template_problems::ProblemList;
 use crate::worker_protocol::{Answer, CAP, MAX_TEMPLATE, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
@@ -31,6 +32,9 @@ const MAX_BYTES: u64 = CAP;
 const MAX_IMAGE: usize = 4 << 20;
 /// The most characters of a file name that the page gets.
 const MAX_NAME_CHARS: usize = 255;
+/// The most bytes of a template that the page sends. What the page writes can be longer
+/// than the file, whose own limit the worker checks.
+const MAX_CONTENT: usize = 16 << 20;
 /// How many texts are named of those that a value in the file can mean.
 const MAX_UNCLEAR: usize = 3;
 /// How far a placed item may lie over the edge of its page, in points: as far as
@@ -655,7 +659,7 @@ struct State {
     /// The two PNGs, for this run of the app and not for one document.
     signature: Option<Vec<u8>>,
     initials: Option<Vec<u8>>,
-    /// A copy is being written.
+    /// A copy or the template is being written.
     saving: bool,
     sending: bool,
     /// An update is replacing the app, so no work may begin.
@@ -782,6 +786,36 @@ impl Copying<'_> {
 }
 
 impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        self.documents.lock().saving = false;
+    }
+}
+
+/// A template that is being saved.
+pub(crate) struct SavingTemplate<'a> {
+    documents: &'a Documents,
+    /// The template's ID when this began.
+    id: u32,
+    change: u64,
+    /// Where the template was when this began, and the digest that the file had.
+    pub(crate) file: Option<(PathBuf, Digest)>,
+}
+
+impl SavingTemplate<'_> {
+    /// The file was written. That counts also if the page was loaded again meanwhile.
+    /// Returns the file's name for the page, and whether anything is unsaved.
+    pub(crate) fn mark_saved(&self, path: PathBuf, digest: Digest) -> (String, bool) {
+        let name = page_name(&path);
+        let mut state = self.documents.lock();
+        // It is still the same template, because nothing can take its place.
+        if let Some(template) = &mut state.template {
+            template.saved(self.id, self.change, name.clone(), path, digest);
+        }
+        (name, state.is_unsaved())
+    }
+}
+
+impl Drop for SavingTemplate<'_> {
     fn drop(&mut self) {
         self.documents.lock().saving = false;
     }
@@ -962,7 +996,8 @@ impl Documents {
         title: &str,
         content: String,
     ) -> Result<OpenOutcome, DocumentError> {
-        self.put_template(one_line(title, MAX_NAME_CHARS), None, content)
+        let name = one_line(title, MAX_NAME_CHARS);
+        self.put_template(|id| OpenTemplate::new(id, name, None, content))
     }
 
     /// Reads the file, has a worker check it, and opens what the worker gives back unless
@@ -974,6 +1009,7 @@ impl Documents {
     ) -> Result<OpenOutcome, DocumentError> {
         let read = tauri::async_runtime::spawn_blocking(move || read_template(&path)).await;
         let (name, path, file, bytes) = read.unwrap_or(Err(DocumentError::Unreadable))?;
+        let digest = digest(&bytes);
         // Until the template is open, which knows its path.
         let _opening = self.begin_opening(file);
         let Answer { reply, mut bytes } = workers
@@ -983,7 +1019,9 @@ impl Documents {
             Reply::Template { .. } => {
                 let content = bytes.pop().and_then(|file| String::from_utf8(file).ok());
                 let content = content.ok_or(DocumentError::Crashed)?;
-                self.put_template(name, Some(path), content)
+                self.put_template(|id| {
+                    OpenTemplate::new(id, name, Some(path), content).with_digest(digest)
+                })
             }
             Reply::Problems(list) => Ok(list.into()),
             _ => Err(DocumentError::Crashed),
@@ -992,17 +1030,14 @@ impl Documents {
 
     fn put_template(
         &self,
-        name: String,
-        path: Option<PathBuf>,
-        content: String,
+        template: impl FnOnce(u32) -> OpenTemplate,
     ) -> Result<OpenOutcome, DocumentError> {
         let mut state = self.lock();
         state.check_held()?;
         if !state.may_close() {
             return Ok(OpenOutcome::Unsaved);
         }
-        let id = state.next_template();
-        let template = OpenTemplate::new(id, name, path, content);
+        let template = template(state.next_template());
         state.put(Thing::Template(template));
         Ok(OpenOutcome::Opened)
     }
@@ -1040,6 +1075,48 @@ impl Documents {
         };
         state.close_asked &= !goes_on;
         Ok(TemplateChanged::Known { unsaved })
+    }
+
+    /// Keeps the content that the page wants to save, and begins the save: until the result
+    /// is dropped, nothing can be closed or opened, and no other save can begin. None if
+    /// no template is open, or the ID is an older one.
+    pub(crate) fn begin_template_save(
+        &self,
+        id: u32,
+        change: u64,
+        content: &str,
+    ) -> Result<Option<SavingTemplate<'_>>, TemplateError> {
+        let is_too_large = content.len() > MAX_CONTENT;
+        let mut state = self.lock();
+        let template = state.template.as_mut().filter(|open| open.id() == id);
+        let file = template.map(|template| {
+            // First of all, so that the work is known whatever else happens.
+            if is_too_large {
+                template.changed(change);
+            } else {
+                template.keep(change, true, content.to_owned());
+            }
+            template.file()
+        });
+        if state.held {
+            return Err(TemplateError::Updating);
+        }
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        if is_too_large {
+            return Err(TemplateError::TooLarge);
+        }
+        if state.saving {
+            return Err(TemplateError::Saving);
+        }
+        state.saving = true;
+        Ok(Some(SavingTemplate {
+            documents: self,
+            id,
+            change,
+            file,
+        }))
     }
 
     /// Keeps what the person filled in and placed. If any of it can't be, it
@@ -1340,6 +1417,20 @@ fn read_regular(path: &Path, most: u64) -> Result<(Handle, Vec<u8>), DocumentErr
         return Err(DocumentError::TooLarge);
     }
     Ok((Handle::from_file(file)?, bytes))
+}
+
+/// The digest of a template's file as it is now. One that is longer than the format
+/// allows has none.
+pub(crate) fn template_digest(path: &Path) -> Result<Option<Digest>, DocumentError> {
+    match read_regular(path, MAX_TEMPLATE as u64) {
+        Ok((_, bytes)) => Ok(Some(digest(&bytes))),
+        Err(DocumentError::TooLarge) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    Sha256::digest(bytes).into()
 }
 
 /// The file's name without its folder.

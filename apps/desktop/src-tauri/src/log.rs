@@ -15,6 +15,8 @@ use tracing_subscriber::layer::SubscriberExt;
 
 const FILE: &str = "signxline.log";
 const PREVIOUS: &str = "signxline.log.1";
+/// Both, in the app's log folder.
+pub(crate) const FILES: [&str; 2] = [FILE, PREVIOUS];
 /// The most bytes in one file. Only a single longer line can pass it.
 const LIMIT: u64 = 1_000_000;
 

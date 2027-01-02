@@ -6,7 +6,6 @@
 //! PEM, so that the settings can show them without the passphrase. No error here
 //! names a file or shows anything of a key, a name or a passphrase.
 
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -45,12 +44,14 @@ use zeroize::Zeroizing;
 
 use crate::commands::one_line;
 use crate::document::open_regular;
-use crate::save::{Mode, look_at, write_atomically};
+use crate::save::{self, Mode, is_own_place, look_at, write_atomically};
 
 /// The key and its certificates, encrypted.
 const P12: &str = "seal-key.p12";
 /// The certificates alone, which aren't secret.
 const PEM: &str = "seal-key.pem";
+/// Both, in the app's data folder.
+pub(crate) const FILES: [&str; 2] = [P12, PEM];
 
 /// The fewest characters of the passphrase for a new file.
 pub(crate) const MIN_PASSPHRASE: usize = 10;
@@ -365,7 +366,7 @@ impl SealKeys {
             if is_open(&found) {
                 return Err(KeyError::IsOriginal);
             }
-        } else if is_own_place(dir, target) {
+        } else if is_own_place(dir, &FILES, target) {
             return Err(KeyError::IsOwnFile);
         }
         write(target, &bytes)
@@ -390,15 +391,7 @@ impl SealKeys {
         let Ok((dir, _guard)) = self.locked() else {
             return false;
         };
-        // An own file that can't be opened stops no copy: it can only be reached by its
-        // own path then, because the target could be opened.
-        let is_same = |found: &Handle| {
-            [P12, PEM].iter().any(|own| {
-                let own = look_at(&dir.join(own));
-                own.is_ok_and(|own| own.is_some_and(|own| own == *found))
-            })
-        };
-        is_own_place(dir, target) || found.is_some_and(is_same)
+        save::is_own_file(dir, &FILES, target, found)
     }
 
     /// The key, ready to seal. It must be valid now, and the certificates in the file
@@ -638,16 +631,6 @@ fn store(
             let _ = remove(&path);
         }
     })
-}
-
-/// Whether this path is that of one of the two files, which needn't be there.
-/// Some file systems take capitals for the same name.
-fn is_own_place(dir: &Path, target: &Path) -> bool {
-    let is_own_name = |name: &OsStr| [P12, PEM].iter().any(|own| name.eq_ignore_ascii_case(own));
-    target.file_name().is_some_and(is_own_name)
-        && target
-            .parent()
-            .is_some_and(|folder| same_file::is_same_file(folder, dir).unwrap_or(false))
 }
 
 fn to_pkcs12(

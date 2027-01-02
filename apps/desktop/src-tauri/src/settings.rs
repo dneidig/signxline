@@ -13,6 +13,8 @@ use crate::commands::Limit;
 const FILE: &str = "settings.json";
 /// Where a file goes that the app couldn't read.
 const BAD_FILE: &str = "settings.json.bad";
+/// Both, in the app's configuration folder.
+pub(crate) const FILES: [&str; 2] = [FILE, BAD_FILE];
 /// The most warnings about the file that are logged per start. The page can
 /// change a setting without end, and each time the file is read again if it
 /// couldn't be read before.

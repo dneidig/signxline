@@ -1,12 +1,17 @@
 //! The commands for templates (Plan 4.3 spec §5.5). `commands.rs` hands them on, because
 //! all of the app's own commands are registered from there.
 
+use std::sync::Arc;
+
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::commands::{FileKind, PageLog, close_document, logged, pick_and_open};
+use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome};
 use crate::starters::{self, Starter};
 use crate::template::{TemplateChanged, TemplateError, TemplateView};
+use crate::template_save::{self, OwnFiles, TemplateSaved, Wanted};
+use crate::workers::Workers;
 
 /// Opens an empty template, or the starter agreement with this name. It has no file yet.
 #[tauri::command(async)]
@@ -58,6 +63,36 @@ pub(crate) fn template_changed(
 ) -> Result<TemplateChanged, TemplateError> {
     let result = documents.template_changed(template, change, goes_on);
     logged(&log, "template_changed", result)
+}
+
+/// Checks the content and writes it to the template's file. If there is none yet, or the
+/// person wants it `elsewhere`, they choose the place. `change` is the number of the page's
+/// last change, which is in the content. With `replace`, the template's file is written
+/// also if it isn't as the app left it.
+#[tauri::command]
+pub(crate) async fn save_template<R: Runtime>(
+    app: AppHandle<R>,
+    template: u32,
+    change: u64,
+    content: String,
+    elsewhere: bool,
+    replace: bool,
+) -> Result<TemplateSaved, TemplateError> {
+    let wanted = Wanted {
+        template,
+        change,
+        content,
+        elsewhere,
+        replace,
+    };
+    let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
+    let handle = app.clone();
+    let pick = move |name: String| dialogs.template_target(&handle, &name);
+    let own = OwnFiles::of(&app);
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    let result = template_save::save(&documents, &workers, wanted, pick, own).await;
+    logged(&app.state::<PageLog>(), "save_template", result)
 }
 
 /// Closes what is open, as `close_document` does, and like that ends the app if the person

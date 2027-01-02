@@ -6,6 +6,7 @@
 //! original, and a file is either written as a whole or not at all. No error here
 //! names a file or shows anything of the document.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
@@ -483,6 +484,38 @@ pub(crate) fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
     Ok(Some(handle))
 }
 
+/// Whether a target is one of the files with these names that the app keeps in `dir`, or
+/// the place of one that isn't there. `found` is the file at the target.
+pub(crate) fn is_own_file(
+    dir: &Path,
+    names: &[&str],
+    target: &Path,
+    found: Option<&Handle>,
+) -> bool {
+    // An own file that can't be opened stops nothing: it can only be reached by its own
+    // path then, because the target could be opened.
+    let is_same = |found: &Handle| {
+        names.iter().any(|own| {
+            let own = look_at(&dir.join(own));
+            own.is_ok_and(|own| own.is_some_and(|own| own == *found))
+        })
+    };
+    is_own_place(dir, names, target) || found.is_some_and(is_same)
+}
+
+/// Whether this path is that of one of these files in `dir`, which needn't be there.
+/// Some file systems take capitals for the same name.
+pub(crate) fn is_own_place(dir: &Path, names: &[&str], target: &Path) -> bool {
+    let is_own_name = |name: &OsStr| names.iter().any(|own| name.eq_ignore_ascii_case(own));
+    target.file_name().is_some_and(is_own_name) && is_in(dir, target)
+}
+
+/// Whether the target's folder is this one, however the two are written.
+pub(crate) fn is_in(dir: &Path, target: &Path) -> bool {
+    let folder = target.parent();
+    folder.is_some_and(|folder| same_file::is_same_file(folder, dir).unwrap_or(false))
+}
+
 /// Writes a file beside the target and gives it the target's name once it is
 /// complete. So a failure leaves whatever was there, and nothing else. On Linux
 /// and macOS with `Mode::Normal`, a file that is replaced hands on its permission
@@ -520,7 +553,11 @@ pub(crate) fn write_checked(
         Ok(true)
     })
 }
-fn stage(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<tempfile::NamedTempFile> {
+pub(crate) fn stage(
+    target: &Path,
+    bytes: &[u8],
+    mode: Mode,
+) -> io::Result<tempfile::NamedTempFile> {
     #[cfg(not(unix))]
     let _ = mode;
     let folder = target.parent().ok_or(ErrorKind::InvalidInput)?;

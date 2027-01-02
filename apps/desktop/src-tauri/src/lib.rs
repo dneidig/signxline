@@ -20,6 +20,7 @@ mod template_commands;
 #[doc(hidden)]
 pub mod template_problems;
 mod template_requests;
+mod template_save;
 #[cfg(test)]
 mod test_pdfs;
 mod update;
@@ -204,6 +205,7 @@ pub fn configure<R: Runtime>(
             commands::page_image,
             commands::page_ready,
             commands::save_copy,
+            commands::save_template,
             commands::seal_key,
             commands::set_auto_check,
             commands::set_signature,

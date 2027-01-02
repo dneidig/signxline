@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "page_image",
     "page_ready",
     "save_copy",
+    "save_template",
     "seal_key",
     "set_auto_check",
     "set_signature",
